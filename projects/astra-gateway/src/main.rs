@@ -94,7 +94,11 @@ struct Circuit {
     failures: u32,
     opened: Option<Instant>,
 }
-type ResponseCache = (HashMap<String, (Bytes, String)>, VecDeque<String>);
+#[derive(Default)]
+struct ResponseCache {
+    entries: HashMap<String, (Bytes, String)>,
+    order: VecDeque<String>,
+}
 
 struct GatewayState {
     cfg: Config,
