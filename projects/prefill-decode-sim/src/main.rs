@@ -120,21 +120,23 @@ fn main() -> anyhow::Result<()> {
             queue_capacity,
         } => {
             let w = read_input(input)?;
-            for d in [1, 2, 4, 8] {
-                let cfg = Config {
-                    prefill_workers,
-                    decode_workers: d,
-                    queue_capacity,
-                    prefill_tokens_per_second: prefill_rate,
-                    decode_tokens_per_second: decode_rate,
-                    ..Config::default()
-                };
-                let m = simulate(w.clone(), &cfg)?;
-                writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({"decode_workers":d,"metrics":m})
-                )?;
+            for policy in [Policy::Shared, Policy::Separate, Policy::LoadAware] {
+                for d in [1, 2, 4, 8] {
+                    let cfg = Config {
+                        policy,
+                        prefill_workers,
+                        decode_workers: d,
+                        queue_capacity,
+                        prefill_tokens_per_second: prefill_rate,
+                        decode_tokens_per_second: decode_rate,
+                    };
+                    let m = simulate(w.clone(), &cfg)?;
+                    writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({"policy":policy,"prefill_workers":prefill_workers,"decode_workers":d,"metrics":m})
+                    )?;
+                }
             }
         }
     }
