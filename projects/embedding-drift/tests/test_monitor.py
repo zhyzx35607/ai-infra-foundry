@@ -44,3 +44,25 @@ def test_shifted_batch_triggers_actionable_diagnostics_deterministically():
     assert first["status"] == "alert"
     assert any(alert["type"] == "dimension_drift" and alert["index"] == 0
                for alert in first["alerts"])
+
+
+def test_report_discloses_estimator_limits_and_window_identity():
+    reference, batch = Summary(2, seed=3), Summary(2, seed=3)
+    for _ in range(10):
+        reference.add([0.0, 1.0])
+        batch.add([0.0, 1.0])
+    batch.window_id = "corpus-2026-12-01"
+    report = compare(reference, batch)
+    assert report["status"] == "ok"
+    assert report["window_id"] == batch.window_id
+    assert report["estimator"]["finite_sample_confidence"] is None
+    assert report["estimator"]["norm_histogram_saturated"] == 0
+
+
+def test_compare_rejects_empty_and_invalid_thresholds():
+    populated, empty = Summary(1), Summary(1)
+    populated.add([1.0])
+    with pytest.raises(ValueError, match="both contain"):
+        compare(populated, empty)
+    with pytest.raises(ValueError, match="positive"):
+        compare(populated, populated, mean_threshold=0)

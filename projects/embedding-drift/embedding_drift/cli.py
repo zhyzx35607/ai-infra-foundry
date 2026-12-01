@@ -23,6 +23,7 @@ def _parser() -> argparse.ArgumentParser:
     reference.add_argument("--projections", type=int, default=16)
     reference.add_argument("--max-rows", type=int, default=10_000_000)
     reference.add_argument("--max-line-bytes", type=int, default=1_000_000)
+    reference.add_argument("--window-id")
     check = sub.add_parser("compare", help="compare a JSONL batch to a reference")
     check.add_argument("reference")
     check.add_argument("input")
@@ -33,6 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--projection-cdf-threshold", type=float, default=0.2)
     check.add_argument("--max-rows", type=int, default=10_000_000)
     check.add_argument("--max-line-bytes", type=int, default=1_000_000)
+    check.add_argument("--window-id")
     synth = sub.add_parser("generate", help="write seeded synthetic JSONL embeddings")
     synth.add_argument("output")
     synth.add_argument("--rows", type=int, default=1000)
@@ -63,13 +65,17 @@ def main(argv: list[str] | None = None) -> int:
             summary = load_summary(args.input, args.dimension, seed=args.seed,
                                    projection_count=args.projections, max_rows=args.max_rows,
                                    max_line_bytes=args.max_line_bytes)
+            summary.window_id = args.window_id
             Path(args.output).write_text(json.dumps(summary.to_dict(), sort_keys=True, indent=2) + "\n",
                                          encoding="utf-8")
             return 0
         raw = json.loads(Path(args.reference).read_text(encoding="utf-8"))
         reference = Summary(raw["dimension"], seed=raw["seed"],
                             projection_count=len(raw["projections"]),
-                            histogram_bins=len(raw["norm_histogram"]["counts"]))
+                            histogram_bins=int(raw["norm_histogram"]["bins"]))
+        reference.window_id = raw.get("window_id")
+        if not isinstance(raw["count"], int) or raw["count"] < 1:
+            raise ValueError("reference count must be a positive integer")
         reference.count = raw["count"]
         from .summary import Histogram, Moments
         reference.dimensions = [Moments(int(item["count"]), float(item["mean"]),
@@ -87,10 +93,16 @@ def main(argv: list[str] | None = None) -> int:
                                  for item in raw["projections"]]
         for hist, data in zip(reference.projection_histograms, raw["projection_histograms"]):
             restore(hist, data)
+        if len(raw["dimensions"]) != reference.dimension or len(raw["projection_histograms"]) != reference.projection_count:
+            raise ValueError("reference summary dimensions or projections are inconsistent")
+        if any(moment.count != reference.count for moment in reference.dimensions +
+               reference.projections) or reference.norms.count != reference.count:
+            raise ValueError("reference summary moment counts are inconsistent")
         batch = load_summary(args.input, reference.dimension, seed=reference.seed,
                              projection_count=reference.projection_count,
                              histogram_bins=reference.norm_histogram.bins,
                              max_rows=args.max_rows, max_line_bytes=args.max_line_bytes)
+        batch.window_id = args.window_id
         report = compare(reference, batch, mean_threshold=args.mean_threshold,
                          variance_ratio_threshold=args.variance_ratio_threshold,
                          norm_cdf_threshold=args.norm_cdf_threshold,

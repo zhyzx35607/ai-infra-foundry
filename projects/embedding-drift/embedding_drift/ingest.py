@@ -11,6 +11,8 @@ from .summary import Summary
 
 def ingest(stream: TextIO, summary: Summary, *, max_rows: int = 10_000_000,
            max_line_bytes: int = 1_000_000) -> int:
+    if max_rows < 1 or max_line_bytes < 1:
+        raise ValueError("max_rows and max_line_bytes must be positive")
     count = 0
     for line_number, line in enumerate(stream, 1):
         if len(line.encode("utf-8")) > max_line_bytes:
@@ -26,7 +28,10 @@ def ingest(stream: TextIO, summary: Summary, *, max_rows: int = 10_000_000,
         vector = record.get("embedding") if isinstance(record, dict) else record
         if not isinstance(vector, list) or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vector):
             raise ValueError(f"line {line_number}: expected a numeric embedding array")
-        values = [float(v) for v in vector]
+        try:
+            values = [float(v) for v in vector]
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"line {line_number}: embedding values must be finite numbers") from exc
         if any(not math.isfinite(v) for v in values):
             raise ValueError(f"line {line_number}: embedding values must be finite")
         try:

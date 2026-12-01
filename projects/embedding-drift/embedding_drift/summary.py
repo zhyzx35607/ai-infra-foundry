@@ -85,6 +85,11 @@ class Histogram:
             distance = max(distance, abs(cumulative_a - cumulative_b))
         return distance
 
+    @property
+    def saturated(self) -> int:
+        """Number of observations outside the histogram's configured support."""
+        return self.underflow + self.overflow
+
     def to_dict(self) -> dict[str, object]:
         return {"bins": self.bins, "low": self.low, "high": self.high,
                 "counts": self.counts, "underflow": self.underflow, "overflow": self.overflow}
@@ -96,6 +101,7 @@ class Summary:
     seed: int = 17
     projection_count: int = 16
     histogram_bins: int = 64
+    window_id: str | None = None
     norm_range: tuple[float, float] = (0.0, 100.0)
     count: int = 0
     dimensions: list[Moments] = field(init=False)
@@ -105,8 +111,8 @@ class Summary:
     projection_histograms: list[Histogram] = field(init=False)
 
     def __post_init__(self) -> None:
-        if self.dimension < 1 or self.projection_count < 1:
-            raise ValueError("dimension and projection_count must be positive")
+        if self.dimension < 1 or self.projection_count < 1 or self.histogram_bins < 2:
+            raise ValueError("dimension and projection_count must be positive and histogram_bins >= 2")
         self.dimensions = [Moments() for _ in range(self.dimension)]
         self.norm_histogram = Histogram(self.histogram_bins, *self.norm_range)
         rng = random.Random(self.seed)
@@ -155,6 +161,13 @@ class Summary:
 
     def to_dict(self) -> dict[str, object]:
         return {"dimension": self.dimension, "count": self.count, "seed": self.seed,
+                "window_id": self.window_id,
+                "estimator": {"projection_method": "seeded_rademacher",
+                              "projection_count": self.projection_count,
+                              "histogram_bins": self.histogram_bins,
+                              "histogram_support": "fixed; underflow and overflow reported",
+                              "cdf_distance": "binned empirical CDF; resolution limited by bin width",
+                              "confidence": "no inferential confidence interval; descriptive estimates"},
                 "dimensions": [moment.to_dict() for moment in self.dimensions],
                 "norm": self.norms.to_dict(), "norm_histogram": self.norm_histogram.to_dict(),
                 "projections": [moment.to_dict() for moment in self.projections],

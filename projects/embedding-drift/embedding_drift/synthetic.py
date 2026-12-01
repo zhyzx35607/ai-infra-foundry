@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import random
-import tracemalloc
+import sys
 from pathlib import Path
 from time import perf_counter
 
@@ -25,14 +25,20 @@ def benchmark(*, sizes: list[int], dimension: int, seed: int = 17) -> list[dict[
     for rows in sizes:
         rng = random.Random(seed)
         summary = Summary(dimension, seed=seed)
-        tracemalloc.start()
         started = perf_counter()
         for _ in range(rows):
             summary.add([rng.gauss(0.0, 1.0) for _ in range(dimension)])
         elapsed = perf_counter() - started
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+        retained_bytes = sys.getsizeof(summary) + sys.getsizeof(summary.dimensions)
+        retained_bytes += sum(sys.getsizeof(item) for item in summary.dimensions)
+        retained_bytes += sys.getsizeof(summary.projections)
+        retained_bytes += sum(sys.getsizeof(item) for item in summary.projections)
+        retained_bytes += sys.getsizeof(summary.norm_histogram.counts)
+        retained_bytes += sum(sys.getsizeof(hist.counts) +
+                              sum(sys.getsizeof(count) for count in hist.counts)
+                              for hist in summary.projection_histograms)
         results.append({"rows": rows, "dimension": dimension, "seconds": elapsed,
                         "rows_per_second": rows / elapsed if elapsed else 0.0,
-                        "peak_traced_bytes": peak, "summary_count": summary.count})
+                        "retained_summary_bytes_estimate": retained_bytes,
+                        "summary_count": summary.count})
     return results
