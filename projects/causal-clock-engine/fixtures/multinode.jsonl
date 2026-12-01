@@ -1,0 +1,4 @@
+{"node":1,"event":"start","physical_ms":1000}
+{"node":2,"event":"start","physical_ms":998}
+{"node":2,"event":"after-a","physical_ms":999,"observes":{"physical_ms":1000,"logical":0,"node":1},"depends_on":"start"}
+{"node":1,"event":"local-next","physical_ms":900}
