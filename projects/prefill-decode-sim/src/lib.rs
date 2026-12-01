@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -61,28 +60,32 @@ pub struct Metrics {
 
 fn quantile(xs: &[f64], q: f64) -> f64 {
     if xs.is_empty() {
-        return 0.0;
+        0.0
+    } else {
+        xs[((xs.len() - 1) as f64 * q).ceil() as usize]
     }
-    let i = ((xs.len() - 1) as f64 * q).ceil() as usize;
-    xs[i]
 }
-fn assign(available: &mut [f64], arrival: f64, cost: f64) -> (f64, f64) {
-    let i = available
-        .iter()
+fn earliest(v: &[f64]) -> usize {
+    v.iter()
         .enumerate()
-        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(Ordering::Equal))
+        .min_by(|a, b| a.1.total_cmp(b.1))
         .map(|x| x.0)
-        .unwrap_or(0);
-    let start = arrival.max(available[i]);
-    let done = start + cost;
-    available[i] = done;
-    (start, done)
+        .unwrap_or(0)
+}
+fn mean(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        0.0
+    } else {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
 }
 
 pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metrics> {
     if cfg.prefill_workers == 0
         || cfg.decode_workers == 0
+        || !cfg.prefill_tokens_per_second.is_finite()
         || cfg.prefill_tokens_per_second <= 0.0
+        || !cfg.decode_tokens_per_second.is_finite()
         || cfg.decode_tokens_per_second <= 0.0
         || cfg.queue_capacity == 0
     {
@@ -90,94 +93,126 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
     }
     workload.sort_by(|a, b| {
         a.arrival
-            .partial_cmp(&b.arrival)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&b.arrival)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let mut prefill = vec![0.0; cfg.prefill_workers];
-    let mut decode = vec![0.0; cfg.decode_workers];
-    let mut waits = Vec::new();
-    let mut ttfts = Vec::new();
-    let mut itls = Vec::new();
-    let (mut rejected, mut misses, mut completed, mut total_tokens, mut pbusy, mut dbusy, mut end) =
-        (0, 0, 0, 0u64, 0.0, 0.0, 0.0f64);
-    for (idx, r) in workload.iter().enumerate() {
-        if r.arrival < 0.0 || !r.arrival.is_finite() || r.prompt_tokens == 0 || r.output_tokens == 0
+    for r in &workload {
+        if !r.arrival.is_finite()
+            || r.arrival < 0.0
+            || r.prompt_tokens == 0
+            || r.output_tokens == 0
+            || r.deadline.is_some_and(|d| !d.is_finite())
         {
             anyhow::bail!("invalid request {}", r.id);
         }
-        if idx >= cfg.queue_capacity {
+    }
+    let mut p = vec![0.0; cfg.prefill_workers];
+    let mut d = vec![0.0; cfg.decode_workers];
+    let mut shared = vec![0.0; cfg.prefill_workers.min(cfg.decode_workers)];
+    let mut last_admitted = Vec::<f64>::new();
+    let (mut rejected, mut misses, mut completed) = (0, 0, 0);
+    let (mut pbusy, mut dbusy, mut end, mut tokens) = (0.0_f64, 0.0_f64, 0.0_f64, 0u64);
+    let mut waits = Vec::new();
+    let mut ttfts = Vec::new();
+    let mut itls = Vec::new();
+    for r in workload.iter() {
+        // Capacity bounds requests concurrently in service or waiting. Expired slots drain before arrivals.
+        last_admitted.retain(|done| *done > r.arrival);
+        if last_admitted.len() >= cfg.queue_capacity {
             rejected += 1;
             continue;
         }
         let pcost = r.prompt_tokens as f64 / cfg.prefill_tokens_per_second;
-        let (ps, pdone) = assign(&mut prefill, r.arrival, pcost);
-        pbusy += pcost;
-        waits.push(ps - r.arrival);
         let dcost = 1.0 / cfg.decode_tokens_per_second;
-        let (ds, first) = assign(&mut decode, pdone, dcost);
+        let (ps, pdone, dfirst, done);
+        match cfg.policy {
+            Policy::Separate => {
+                let pi = earliest(&p);
+                ps = r.arrival.max(p[pi]);
+                pdone = ps + pcost;
+                p[pi] = pdone;
+                let di = earliest(&d);
+                let ds = pdone.max(d[di]);
+                dfirst = ds + dcost;
+                done = ds + dcost * r.output_tokens as f64;
+                d[di] = done;
+            }
+            Policy::Shared => {
+                let i = earliest(&shared);
+                ps = r.arrival.max(shared[i]);
+                pdone = ps + pcost;
+                dfirst = pdone + dcost;
+                done = pdone + dcost * r.output_tokens as f64;
+                shared[i] = done;
+            }
+            Policy::LoadAware => {
+                // Compare the predicted completion of each route, including its stage queue.
+                let pi = earliest(&p);
+                let di = earliest(&d);
+                let pstart = r.arrival.max(p[pi]);
+                let pfinish = pstart + pcost;
+                let dstart = pfinish.max(d[di]);
+                let predicted = dstart + dcost * r.output_tokens as f64;
+                let si = earliest(&shared);
+                let sstart = r.arrival.max(shared[si]);
+                let spfinish = sstart + pcost;
+                let spred = spfinish + dcost * r.output_tokens as f64;
+                if spred < predicted {
+                    ps = sstart;
+                    pdone = spfinish;
+                    dfirst = spfinish + dcost;
+                    done = spred;
+                    shared[si] = done;
+                } else {
+                    ps = pstart;
+                    pdone = pfinish;
+                    dfirst = dstart + dcost;
+                    done = predicted;
+                    p[pi] = pdone;
+                    d[di] = done;
+                }
+            }
+        }
+        last_admitted.push(done);
+        pbusy += pcost;
         dbusy += dcost * r.output_tokens as f64;
-        let done = first + dcost * (r.output_tokens.saturating_sub(1)) as f64;
-        // Reserve each request's decode worker through its complete token stream.
-        let worker = decode
-            .iter()
-            .position(|v| (*v - done).abs() < 1e-9)
-            .unwrap_or(0);
-        decode[worker] = done;
-        dbusy += dcost * (r.output_tokens.saturating_sub(1)) as f64;
-        end = end.max(done);
-        total_tokens += r.output_tokens as u64;
-        ttfts.push(first - r.arrival);
+        waits.push(ps - r.arrival);
+        ttfts.push(dfirst - r.arrival);
         if r.output_tokens > 1 {
-            itls.push(dcost);
+            itls.push(dcost)
         }
-        if r.deadline.is_some_and(|d| done > d) {
-            misses += 1;
+        end = end.max(done);
+        tokens += r.output_tokens as u64;
+        if r.deadline.is_some_and(|deadline| done > deadline) {
+            misses += 1
         } else {
-            completed += 1;
+            completed += 1
         }
-        let _ = ds;
+        let _ = pdone;
     }
     waits.sort_by(f64::total_cmp);
-    let makespan = end;
     Ok(Metrics {
         requests: workload.len(),
         rejected,
         deadline_misses: misses,
         completed,
-        mean_queue_delay_seconds: if waits.is_empty() {
-            0.0
-        } else {
-            waits.iter().sum::<f64>() / waits.len() as f64
-        },
+        mean_queue_delay_seconds: mean(&waits),
         p50_queue_delay_seconds: quantile(&waits, 0.5),
         p95_queue_delay_seconds: quantile(&waits, 0.95),
-        mean_time_to_first_token_seconds: if ttfts.is_empty() {
-            0.0
-        } else {
-            ttfts.iter().sum::<f64>() / ttfts.len() as f64
-        },
-        mean_inter_token_latency_seconds: if itls.is_empty() {
-            0.0
-        } else {
-            itls.iter().sum::<f64>() / itls.len() as f64
-        },
-        tokens_per_second: if makespan > 0.0 {
-            total_tokens as f64 / makespan
+        mean_time_to_first_token_seconds: mean(&ttfts),
+        mean_inter_token_latency_seconds: mean(&itls),
+        tokens_per_second: if end > 0.0 { tokens as f64 / end } else { 0.0 },
+        prefill_utilization: if end > 0.0 {
+            pbusy / (end * cfg.prefill_workers as f64)
         } else {
             0.0
         },
-        prefill_utilization: if makespan > 0.0 {
-            pbusy / (makespan * cfg.prefill_workers as f64)
+        decode_utilization: if end > 0.0 {
+            dbusy / (end * cfg.decode_workers as f64)
         } else {
             0.0
         },
-        decode_utilization: if makespan > 0.0 {
-            dbusy / (makespan * cfg.decode_workers as f64)
-        } else {
-            0.0
-        },
-        makespan_seconds: makespan,
+        makespan_seconds: end,
         prefill_service_rate: cfg.prefill_tokens_per_second,
     })
 }
