@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-async-lock-analyzer"
+version = "0.1.0"
+description = "Bounded static asyncio lock-order deadlock analyzer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+async-lock-analyzer = "async_lock_analyzer.cli:main"
+
+[tool.setuptools]
+packages = ["async_lock_analyzer"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
