@@ -1,0 +1,4 @@
+{"id":"within-tolerance","expected":{"score":1.0,"payload":{"status":"ok"}},"actual":{"score":1.1,"payload":{"status":"ok"}},"config":{"version":1,"numeric_tolerances":{"/score":0.1},"ignore_paths":[]}}
+{"id":"schema-path","expected":{"result":{"label":"ready"}},"actual":{"result":{}},"config":{"version":1,"required_paths":["/result/label"]}}
+{"id":"normalized-text-pass","expected":"  Hello   WORLD ","actual":"hello world","config":{"version":1,"text":{"mode":"normalized","threshold":1.0}}}
+{"id":"overlap-threshold-fail","expected":"alpha beta gamma","actual":"alpha delta","config":{"version":1,"text":{"mode":"token_overlap","threshold":0.5}}}
