@@ -1,0 +1,16 @@
+[package]
+name = "dataset-lineage"
+version = "0.1.0"
+edition = "2021"
+description = "Content-addressed dataset snapshots and verifiable deltas"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[[bin]]
+name = "dataset-lineage"
+path = "src/main.rs"
