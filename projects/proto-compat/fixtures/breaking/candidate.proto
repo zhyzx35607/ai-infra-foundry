@@ -1,0 +1,4 @@
+syntax = "proto3";
+package example;
+message Event { string id = 1; string count = 2; }
+enum State { UNKNOWN = 0; READY = 2; }
