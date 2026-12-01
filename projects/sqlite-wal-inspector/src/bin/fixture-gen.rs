@@ -23,13 +23,13 @@ fn checksum(bytes: &[u8], mut s1: u32, mut s2: u32) -> (u32, u32) {
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: wal-fixture-gen <output.wal> <frames> [--corrupt|--truncate]");
+        eprintln!("Usage: wal-fixture-gen <output.wal> <frames> [--corrupt|--truncate|--salt-mismatch]");
         std::process::exit(2);
     }
     let path = PathBuf::from(&args[0]);
     let frames: u64 = args[1].parse().expect("frames must be an integer");
     let mode = args.get(2).map(String::as_str).unwrap_or("");
-    if !["", "--corrupt", "--truncate"].contains(&mode) {
+    if !["", "--corrupt", "--truncate", "--salt-mismatch"].contains(&mode) {
         eprintln!("unknown fixture mode: {mode}");
         std::process::exit(2);
     }
@@ -52,7 +52,7 @@ fn main() -> io::Result<()> {
         frame.extend_from_slice(&(((frame_no - 1) % 64 + 1) as u32).to_be_bytes());
         frame.extend_from_slice(&(if frame_no % 5 == 0 { 64u32 } else { 0 }).to_be_bytes());
         frame.extend_from_slice(&salt1.to_be_bytes());
-        frame.extend_from_slice(&salt2.to_be_bytes());
+        frame.extend_from_slice(&(if mode == "--salt-mismatch" && frame_no == frames { salt2 ^ 1 } else { salt2 }).to_be_bytes());
         let mut checksum_input = frame[..8].to_vec();
         checksum_input.extend_from_slice(&page);
         let sum = checksum(&checksum_input, rolling.0, rolling.1);

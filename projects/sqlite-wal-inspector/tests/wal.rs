@@ -59,6 +59,11 @@ fn reports_latest_commit_and_uncommitted_frames() {
     assert_eq!(report.latest_commit_frame, Some(2));
     assert_eq!(report.committed_page_count, Some(2));
     assert_eq!(report.frames_after_commit, 1);
+    assert_eq!(report.commits.len(), 1);
+    assert_eq!(report.commits[0].frame, 2);
+    assert_eq!(report.valid_ranges[0].start_offset, 32);
+    assert_eq!(report.valid_ranges[0].last_frame, 3);
+    assert_eq!(report.frames[2].status, "valid");
     assert!(report.diagnostics.is_empty());
 }
 
@@ -67,6 +72,7 @@ fn diagnoses_torn_salt_and_checksum_tails() {
     let torn = inspect(Cursor::new(fixture("torn"))).unwrap();
     assert_eq!(torn.incomplete_tail_bytes, 24 + PAGE / 2);
     assert_eq!(torn.diagnostics.last().unwrap().kind, "torn_frame");
+    assert_eq!(torn.incomplete_ranges[0].start_offset, 32 + 2 * (24 + PAGE) as u64);
     let salt = inspect(Cursor::new(fixture("salt"))).unwrap();
     assert_eq!(salt.valid_frames, 2);
     assert_eq!(salt.diagnostics.last().unwrap().kind, "salt_mismatch");

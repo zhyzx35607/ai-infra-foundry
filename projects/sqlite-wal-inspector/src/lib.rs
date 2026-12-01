@@ -28,7 +28,35 @@ pub struct Analysis {
     pub committed_page_count: Option<u32>,
     pub frames_after_commit: u64,
     pub incomplete_tail_bytes: usize,
+    pub commits: Vec<Commit>,
+    pub frames: Vec<FrameDiagnostic>,
+    pub valid_ranges: Vec<FrameRange>,
+    pub corrupt_ranges: Vec<FrameRange>,
+    pub incomplete_ranges: Vec<FrameRange>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Commit {
+    pub frame: u64,
+    pub page_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameRange {
+    pub first_frame: u64,
+    pub last_frame: u64,
+    pub start_offset: u64,
+    pub end_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameDiagnostic {
+    pub frame: u64,
+    pub offset: u64,
+    pub page_number: Option<u32>,
+    pub commit_page_count: Option<u32>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,8 +192,22 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
         committed_page_count: None,
         frames_after_commit: 0,
         incomplete_tail_bytes: 0,
+        commits: Vec::new(),
+        frames: Vec::new(),
+        valid_ranges: Vec::new(),
+        corrupt_ranges: Vec::new(),
+        incomplete_ranges: Vec::new(),
         diagnostics,
     };
+    if (h1, h2) != (expected_1, expected_2) {
+        analysis.corrupt_ranges.push(FrameRange {
+            first_frame: 0,
+            last_frame: 0,
+            start_offset: 0,
+            end_offset: HEADER_SIZE as u64,
+        });
+        return Ok(analysis);
+    }
     let mut offset = HEADER_SIZE as u64;
     let mut rolling = (expected_1, expected_2);
     let mut frame = vec![0u8; FRAME_HEADER_SIZE + page_size as usize];
@@ -188,6 +230,19 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
                 offset,
                 message: format!("incomplete frame: received {n} of {} bytes", frame.len()),
             });
+            analysis.frames.push(FrameDiagnostic {
+                frame: analysis.frames_seen,
+                offset,
+                page_number: (n >= 4).then(|| be(&frame[..4])),
+                commit_page_count: (n >= 8).then(|| be(&frame[4..8])),
+                status: "incomplete".into(),
+            });
+            analysis.incomplete_ranges.push(FrameRange {
+                first_frame: analysis.frames_seen,
+                last_frame: analysis.frames_seen,
+                start_offset: offset,
+                end_offset: offset + n as u64,
+            });
             break;
         }
         let page_no = be(&frame[0..4]);
@@ -202,6 +257,19 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
                 offset: offset + 8,
                 message: format!("frame salts ({salt1:08x}, {salt2:08x}) do not match WAL header"),
             });
+            analysis.frames.push(FrameDiagnostic {
+                frame: analysis.frames_seen,
+                offset,
+                page_number: Some(page_no),
+                commit_page_count: Some(commit_pages),
+                status: "corrupt".into(),
+            });
+            analysis.corrupt_ranges.push(FrameRange {
+                first_frame: analysis.frames_seen,
+                last_frame: analysis.frames_seen,
+                start_offset: offset,
+                end_offset: offset + frame.len() as u64,
+            });
             break;
         }
         let mut checksum_input = Vec::with_capacity(FRAME_HEADER_SIZE - 8 + page_size as usize);
@@ -210,6 +278,19 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
         let computed = checksum(&checksum_input, rolling.0, rolling.1, order);
         if computed != (stored1, stored2) {
             analysis.diagnostics.push(Diagnostic { kind: "checksum_failure".into(), offset: offset + 16, message: format!("frame {} checksum mismatch: stored ({stored1:08x}, {stored2:08x}), computed ({:08x}, {:08x})", analysis.frames_seen, computed.0, computed.1) });
+            analysis.frames.push(FrameDiagnostic {
+                frame: analysis.frames_seen,
+                offset,
+                page_number: Some(page_no),
+                commit_page_count: Some(commit_pages),
+                status: "corrupt".into(),
+            });
+            analysis.corrupt_ranges.push(FrameRange {
+                first_frame: analysis.frames_seen,
+                last_frame: analysis.frames_seen,
+                start_offset: offset,
+                end_offset: offset + frame.len() as u64,
+            });
             break;
         }
         if page_no == 0 {
@@ -218,13 +299,48 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
                 offset,
                 message: "frame page number must be nonzero".into(),
             });
+            analysis.frames.push(FrameDiagnostic {
+                frame: analysis.frames_seen,
+                offset,
+                page_number: Some(page_no),
+                commit_page_count: Some(commit_pages),
+                status: "corrupt".into(),
+            });
+            analysis.corrupt_ranges.push(FrameRange {
+                first_frame: analysis.frames_seen,
+                last_frame: analysis.frames_seen,
+                start_offset: offset,
+                end_offset: offset + frame.len() as u64,
+            });
             break;
         }
         rolling = computed;
         analysis.valid_frames += 1;
+        analysis.frames.push(FrameDiagnostic {
+            frame: analysis.frames_seen,
+            offset,
+            page_number: Some(page_no),
+            commit_page_count: Some(commit_pages),
+            status: "valid".into(),
+        });
+        if let Some(range) = analysis.valid_ranges.last_mut() {
+            range.last_frame = analysis.frames_seen;
+            range.end_offset = offset + frame.len() as u64;
+        } else {
+            analysis.valid_ranges.push(FrameRange {
+                first_frame: analysis.frames_seen,
+                last_frame: analysis.frames_seen,
+                start_offset: offset,
+                end_offset: offset + frame.len() as u64,
+            });
+        }
         if commit_pages != 0 {
             analysis.latest_commit_frame = Some(analysis.valid_frames);
             analysis.committed_page_count = Some(commit_pages);
+            analysis.commits.push(Commit {
+                frame: analysis.valid_frames,
+                page_count: commit_pages,
+            });
             analysis.frames_after_commit = 0;
         } else if analysis.latest_commit_frame.is_some() {
             analysis.frames_after_commit += 1;
