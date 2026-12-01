@@ -1,14 +1,16 @@
 # wasm-fuel-meter
 
-`wasm-fuel-meter` statically inspects WebAssembly core modules. It never instantiates or executes the input. Reports include a deterministic instruction-cost estimate, memory declarations, imports, start-function risk, and configured-budget findings.
+`wasm-fuel-meter` statically parses WebAssembly core modules and emits deterministic fuel reports without executing modules. It bounds module size, vectors, names, and function bodies, and reports malformed input with the relevant byte offset.
+
+Run it with a versioned cost profile:
 
 ```sh
-cargo run --manifest-path projects/wasm-fuel-meter/Cargo.toml -- projects/wasm-fuel-meter/fixtures/normal.wasm
-cargo run --manifest-path projects/wasm-fuel-meter/Cargo.toml -- projects/wasm-fuel-meter/fixtures/loop.wasm --fuel 100 --loop-multiplier 100 --human
+cargo run --manifest-path projects/wasm-fuel-meter/Cargo.toml -- projects/wasm-fuel-meter/fixtures/normal.wasm --profile projects/wasm-fuel-meter/cost-profile.v1.json
+cargo run --manifest-path projects/wasm-fuel-meter/Cargo.toml -- projects/wasm-fuel-meter/fixtures/normal.wasm --profile projects/wasm-fuel-meter/cost-profile.v1.json --human
 ```
 
-JSON is the default output. Add `--human` for a readable report. Opcode costs can be set with repeated `--opcode-cost OPCODE=COST` options, where the opcode is decimal or hexadecimal, for example `--opcode-cost 0x10=15`. `--default-opcode-cost` sets the cost for unspecified opcodes.
+The profile schema is shown in `cost-profile.v1.json`. `instruction_costs` maps decimal or `0x` opcode strings to costs. `host_import_costs` maps `module.name` to an explicit call charge. Unconfigured imports have zero host charge. JSON output is the default and uses stable field ordering and sorted uncertainty entries. `--fuel N` sets the budget.
 
-Loop estimates multiply the function's instruction sum by `loop_multiplier` once for each syntactic loop, capped at eight loops per function. This is a conservative heuristic, not a runtime upper bound. The analyzer reports the assumption with the estimate. It does not expand direct or indirect call targets, and it flags call-bearing modules because repeated calls and recursion can exceed the estimate. SIMD and atomic instructions are rejected with an explicit diagnostic because this scanner does not decode their immediates. The CLI reads at most the configured module-size limit plus one byte. Names, vectors, imports, and function bodies also have parser bounds.
+Each function reports its local instruction cost, direct host-call charges, total local cost, and reachable cost. The module cost sums each defined function once. Reachable cost recursively includes direct callees. Recursion is cut at the active call-stack cycle and reported as uncertainty. Indirect calls and table dispatch are reported as uncertain because their targets and repetition counts cannot be inferred statically. These figures are estimates, not runtime upper bounds. Loop bodies are counted once, so workloads with repeated loops can exceed the estimate.
 
-Fixtures contain small hand-encoded valid and malformed modules for deterministic estimates, import/start/memory findings, fuel limit enforcement, truncation, and oversized input behavior.
+SIMD and atomic opcodes and unsupported encodings are rejected with an offset-bearing diagnostic. Tests cover deterministic reporting, resource/import handling, malformed input, and limits.

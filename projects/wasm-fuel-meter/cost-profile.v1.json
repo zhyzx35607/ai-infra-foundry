@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "default_instruction_cost": 1,
+  "instruction_costs": {},
+  "host_import_costs": {}
+}
