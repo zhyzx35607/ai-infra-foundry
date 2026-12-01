@@ -1,0 +1,10 @@
+[package]
+name = "parquet-schema-evolution"
+version = "0.1.0"
+edition = "2021"
+description = "Offline compatibility analyzer for versioned columnar schemas"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

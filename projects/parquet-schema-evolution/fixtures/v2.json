@@ -1,0 +1,10 @@
+{
+  "version": "v2",
+  "fields": [
+    {"name": "event", "id": 1, "type": {"kind": "struct", "fields": [
+      {"name": "count", "id": 2, "type": {"kind": "primitive", "name": "int32"}},
+      {"name": "label", "id": 3, "type": {"kind": "primitive", "name": "string"}},
+      {"name": "source", "id": 4, "nullable": true, "default": "unknown", "type": {"kind": "primitive", "name": "string"}}
+    ]}}
+  ]
+}
