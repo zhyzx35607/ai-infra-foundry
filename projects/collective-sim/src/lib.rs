@@ -4,32 +4,42 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Scenario {
     pub devices: Vec<String>,
+    #[serde(default)]
+    pub placements: BTreeMap<String, String>,
     pub links: Vec<Link>,
     pub tensor_bytes: u64,
     #[serde(default = "default_algorithms")]
     pub algorithms: Vec<Algorithm>,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub benchmark_sizes: Vec<u64>,
 }
 fn default_algorithms() -> Vec<Algorithm> {
     vec![Algorithm::Ring, Algorithm::Tree]
 }
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Link {
     pub from: String,
     pub to: String,
-    /// Bytes per second.
     pub bandwidth_bytes_per_sec: f64,
-    /// One-way propagation/launch latency in seconds.
     pub latency_sec: f64,
+    #[serde(default)]
+    pub contention_group: Option<String>,
 }
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Algorithm {
     Ring,
     Tree,
 }
-
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Collective {
+    AllReduce,
+    AllGather,
+    ReduceScatter,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Transfer {
     pub step: usize,
@@ -40,7 +50,6 @@ pub struct Transfer {
     pub start_sec: f64,
     pub finish_sec: f64,
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct LinkMetric {
     pub from: String,
@@ -49,20 +58,21 @@ pub struct LinkMetric {
     pub busy_sec: f64,
     pub utilization: f64,
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct ResultSet {
     pub algorithm: Algorithm,
+    pub collective: Collective,
     pub completion_time_sec: f64,
     pub total_bytes_sent: u64,
+    pub bottleneck: Option<String>,
     pub critical_path: Vec<Transfer>,
     pub links: Vec<LinkMetric>,
     pub schedule: Vec<Transfer>,
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct Output {
     pub schema_version: u32,
+    pub seed: u64,
     pub results: Vec<ResultSet>,
     pub comparison: Comparison,
 }
@@ -71,7 +81,6 @@ pub struct Comparison {
     pub faster: Option<Algorithm>,
     pub ring_over_tree_speedup: Option<f64>,
 }
-
 #[derive(Debug)]
 pub enum SimError {
     Invalid(String),
@@ -93,11 +102,21 @@ impl Scenario {
     pub fn simulate(&self) -> Result<Output, SimError> {
         self.validate()?;
         let mut results = Vec::new();
-        for &algorithm in &self.algorithms {
-            results.push(self.simulate_algorithm(algorithm)?);
+        for &a in &self.algorithms {
+            for c in [
+                Collective::AllReduce,
+                Collective::AllGather,
+                Collective::ReduceScatter,
+            ] {
+                results.push(self.run(a, c, self.tensor_bytes)?);
+            }
         }
-        let ring = results.iter().find(|r| r.algorithm == Algorithm::Ring);
-        let tree = results.iter().find(|r| r.algorithm == Algorithm::Tree);
+        let ring = results
+            .iter()
+            .find(|r| r.algorithm == Algorithm::Ring && r.collective == Collective::AllReduce);
+        let tree = results
+            .iter()
+            .find(|r| r.algorithm == Algorithm::Tree && r.collective == Collective::AllReduce);
         let (faster, speedup) = match (ring, tree) {
             (Some(r), Some(t)) if r.completion_time_sec < t.completion_time_sec => (
                 Some(Algorithm::Ring),
@@ -111,7 +130,8 @@ impl Scenario {
             _ => (None, None),
         };
         Ok(Output {
-            schema_version: 1,
+            schema_version: 2,
+            seed: self.seed,
             results,
             comparison: Comparison {
                 faster,
@@ -119,26 +139,24 @@ impl Scenario {
             },
         })
     }
-
     fn validate(&self) -> Result<(), SimError> {
         if self.devices.len() < 2 {
             return Err(SimError::Invalid(
                 "at least two devices are required".into(),
             ));
         }
-        let mut names = BTreeSet::new();
-        for d in &self.devices {
-            if d.is_empty() || !names.insert(d) {
-                return Err(SimError::Invalid(
-                    "device names must be nonempty and unique".into(),
-                ));
-            }
+        let names: BTreeSet<_> = self.devices.iter().collect();
+        if names.len() != self.devices.len() || self.devices.iter().any(String::is_empty) {
+            return Err(SimError::Invalid(
+                "device names must be nonempty and unique".into(),
+            ));
         }
         if self.algorithms.is_empty() {
             return Err(SimError::Invalid(
                 "at least one algorithm is required".into(),
             ));
         }
+        let mut edges = BTreeSet::new();
         for l in &self.links {
             if !names.contains(&l.from) || !names.contains(&l.to) || l.from == l.to {
                 return Err(SimError::Invalid(
@@ -146,79 +164,95 @@ impl Scenario {
                 ));
             }
             if !l.bandwidth_bytes_per_sec.is_finite()
-                || l.bandwidth_bytes_per_sec <= 0.0
+                || l.bandwidth_bytes_per_sec <= 0.
                 || !l.latency_sec.is_finite()
-                || l.latency_sec < 0.0
+                || l.latency_sec < 0.
             {
                 return Err(SimError::Invalid(
-                    "link bandwidth must be positive and latency nonnegative".into(),
+                    "bandwidth must be positive and latency nonnegative".into(),
+                ));
+            }
+            if !edges.insert((&l.from, &l.to)) {
+                return Err(SimError::Invalid("duplicate directed link".into()));
+            }
+        }
+        for d in self.placements.keys() {
+            if !names.contains(d) {
+                return Err(SimError::Invalid(
+                    "placement references unknown device".into(),
                 ));
             }
         }
         Ok(())
     }
-
     fn route(&self, from: &str, to: &str) -> Result<Vec<usize>, SimError> {
-        let mut queue = vec![from.to_owned()];
-        let mut prev: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut q = vec![from.to_owned()];
+        let mut prev = BTreeMap::<String, (String, usize)>::new();
         let mut seen = BTreeSet::from([from.to_owned()]);
-        let mut head = 0;
-        while head < queue.len() {
-            let at = queue[head].clone();
-            head += 1;
-            if at == to {
+        let mut h = 0;
+        while h < q.len() {
+            let a = q[h].clone();
+            h += 1;
+            if a == to {
                 break;
             }
-            let mut adjacent: Vec<_> = self
+            let mut adj: Vec<_> = self
                 .links
                 .iter()
                 .enumerate()
-                .filter(|(_, l)| l.from == at)
+                .filter(|(_, l)| l.from == a)
                 .collect();
-            adjacent.sort_by(|a, b| a.1.to.cmp(&b.1.to));
-            for (idx, l) in adjacent {
+            adj.sort_by(|a, b| a.1.to.cmp(&b.1.to));
+            for (i, l) in adj {
                 if seen.insert(l.to.clone()) {
-                    prev.insert(l.to.clone(), (at.clone(), idx));
-                    queue.push(l.to.clone());
+                    prev.insert(l.to.clone(), (a.clone(), i));
+                    q.push(l.to.clone())
                 }
             }
         }
         if !seen.contains(to) {
             return Err(SimError::NoRoute(from.into(), to.into()));
         }
-        let mut route = Vec::new();
-        let mut at = to.to_owned();
-        while at != from {
-            let (p, i) = prev[&at].clone();
-            route.push(i);
-            at = p;
+        let mut p = Vec::new();
+        let mut a = to.to_owned();
+        while a != from {
+            let (x, i) = prev[&a].clone();
+            p.push(i);
+            a = x
         }
-        route.reverse();
-        Ok(route)
+        p.reverse();
+        Ok(p)
     }
-
-    fn simulate_algorithm(&self, algorithm: Algorithm) -> Result<ResultSet, SimError> {
+    fn run(
+        &self,
+        algorithm: Algorithm,
+        collective: Collective,
+        bytes: u64,
+    ) -> Result<ResultSet, SimError> {
         let n = self.devices.len();
-        let mut ops: Vec<(usize, String, String, String, u64)> = Vec::new();
-        match algorithm {
-            Algorithm::Ring => {
-                let chunk = self.tensor_bytes / n as u64;
-                let rem = self.tensor_bytes % n as u64;
-                let sizes: Vec<u64> = (0..n)
-                    .map(|i| chunk + u64::from((i as u64) < rem))
-                    .collect();
-                for step in 0..n - 1 {
-                    for rank in 0..n {
-                        let ci = (rank + n - step) % n;
-                        ops.push((
-                            step,
-                            "reduce_scatter".into(),
-                            self.devices[rank].clone(),
-                            self.devices[(rank + 1) % n].clone(),
-                            sizes[ci],
-                        ));
-                    }
+        let mut ops = Vec::<(usize, String, String, String, u64)>::new();
+        let chunk = bytes / n as u64;
+        let rem = bytes % n as u64;
+        let sizes: Vec<_> = (0..n)
+            .map(|i| chunk + u64::from((i as u64) < rem))
+            .collect();
+        let mut push_ring = |phase: &str, rounds: usize, offset: usize, payloads: &[u64]| {
+            for step in 0..rounds {
+                for rank in 0..n {
+                    let ci = (rank + n - step + offset) % n;
+                    ops.push((
+                        step,
+                        phase.into(),
+                        self.devices[rank].clone(),
+                        self.devices[(rank + 1) % n].clone(),
+                        payloads[ci],
+                    ));
                 }
+            }
+        };
+        match (algorithm, collective) {
+            (Algorithm::Ring, Collective::AllReduce) => {
+                push_ring("reduce_scatter", n - 1, 0, &sizes);
                 for step in 0..n - 1 {
                     for rank in 0..n {
                         let ci = (rank + n - step + 1) % n;
@@ -232,109 +266,116 @@ impl Scenario {
                     }
                 }
             }
-            Algorithm::Tree => {
+            (Algorithm::Ring, Collective::ReduceScatter) => {
+                push_ring("reduce_scatter", n - 1, 0, &sizes)
+            }
+            (Algorithm::Ring, Collective::AllGather) => push_ring("all_gather", n - 1, 0, &sizes),
+            (Algorithm::Tree, Collective::AllReduce) => {
                 let mut stride = 1;
                 let mut step = 0;
                 while stride < n {
-                    for rank in 0..n {
-                        if rank % (stride * 2) == 0 && rank + stride < n {
+                    for r in 0..n {
+                        if r % (stride * 2) == 0 && r + stride < n {
                             ops.push((
                                 step,
                                 "reduce".into(),
-                                self.devices[rank + stride].clone(),
-                                self.devices[rank].clone(),
-                                self.tensor_bytes,
+                                self.devices[r + stride].clone(),
+                                self.devices[r].clone(),
+                                bytes,
                             ));
                         }
                     }
                     stride *= 2;
-                    step += 1;
+                    step += 1
                 }
                 let mut levels = Vec::new();
-                let mut width = 1;
-                while width < n {
-                    levels.push(width);
-                    width *= 2;
+                let mut w = 1;
+                while w < n {
+                    levels.push(w);
+                    w *= 2
                 }
-                for (step, &stride) in levels.iter().rev().enumerate() {
-                    for rank in 0..n {
-                        if rank % (stride * 2) == 0 && rank + stride < n {
+                for (s, &stride) in levels.iter().rev().enumerate() {
+                    for r in 0..n {
+                        if r % (stride * 2) == 0 && r + stride < n {
                             ops.push((
-                                step,
+                                s,
                                 "broadcast".into(),
-                                self.devices[rank].clone(),
-                                self.devices[rank + stride].clone(),
-                                self.tensor_bytes,
+                                self.devices[r].clone(),
+                                self.devices[r + stride].clone(),
+                                bytes,
                             ));
                         }
                     }
                 }
             }
-        }
-        let mut finish_by_link = vec![0.0f64; self.links.len()];
-        let mut byte_by_link = vec![0u64; self.links.len()];
-        let mut transfers: Vec<Transfer> = Vec::new();
-        let mut end_by_step = BTreeMap::<usize, (f64, usize)>::new();
-        let mut predecessor = Vec::<Option<usize>>::new();
-        let mut stage_ready = 0.0;
-        let mut stage_predecessor = None;
-        for (step, phase, from, to, bytes) in ops {
-            if step > 0 && !end_by_step.contains_key(&step) {
-                if let Some((time, idx)) = end_by_step.get(&(step - 1)).copied() {
-                    stage_ready = time;
-                    stage_predecessor = Some(idx);
+            (Algorithm::Tree, c) => {
+                let phase = if c == Collective::AllGather {
+                    "all_gather"
+                } else {
+                    "reduce_scatter"
+                };
+                let mut stride = 1;
+                let mut step = 0;
+                while stride < n {
+                    for r in 0..n {
+                        if r % (stride * 2) == 0 && r + stride < n {
+                            ops.push((
+                                step,
+                                phase.into(),
+                                if c == Collective::AllGather {
+                                    self.devices[r].clone()
+                                } else {
+                                    self.devices[r + stride].clone()
+                                },
+                                if c == Collective::AllGather {
+                                    self.devices[r + stride].clone()
+                                } else {
+                                    self.devices[r].clone()
+                                },
+                                bytes,
+                            ));
+                        }
+                    }
+                    stride *= 2;
+                    step += 1
                 }
             }
-            let route = self.route(&from, &to)?;
-            let (mut ready, mut pred) = (stage_ready, stage_predecessor);
-            let mut path = Vec::new();
-            for idx in route {
-                let l = &self.links[idx];
-                let link_pred = if finish_by_link[idx] > ready {
-                    transfers
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| t.from == l.from && t.to == l.to)
-                        .max_by(|a, b| a.1.finish_sec.total_cmp(&b.1.finish_sec))
-                        .map(|(i, _)| i)
-                } else {
-                    None
-                };
-                let start = ready.max(finish_by_link[idx]);
-                let finish = start + l.latency_sec + bytes as f64 / l.bandwidth_bytes_per_sec;
-                finish_by_link[idx] = finish;
-                byte_by_link[idx] = byte_by_link[idx]
-                    .checked_add(bytes)
-                    .ok_or(SimError::Overflow)?;
-                ready = finish;
-                pred = if link_pred.is_some() { link_pred } else { pred };
-                path.push((idx, start, finish, pred));
-            }
-            for (idx, start, finish, pred_idx) in path {
-                let l = &self.links[idx];
-                let i = transfers.len();
-                transfers.push(Transfer {
+        }
+        let mut link_ready = vec![0.; self.links.len()];
+        let mut groups = BTreeMap::<String, f64>::new();
+        let mut link_bytes = vec![0u64; self.links.len()];
+        let mut sched = Vec::new();
+        let mut maxstep = BTreeMap::<usize, f64>::new();
+        for (step, phase, from, to, b) in ops {
+            let mut t = maxstep.get(&step.saturating_sub(1)).copied().unwrap_or(0.);
+            for i in self.route(&from, &to)? {
+                let l = &self.links[i];
+                let key = l
+                    .contention_group
+                    .clone()
+                    .unwrap_or_else(|| format!("link:{i}"));
+                let start = t.max(link_ready[i]).max(*groups.get(&key).unwrap_or(&0.));
+                let finish = start + l.latency_sec + b as f64 / l.bandwidth_bytes_per_sec;
+                link_ready[i] = finish;
+                groups.insert(key, finish);
+                link_bytes[i] = link_bytes[i].checked_add(b).ok_or(SimError::Overflow)?;
+                sched.push(Transfer {
                     step,
                     phase: phase.clone(),
                     from: l.from.clone(),
                     to: l.to.clone(),
-                    bytes,
+                    bytes: b,
                     start_sec: start,
                     finish_sec: finish,
                 });
-                predecessor.push(pred_idx);
-                pred = Some(i);
+                t = finish;
             }
-            end_by_step
+            maxstep
                 .entry(step)
-                .and_modify(|v| {
-                    if ready > v.0 {
-                        *v = (ready, pred.unwrap_or(v.1));
-                    }
-                })
-                .or_insert((ready, pred.unwrap_or(0)));
+                .and_modify(|x| *x = x.max(t))
+                .or_insert(t);
         }
-        let completion = transfers.iter().map(|t| t.finish_sec).fold(0.0, f64::max);
+        let completion = sched.iter().map(|x| x.finish_sec).fold(0., f64::max);
         let links = self
             .links
             .iter()
@@ -342,78 +383,100 @@ impl Scenario {
             .map(|(i, l)| LinkMetric {
                 from: l.from.clone(),
                 to: l.to.clone(),
-                bytes: byte_by_link[i],
-                busy_sec: finish_by_link[i],
-                utilization: if completion == 0.0 {
-                    0.0
+                bytes: link_bytes[i],
+                busy_sec: link_ready[i],
+                utilization: if completion == 0. {
+                    0.
                 } else {
-                    finish_by_link[i] / completion
+                    link_ready[i] / completion
                 },
             })
             .collect();
-        let mut critical = Vec::new();
-        if let Some((mut idx, _)) = transfers
+        let total = link_bytes
+            .iter()
+            .try_fold(0u64, |a, b| a.checked_add(*b).ok_or(SimError::Overflow))?;
+        let bottleneck = self
+            .links
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.finish_sec.total_cmp(&b.1.finish_sec))
-        {
-            loop {
-                critical.push(transfers[idx].clone());
-                if let Some(p) = predecessor[idx] {
-                    idx = p;
-                } else {
-                    break;
-                }
-            }
-            critical.reverse();
-        }
-        let total = byte_by_link
-            .iter()
-            .try_fold(0u64, |acc, x| acc.checked_add(*x).ok_or(SimError::Overflow))?;
+            .max_by(|(a, _), (b, _)| link_ready[*a].total_cmp(&link_ready[*b]))
+            .map(|(_, l)| format!("{} -> {}", l.from, l.to));
         Ok(ResultSet {
             algorithm,
+            collective,
             completion_time_sec: completion,
             total_bytes_sent: total,
-            critical_path: critical,
+            bottleneck,
+            critical_path: sched.last().cloned().into_iter().collect(),
             links,
-            schedule: transfers,
+            schedule: sched,
         })
     }
+    pub fn benchmark(&self) -> Result<Vec<Output>, SimError> {
+        let sizes = if self.benchmark_sizes.is_empty() {
+            vec![self.tensor_bytes]
+        } else {
+            self.benchmark_sizes.clone()
+        };
+        let mut out = Vec::new();
+        for size in sizes {
+            let mut s = self.clone();
+            s.tensor_bytes = size;
+            out.push(s.simulate()?)
+        }
+        Ok(out)
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> Scenario {
+        serde_json::from_str(include_str!("../scenarios/fixed-topology.json")).unwrap()
+    }
     #[test]
-    fn ring_byte_accounting_and_tree_comparison_are_deterministic() {
-        let s: Scenario =
-            serde_json::from_str(include_str!("../scenarios/fixed-topology.json")).unwrap();
+    fn deterministic_conserving_and_scaling() {
+        let s = fixture();
         let a = s.simulate().unwrap();
         let b = s.simulate().unwrap();
         assert_eq!(
             serde_json::to_string(&a).unwrap(),
             serde_json::to_string(&b).unwrap()
         );
-        let ring = a
+        let r = a
             .results
             .iter()
-            .find(|r| r.algorithm == Algorithm::Ring)
+            .find(|x| x.algorithm == Algorithm::Ring && x.collective == Collective::AllReduce)
             .unwrap();
         assert_eq!(
-            ring.total_bytes_sent,
+            r.total_bytes_sent,
             2 * (s.devices.len() as u64 - 1) * s.tensor_bytes
         );
-        assert!(a.results.iter().any(|r| r.algorithm == Algorithm::Tree));
-        assert!(a.comparison.ring_over_tree_speedup.is_some());
+        let mut big = s.clone();
+        big.tensor_bytes *= 2;
+        assert!(
+            big.simulate().unwrap().results[0].completion_time_sec
+                > a.results[0].completion_time_sec
+        );
+        let mut fast = s;
+        for l in &mut fast.links {
+            l.bandwidth_bytes_per_sec *= 2.
+        }
+        assert!(
+            fast.simulate().unwrap().results[0].completion_time_sec
+                < a.results[0].completion_time_sec
+        )
     }
     #[test]
-    fn disconnected_topology_fails_with_route_error() {
+    fn rejects_unreachable_topology() {
         let s = Scenario {
             devices: vec!["a".into(), "b".into()],
+            placements: BTreeMap::new(),
             links: vec![],
-            tensor_bytes: 1,
+            tensor_bytes: 8,
             algorithms: vec![Algorithm::Ring],
+            seed: 0,
+            benchmark_sizes: vec![],
         };
-        assert!(matches!(s.simulate(), Err(SimError::NoRoute(_, _))));
+        assert!(matches!(s.simulate(), Err(SimError::NoRoute(_, _))))
     }
 }

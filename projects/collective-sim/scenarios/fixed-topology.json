@@ -1,12 +1,14 @@
 {
   "devices": ["gpu0", "gpu1", "gpu2", "gpu3"],
   "links": [
-    {"from":"gpu0","to":"gpu1","bandwidth_bytes_per_sec":100000000000.0,"latency_sec":0.000002},
+    {"from":"gpu0","to":"gpu1","bandwidth_bytes_per_sec":100000000000.0,"latency_sec":0.000002, "contention_group":"fabric-a"},
     {"from":"gpu1","to":"gpu2","bandwidth_bytes_per_sec":100000000000.0,"latency_sec":0.000002},
     {"from":"gpu2","to":"gpu3","bandwidth_bytes_per_sec":100000000000.0,"latency_sec":0.000002},
     {"from":"gpu3","to":"gpu0","bandwidth_bytes_per_sec":100000000000.0,"latency_sec":0.000002},
     {"from":"gpu0","to":"gpu2","bandwidth_bytes_per_sec":50000000000.0,"latency_sec":0.000005},
     {"from":"gpu1","to":"gpu3","bandwidth_bytes_per_sec":50000000000.0,"latency_sec":0.000005}
   ],
-  "tensor_bytes": 1048576
+  "tensor_bytes": 1048576,
+  "seed": 171,
+  "benchmark_sizes": [1024, 65536, 1048576]
 }
