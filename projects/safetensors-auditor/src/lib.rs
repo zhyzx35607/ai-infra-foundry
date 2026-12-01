@@ -67,6 +67,7 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
 
 #[derive(Clone, Debug)]
 pub struct Limits {
+    pub max_file_bytes: u64,
     pub max_header_bytes: u64,
     pub max_tensors: usize,
     pub max_dimensions: usize,
@@ -81,6 +82,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            max_file_bytes: u64::MAX,
             max_header_bytes: 100 * 1024 * 1024,
             max_tensors: 100_000,
             max_dimensions: 64,
@@ -149,6 +151,11 @@ pub struct ShardReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ShardIndex {
+    weight_map: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ShardInventory {
     pub path: String,
@@ -194,6 +201,15 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         ));
     }
     let file_size = source.seek(SeekFrom::End(0))?;
+    if file_size > limits.max_file_bytes {
+        return Err(fail(
+            "file_limit",
+            format!(
+                "file size {file_size} exceeds limit {}",
+                limits.max_file_bytes
+            ),
+        ));
+    }
     source.seek(SeekFrom::Start(0))?;
     if file_size < 8 {
         return Err(fail(
@@ -545,4 +561,92 @@ where
         shards,
         diagnostics,
     })
+}
+
+/// Validates an index JSON file against inspected shard paths.
+pub fn inspect_index<P, I, Q>(
+    index_path: P,
+    shard_paths: I,
+    limits: &Limits,
+) -> Result<ShardReport, AuditError>
+where
+    P: AsRef<std::path::Path>,
+    I: IntoIterator<Item = Q>,
+    Q: AsRef<std::path::Path>,
+{
+    let index_bytes = std::fs::read(index_path).map_err(AuditError::from)?;
+    if index_bytes.len() > limits.max_metadata_bytes {
+        return Err(fail(
+            "metadata_limit",
+            "shard index exceeds configured byte limit",
+        ));
+    }
+    let index: ShardIndex =
+        serde_json::from_slice(&index_bytes).map_err(|e| fail("malformed_index", e.to_string()))?;
+    let paths: Vec<std::path::PathBuf> = shard_paths
+        .into_iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .collect();
+    let mut report = inspect_shards(&paths, limits)?;
+    let available: HashSet<String> = paths
+        .iter()
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    let mut actual = BTreeMap::<String, Vec<String>>::new();
+    for shard in &report.shards {
+        let shard_name = std::path::Path::new(&shard.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        for tensor in &shard.report.tensors {
+            actual
+                .entry(tensor.name.clone())
+                .or_default()
+                .push(shard_name.clone());
+        }
+    }
+    for (tensor, shard_name) in &index.weight_map {
+        if !available.contains(shard_name) {
+            report.diagnostics.push(Diagnostic {
+                code: "missing_shard",
+                message: format!("index assigns tensor {tensor:?} to missing shard {shard_name:?}"),
+                offset: None,
+                range: None,
+            });
+        }
+        match actual.get(tensor) {
+            None => report.diagnostics.push(Diagnostic {
+                code: "missing_index_tensor",
+                message: format!("indexed tensor {tensor:?} is absent from inspected shards"),
+                offset: None,
+                range: None,
+            }),
+            Some(owners) if !owners.iter().any(|owner| owner == shard_name) => {
+                report.diagnostics.push(Diagnostic {
+                    code: "index_ownership_mismatch",
+                    message: format!(
+                        "tensor {tensor:?} is indexed in {shard_name:?} but found in {owners:?}"
+                    ),
+                    offset: None,
+                    range: None,
+                })
+            }
+            Some(_) => {}
+        }
+    }
+    for (tensor, owners) in actual {
+        if !index.weight_map.contains_key(&tensor) {
+            report.diagnostics.push(Diagnostic {
+                code: "unindexed_tensor",
+                message: format!("tensor {tensor:?} in shards {owners:?} is absent from index"),
+                offset: None,
+                range: None,
+            });
+        }
+    }
+    Ok(report)
 }

@@ -1,4 +1,4 @@
-use safetensors_auditor::{inspect, AuditError, Diagnostic, Limits, Report};
+use safetensors_auditor::{inspect, inspect_index, AuditError, Diagnostic, Limits, Report};
 use serde::Serialize;
 use std::{
     env, fs,
@@ -32,12 +32,21 @@ fn main() -> ExitCode {
     let mut jsonl = false;
     let mut fail_on = "error".to_owned();
     let mut paths = Vec::new();
+    let mut index_path = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--jsonl" => jsonl = true,
             "--checksum" => limits.checksums = true,
+            "--max-file-bytes" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_file_bytes = v,
+                None => return usage(),
+            },
+            "--index" => match args.next() {
+                Some(v) => index_path = Some(v),
+                None => return usage(),
+            },
             "--max-header-bytes" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(v) => limits.max_header_bytes = v,
                 None => return usage(),
@@ -80,6 +89,12 @@ fn main() -> ExitCode {
         files: Vec::new(),
         diagnostics: Vec::new(),
     };
+    if let Some(index) = index_path {
+        match inspect_index(index, &expanded, &limits) {
+            Ok(report) => summary.diagnostics.extend(report.diagnostics),
+            Err(error) => summary.diagnostics.push(error.0),
+        }
+    }
     for path in &expanded {
         match fs::File::open(path)
             .map_err(AuditError::from)

@@ -1,4 +1,4 @@
-use safetensors_auditor::{inspect, inspect_shards, Limits};
+use safetensors_auditor::{inspect, inspect_index, inspect_shards, Limits};
 use std::io::Cursor;
 
 struct Guarded {
@@ -214,5 +214,31 @@ fn inventories_shards_in_order_and_reports_duplicate_metadata() {
     assert!(report.diagnostics[0]
         .message
         .contains("inconsistent metadata"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn validates_index_ownership_and_missing_shards() {
+    let dir = std::env::temp_dir().join(format!("safetensors-index-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard = dir.join("model-1.safetensors");
+    let index = dir.join("model.safetensors.index.json");
+    std::fs::write(
+        &shard,
+        file(
+            r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[0],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &index,
+        r#"{"metadata":{"total_size":1},"weight_map":{"w":"missing.safetensors","absent":"model-1.safetensors"}}"#,
+    )
+    .unwrap();
+    let report = inspect_index(&index, [&shard], &Limits::default()).unwrap();
+    let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
+    assert!(codes.contains(&"missing_shard"));
+    assert!(codes.contains(&"missing_index_tensor"));
     std::fs::remove_dir_all(dir).unwrap();
 }
