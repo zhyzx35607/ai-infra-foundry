@@ -79,15 +79,21 @@ func runReader(source io.Reader, output io.Writer) error {
 		return fmt.Errorf("configure router: %w", err)
 	}
 	result := report{Results: make([]requestResult, 0)}
+	var previousAt int64 = -1
 	for i, s := range t.Steps {
 		if s.AtMS < 0 || (s.Event == nil) == (s.Request == nil) {
 			return fmt.Errorf("step %d must have a nonnegative at_ms and exactly one event or request", i)
 		}
+		if s.AtMS < previousAt {
+			return fmt.Errorf("step %d timestamp is earlier than the preceding trace step", i)
+		}
+		previousAt = s.AtMS
 		if s.Event != nil {
 			event := *s.Event
-			if event.At == 0 {
-				event.At = time.Duration(s.AtMS) * time.Millisecond
+			if event.At != 0 && event.At/time.Millisecond != time.Duration(s.AtMS) {
+				return fmt.Errorf("step %d event at_ms conflicts with step timestamp", i)
 			}
+			event.At = time.Duration(s.AtMS) * time.Millisecond
 			if err := r.ApplyEvent(event); err != nil {
 				return fmt.Errorf("step %d event: %w", i, err)
 			}

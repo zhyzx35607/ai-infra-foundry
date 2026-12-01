@@ -44,3 +44,10 @@ func TestSyntheticTraceIsDeterministicAndDeadlineBounded(t *testing.T) {
 		t.Fatalf("fallback plan consumes %dms beyond 80ms request budget", bounded)
 	}
 }
+
+func TestReplayRejectsOutOfOrderTimestamps(t *testing.T) {
+	input := `{"providers":[{"name":"p","capabilities":{"context_tokens":10,"inputs":["text"],"outputs":["text"]},"latency_ms":1}],"policy":{"cost_weight":1,"latency_weight":0},"steps":[{"at_ms":2,"request":{"id":"a","input_tokens":1,"max_output_tokens":1,"input":["text"],"output":["text"],"deadline_ms":5}},{"at_ms":1,"request":{"id":"b","input_tokens":1,"max_output_tokens":1,"input":["text"],"output":["text"],"deadline_ms":5}}]}`
+	if err := runReader(bytes.NewBufferString(input), &bytes.Buffer{}); err == nil {
+		t.Fatal("accepted out-of-order trace")
+	}
+}

@@ -81,3 +81,19 @@ func TestLatencyEstimateUsesEWMA(t *testing.T) {
 		}
 	}
 }
+
+func TestOutOfOrderObservationCannotResetBreaker(t *testing.T) {
+	r := fixture(t)
+	for _, at := range []time.Duration{time.Second, 2 * time.Second} {
+		if err := r.ApplyEvent(EndpointEvent{At: at, Provider: "fast", Success: false}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.ApplyEvent(EndpointEvent{At: time.Second, Provider: "fast", Success: true}); err == nil {
+		t.Fatal("accepted stale success observation")
+	}
+	q := Request{ID: "fresh", InputTokens: 1, MaxOutputTokens: 1, Input: []Modality{Text}, Output: []Modality{Text}, Deadline: time.Second}
+	if got := r.Plan(q, 2500*time.Millisecond).Rejected["fast"]; got == "" {
+		t.Fatal("stale success reset the provider circuit")
+	}
+}

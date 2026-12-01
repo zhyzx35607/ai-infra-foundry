@@ -260,6 +260,9 @@ func (r *Router) Observe(name string, o Outcome) error {
 	if o.Latency < 0 || o.Cost < 0 {
 		return errors.New("outcome latency and cost must be nonnegative")
 	}
+	if e.hasOutcome && o.At < e.last {
+		return fmt.Errorf("outcome for provider %q is older than its latest observation", name)
+	}
 	e.last = o.At
 	e.hasOutcome = true
 	if o.Latency > 0 {
@@ -284,7 +287,11 @@ func (r *Router) Plan(req Request, now time.Duration) Decision {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	d := Decision{Reason: "no eligible healthy provider", Rejected: map[string]string{}}
-	if req.InputTokens < 0 || req.MaxOutputTokens < 0 || req.MaxCost < 0 || req.MaxLatency < 0 || req.Deadline < 0 {
+	if req.InputTokens < 0 || req.MaxOutputTokens < 0 || req.MaxCost < 0 || math.IsNaN(req.MaxCost) || math.IsInf(req.MaxCost, 0) || req.MaxLatency < 0 || req.Deadline < 0 || now < 0 {
+		d.Reason = "invalid request constraints"
+		return d
+	}
+	if req.InputTokens > math.MaxInt-req.MaxOutputTokens {
 		d.Reason = "invalid request constraints"
 		return d
 	}
@@ -396,11 +403,17 @@ func eligible(p Provider, q Request) string {
 		return "output token limit exceeded"
 	}
 	for _, m := range q.Input {
+		if !validModality(m) {
+			return "unsupported input modality: " + string(m)
+		}
 		if !contains(p.Capabilities.Inputs, m) {
 			return "input modality unsupported: " + string(m)
 		}
 	}
 	for _, m := range q.Output {
+		if !validModality(m) {
+			return "unsupported output modality: " + string(m)
+		}
 		if !contains(p.Capabilities.Outputs, m) {
 			return "output modality unsupported: " + string(m)
 		}
@@ -412,6 +425,9 @@ func eligible(p Provider, q Request) string {
 		return "structured JSON output unsupported"
 	}
 	return ""
+}
+func validModality(m Modality) bool {
+	return m == Text || m == Image || m == Audio
 }
 func contains(xs []Modality, x Modality) bool {
 	for _, v := range xs {
