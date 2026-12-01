@@ -171,15 +171,6 @@ fn fail(code: &'static str, message: impl Into<String>) -> AuditError {
     })
 }
 
-fn fail_range(code: &'static str, message: impl Into<String>, start: u64, end: u64) -> AuditError {
-    AuditError(Diagnostic {
-        code,
-        message: message.into(),
-        offset: Some(start),
-        range: Some((start, end)),
-    })
-}
-
 fn dtype_size(dtype: &str, elements: u64) -> Option<u64> {
     let bits = match dtype {
         "BOOL" | "U8" | "I8" => 8,
@@ -286,6 +277,7 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         }
     }
     let mut tensors = Vec::with_capacity(object.len().min(limits.max_tensors));
+    let mut diagnostics = Vec::new();
     if object
         .len()
         .saturating_sub(usize::from(object.contains_key("__metadata__")))
@@ -409,21 +401,23 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             )
         })?;
         if end > payload_len {
-            return Err(fail_range(
-                "out_of_file_range",
-                format!("tensor {name:?} range {start}..{end} exceeds available payload length {payload_len} (truncated payload)"),
-                start,
-                end,
-            ));
+            diagnostics.push(Diagnostic {
+                code: "out_of_file_range",
+                message: format!("tensor {name:?} range {start}..{end} exceeds available payload length {payload_len} (truncated payload)"),
+                offset: Some(start),
+                range: Some((start, end)),
+            });
         }
         if end - start != expected {
-            return Err(fail(
-                "shape_dtype_mismatch",
-                format!(
+            diagnostics.push(Diagnostic {
+                code: "shape_dtype_mismatch",
+                message: format!(
                     "tensor {name:?} range has {} bytes, expected {expected} for dtype and shape",
                     end - start
                 ),
-            ));
+                offset: Some(start),
+                range: Some((start, end)),
+            });
         }
         tensors.push(TensorInfo {
             name: name.clone(),
@@ -436,7 +430,6 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         });
     }
     tensors.sort_by_key(|t| (t.start, t.end, t.name.clone()));
-    let mut diagnostics = Vec::new();
     let mut covered_until = 0u64;
     for pair in tensors.windows(2) {
         if pair[1].start < pair[0].end {

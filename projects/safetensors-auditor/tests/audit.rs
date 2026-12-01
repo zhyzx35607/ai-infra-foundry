@@ -48,13 +48,6 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
         (file("{", &[]), "truncated_json"),
         (
             file(
-                r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,12]}}"#,
-                &[0; 8],
-            ),
-            "out_of_file_range",
-        ),
-        (
-            file(
                 r#"{"w":{"dtype":"UNKNOWN","shape":[1],"data_offsets":[0,1]}}"#,
                 &[0],
             ),
@@ -70,6 +63,12 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
             code
         );
     }
+    let truncated = file(
+        r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,12]}}"#,
+        &[0; 8],
+    );
+    let report = inspect(Cursor::new(truncated), &Limits::default()).unwrap();
+    assert_eq!(report.diagnostics[0].code, "out_of_file_range");
     let overlap = file(
         r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[2],"data_offsets":[2,4]}}"#,
         &[0; 4],
@@ -184,6 +183,22 @@ fn bounds_dimensions_and_reports_uncovered_payload_with_ranges() {
     let report = inspect(Cursor::new(uncovered), &Limits::default()).unwrap();
     assert_eq!(report.diagnostics[0].code, "uncovered_payload");
     assert_eq!(report.diagnostics[0].range, Some((0, 1)));
+}
+
+#[test]
+fn aggregates_tensor_range_and_size_diagnostics() {
+    let bytes = file(
+        r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,3]},"b":{"dtype":"U8","shape":[2],"data_offsets":[2,5]}}"#,
+        &[0, 0, 0],
+    );
+    let report = inspect(Cursor::new(bytes), &Limits::default()).unwrap();
+    let codes: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code)
+        .collect();
+    assert!(codes.contains(&"shape_dtype_mismatch"));
+    assert!(codes.contains(&"out_of_file_range"));
 }
 
 #[test]

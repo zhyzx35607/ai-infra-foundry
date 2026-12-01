@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     let mut fail_on = "error".to_owned();
     let mut paths = Vec::new();
     let mut index_path = None;
+    let mut metadata_keys = None::<Vec<String>>;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -45,6 +46,18 @@ fn main() -> ExitCode {
             },
             "--index" => match args.next() {
                 Some(v) => index_path = Some(v),
+                None => return usage(),
+            },
+            "--metadata-keys" => match args.next() {
+                Some(value) => {
+                    metadata_keys = Some(
+                        value
+                            .split(',')
+                            .filter(|key| !key.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    )
+                }
                 None => return usage(),
             },
             "--max-header-bytes" => match args.next().and_then(|v| v.parse().ok()) {
@@ -68,7 +81,7 @@ fn main() -> ExitCode {
                 _ => return usage(),
             },
             "-h" | "--help" => {
-                println!("usage: safetensors-auditor [--json|--jsonl] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
+                println!("usage: safetensors-auditor [--json|--jsonl] [--metadata-keys KEY[,KEY...]] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
                 return ExitCode::SUCCESS;
             }
             _ if arg.starts_with('-') => return usage(),
@@ -100,7 +113,12 @@ fn main() -> ExitCode {
             .map_err(AuditError::from)
             .and_then(|file| inspect(file, &limits))
         {
-            Ok(report) => {
+            Ok(mut report) => {
+                if let (Some(keys), Some(metadata)) =
+                    (&metadata_keys, report.metadata.as_object_mut())
+                {
+                    metadata.retain(|key, _| keys.iter().any(|selected| selected == key));
+                }
                 let diagnostics = report
                     .diagnostics
                     .iter()
@@ -218,6 +236,6 @@ fn print_summary(summary: &Summary) {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: safetensors-auditor [--json|--jsonl] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
+    eprintln!("usage: safetensors-auditor [--json|--jsonl] [--metadata-keys KEY[,KEY...]] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
     ExitCode::from(2)
 }
