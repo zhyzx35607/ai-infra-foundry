@@ -1,4 +1,4 @@
-use safetensors_auditor::{inspect, Limits};
+use safetensors_auditor::{inspect, inspect_shards, Limits};
 use std::io::Cursor;
 
 struct Guarded {
@@ -158,4 +158,35 @@ fn detects_duplicate_names_in_json_before_map_conversion() {
             .code,
         "duplicate_name"
     );
+}
+
+#[test]
+fn inventories_shards_in_order_and_reports_duplicate_metadata() {
+    let dir = std::env::temp_dir().join(format!("safetensors-auditor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.safetensors");
+    let b = dir.join("b.safetensors");
+    std::fs::write(
+        &a,
+        file(
+            r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[0],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        file(
+            r#"{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#,
+            &[0, 0],
+        ),
+    )
+    .unwrap();
+    let report = inspect_shards([&b, &a], &Limits::default()).unwrap();
+    assert!(report.shards[0].path.ends_with("a.safetensors"));
+    assert_eq!(report.diagnostics[0].code, "duplicate_shard_tensor");
+    assert!(report.diagnostics[0]
+        .message
+        .contains("inconsistent metadata"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
