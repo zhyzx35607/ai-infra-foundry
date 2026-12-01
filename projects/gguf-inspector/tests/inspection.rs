@@ -1,4 +1,4 @@
-use gguf_inspector::inspect;
+use gguf_inspector::{inspect, inspect_with_limits, Limits};
 use std::io::Cursor;
 fn u32w(v: &mut Vec<u8>, x: u32) {
     v.extend(x.to_le_bytes())
@@ -137,6 +137,7 @@ fn cli_outputs_stable_json_and_table_summaries() {
     let path = std::env::temp_dir().join(format!("gguf-cli-{}.gguf", std::process::id()));
     std::fs::write(&path, fixture(0)).unwrap();
     let json = Command::new(env!("CARGO_BIN_EXE_gguf-inspector"))
+        .arg("inspect")
         .arg(&path)
         .arg("--json")
         .output()
@@ -150,6 +151,7 @@ fn cli_outputs_stable_json_and_table_summaries() {
     assert_eq!(value["total_storage_bytes"], 36);
 
     let table = Command::new(env!("CARGO_BIN_EXE_gguf-inspector"))
+        .arg("inspect")
         .arg(&path)
         .output()
         .unwrap();
@@ -160,6 +162,30 @@ fn cli_outputs_stable_json_and_table_summaries() {
     assert!(table.contains("x"));
     assert!(table.contains("Total tensor storage: 36 bytes"));
     remove_file(path).unwrap();
+}
+
+#[test]
+fn configurable_limits_reject_oversized_file_and_counts() {
+    let bytes = empty_fixture(3);
+    let limits = Limits {
+        max_file_size: 10,
+        ..Limits::default()
+    };
+    assert!(inspect_with_limits(Cursor::new(bytes), &limits)
+        .unwrap_err()
+        .to_string()
+        .contains("exceeds limit"));
+
+    let mut bytes = empty_fixture(3);
+    bytes[8..16].copy_from_slice(&1u64.to_le_bytes());
+    let limits = Limits {
+        max_tensors: 0,
+        ..Limits::default()
+    };
+    assert!(inspect_with_limits(Cursor::new(bytes), &limits)
+        .unwrap_err()
+        .to_string()
+        .contains("header count exceeds"));
 }
 
 #[test]

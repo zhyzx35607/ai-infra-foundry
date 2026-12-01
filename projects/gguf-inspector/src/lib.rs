@@ -6,6 +6,25 @@ const MAX_STRING: u64 = 64 * 1024 * 1024;
 const MAX_ARRAY_ITEMS: u64 = 10_000_000;
 const MAX_METADATA_ENTRIES: u64 = 1_000_000;
 
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_file_size: u64,
+    pub max_metadata_entries: u64,
+    pub max_nesting: usize,
+    pub max_tensors: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_size: u64::MAX,
+            max_metadata_entries: MAX_METADATA_ENTRIES,
+            max_nesting: 32,
+            max_tensors: MAX_ARRAY_ITEMS,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -32,6 +51,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Report {
     pub version: u32,
     pub alignment: u32,
+    pub architecture: Option<String>,
     pub metadata: Vec<Metadata>,
     pub tensors: Vec<Tensor>,
     pub total_storage_bytes: u64,
@@ -47,6 +67,7 @@ pub struct Tensor {
     pub name: String,
     pub dimensions: Vec<u64>,
     pub ggml_type: u32,
+    pub quantization: String,
     pub offset: u64,
     pub absolute_offset: u64,
     pub storage_bytes: u64,
@@ -95,9 +116,11 @@ impl<R: Read + Seek> Reader<R> {
         String::from_utf8(self.bytes(n as usize)?)
             .map_err(|_| Error::Invalid("invalid UTF-8 string".into()))
     }
-    fn value(&mut self, ty: u32, depth: usize) -> Result<serde_json::Value> {
-        if depth > 32 {
-            return Err(Error::Invalid("metadata array nesting exceeds 32".into()));
+    fn value(&mut self, ty: u32, depth: usize, max_nesting: usize) -> Result<serde_json::Value> {
+        if depth > max_nesting {
+            return Err(Error::Invalid(format!(
+                "metadata array nesting exceeds {max_nesting}"
+            )));
         }
         macro_rules! num {
             ($t:ty, $n:expr) => {{
@@ -139,7 +162,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 let mut a = Vec::with_capacity(n.min(1_000_000) as usize);
                 for _ in 0..n {
-                    a.push(self.value(elem, depth + 1)?);
+                    a.push(self.value(elem, depth + 1, max_nesting)?);
                 }
                 a.into()
             }
@@ -194,8 +217,57 @@ fn type_layout(ty: u32) -> Option<(u64, u64)> {
         _ => return None,
     })
 }
+
+fn type_name(ty: u32) -> &'static str {
+    match ty {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        4 => "Q4_2",
+        5 => "Q4_3",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        _ => "UNKNOWN",
+    }
+}
 pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
+    inspect_with_limits(source, &Limits::default())
+}
+
+pub fn inspect_with_limits<R: Read + Seek>(source: R, limits: &Limits) -> Result<Report> {
     let mut r = Reader::new(source)?;
+    if r.len > limits.max_file_size {
+        return Err(Error::Invalid(format!(
+            "file size {} exceeds limit {}",
+            r.len, limits.max_file_size
+        )));
+    }
     if r.bytes(4)? != b"GGUF" {
         return Err(Error::Invalid("invalid GGUF magic".into()));
     }
@@ -207,19 +279,20 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
     }
     let tensor_count = r.u64()?;
     let metadata_count = r.u64()?;
-    if tensor_count > MAX_ARRAY_ITEMS || metadata_count > MAX_METADATA_ENTRIES {
+    if tensor_count > limits.max_tensors || metadata_count > limits.max_metadata_entries {
         return Err(Error::Invalid("header count exceeds safety limit".into()));
     }
     let mut metadata = Vec::with_capacity(metadata_count.min(100_000) as usize);
     let mut keys = HashSet::new();
     let mut alignment = 32u32;
+    let mut architecture = None;
     for _ in 0..metadata_count {
         let key = r.string()?;
         if !keys.insert(key.clone()) {
             return Err(Error::Invalid(format!("duplicate metadata key {key:?}")));
         }
         let ty = r.u32()?;
-        let value = r.value(ty, 0)?;
+        let value = r.value(ty, 0, limits.max_nesting)?;
         if key == "general.alignment" {
             let a = value.as_u64().ok_or_else(|| {
                 Error::Invalid("general.alignment must be an unsigned integer".into())
@@ -230,6 +303,9 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
                 ));
             }
             alignment = a as u32;
+        }
+        if key == "general.architecture" {
+            architecture = value.as_str().map(str::to_owned);
         }
         metadata.push(Metadata {
             key,
@@ -279,6 +355,7 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
             name,
             dimensions: dims,
             ggml_type: ty,
+            quantization: type_name(ty).to_owned(),
             offset,
             absolute_offset: 0,
             storage_bytes: storage,
@@ -333,6 +410,7 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
     Ok(Report {
         version,
         alignment,
+        architecture,
         metadata,
         tensors,
         total_storage_bytes: total,
