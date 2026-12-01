@@ -1,0 +1,19 @@
+{
+  "graph": {
+    "operators": [
+      {"id":"scale","kind":"mul","inputs":["input"],"outputs":["mid"]},
+      {"id":"activate","kind":"relu","inputs":["mid"],"outputs":["left"]},
+      {"id":"project","kind":"add","inputs":["mid"],"outputs":["right"]}
+    ],
+    "tensors": [
+      {"id":"input","shape":[4],"dtype":"fp32"},
+      {"id":"mid","shape":[4],"dtype":"fp32"},
+      {"id":"left","shape":[4],"dtype":"fp32"},
+      {"id":"right","shape":[4],"dtype":"fp32"}
+    ],
+    "outputs":["left","right"],
+    "max_group_size":4
+  },
+  "cost_model":{"launch_overhead_bytes":100,"max_scratch_bytes":1048576},
+  "policy":"balanced"
+}
