@@ -1,0 +1,14 @@
+{
+  "topologies": {
+    "two_rank_1GBps": {
+      "ranks": 2,
+      "links": [
+        {"from": 0, "to": 1, "bandwidth_bytes_per_sec": 1000000000.0, "latency_seconds": 0.000001},
+        {"from": 1, "to": 0, "bandwidth_bytes_per_sec": 1000000000.0, "latency_seconds": 0.000001}
+      ]
+    }
+  },
+  "tensor_bytes": [100],
+  "collectives": ["all_reduce", "all_gather", "reduce_scatter"],
+  "algorithms": ["ring", "tree"]
+}
