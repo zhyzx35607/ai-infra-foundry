@@ -553,7 +553,65 @@ pub fn plan(statements: &[Statement]) -> Plan {
             }
         }
     }
+    if !cycle(&graph) {
+        order_table_creations(&mut steps, &graph);
+    }
     Plan { steps, diagnostics }
+}
+
+fn order_table_creations(steps: &mut [Step], graph: &BTreeMap<String, Vec<String>>) {
+    let create_indices: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| {
+            matches!(step.operation, Operation::CreateTable { .. }).then_some(i)
+        })
+        .collect();
+    let create_order: BTreeMap<_, _> = create_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(order, &index)| match &steps[index].operation {
+            Operation::CreateTable { table, .. } => Some((table.clone(), order)),
+            _ => None,
+        })
+        .collect();
+    let mut indegree = vec![0; create_indices.len()];
+    let mut dependents = vec![Vec::new(); create_indices.len()];
+    for (table, dependencies) in graph {
+        let Some(&table_order) = create_order.get(table) else {
+            continue;
+        };
+        for dependency in dependencies {
+            if let Some(&dependency_order) = create_order.get(dependency) {
+                indegree[table_order] += 1;
+                dependents[dependency_order].push(table_order);
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<_> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(order, &degree)| (degree == 0).then_some(order))
+        .collect();
+    let mut ordered = Vec::with_capacity(create_indices.len());
+    while let Some(order) = ready.pop_first() {
+        ordered.push(create_indices[order]);
+        for &dependent in &dependents[order] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+
+    let create_steps: Vec<_> = ordered
+        .into_iter()
+        .map(|order| steps[create_indices[order]].clone())
+        .collect();
+    for (&index, step) in create_indices.iter().zip(create_steps) {
+        steps[index] = step;
+    }
 }
 fn cycle(g: &BTreeMap<String, Vec<String>>) -> bool {
     fn visit(
