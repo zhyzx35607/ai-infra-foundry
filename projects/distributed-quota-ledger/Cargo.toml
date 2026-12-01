@@ -1,0 +1,19 @@
+[package]
+name = "distributed-quota-ledger"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "distributed_quota_ledger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quota-sim"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
