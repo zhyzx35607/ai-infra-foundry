@@ -1,0 +1,16 @@
+[package]
+name = "embedding-codec"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic scalar and product quantization for embedding vectors"
+license = "MIT"
+
+[lib]
+name = "embedding_codec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "embedding-codec"
+path = "src/main.rs"
+
+[dependencies]
