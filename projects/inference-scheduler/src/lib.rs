@@ -64,6 +64,7 @@ pub struct Counters {
     pub generated_tokens: u64,
     pub peak_reserved_kv_tokens: u64,
     pub queue_delay_ticks: u64,
+    pub queue_delay_samples: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -130,23 +131,14 @@ impl Scheduler {
 
     pub fn submit(&mut self, req: Request) -> Decision {
         let id = req.id.clone();
-        let queue_size = self
-            .active
-            .values()
-            .filter(|active| active.prefilling)
-            .count();
+        let queue_size = self.active.len();
         let reason = if self.seen_ids.contains(&id) {
             Some(RejectReason::DuplicateId)
         } else if req.prompt_tokens == 0 || req.max_new_tokens == 0 {
             Some(RejectReason::InvalidLength)
-        } else if req
-            .prompt_tokens
-            .checked_add(req.max_new_tokens)
-            .map_or(true, |n| n > self.config.kv_capacity)
-            || self
-                .reserved
-                .saturating_add(req.prompt_tokens + req.max_new_tokens)
-                > self.config.kv_capacity
+        } else if req.prompt_tokens.checked_add(req.max_new_tokens).map_or(true, |n| {
+            n > self.config.kv_capacity || self.reserved.saturating_add(n) > self.config.kv_capacity
+        })
         {
             Some(RejectReason::Capacity)
         } else if req.deadline <= self.now {
@@ -207,7 +199,7 @@ impl Scheduler {
         let expired_ids: Vec<_> = self
             .active
             .iter()
-            .filter(|(_, a)| a.req.deadline < self.now)
+            .filter(|(_, a)| a.req.deadline <= self.now)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired_ids {
@@ -244,6 +236,7 @@ impl Scheduler {
             }
             budget -= tokens;
             if let Some(active) = self.active.get_mut(&id) {
+                active.remaining_prompt = 0;
                 active.prefilling = false;
                 active.last_scheduled = self.now;
             }
@@ -279,7 +272,10 @@ impl Scheduler {
                 a.generated += 1;
                 a.last_scheduled = self.now;
                 self.counters.generated_tokens += 1;
-                self.counters.queue_delay_ticks += self.now.saturating_sub(a.admitted_at);
+                if a.generated == 1 {
+                    self.counters.queue_delay_ticks += self.now.saturating_sub(a.admitted_at);
+                    self.counters.queue_delay_samples += 1;
+                }
                 decode.push(id.clone());
                 if a.generated >= a.req.max_new_tokens {
                     complete.push(id);
@@ -327,10 +323,10 @@ pub fn benchmark(counters: &Counters, requests: usize, elapsed_ticks: u64) -> Be
         } else {
             counters.generated_tokens as f64 / elapsed_ticks as f64
         },
-        mean_queue_delay_ticks: if counters.generated_tokens == 0 {
+        mean_queue_delay_ticks: if counters.queue_delay_samples == 0 {
             0.0
         } else {
-            counters.queue_delay_ticks as f64 / counters.generated_tokens as f64
+            counters.queue_delay_ticks as f64 / counters.queue_delay_samples as f64
         },
         deadline_misses: counters.deadline_misses,
         peak_reserved_kv_tokens: counters.peak_reserved_kv_tokens,
