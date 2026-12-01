@@ -33,7 +33,7 @@ type traceState struct {
 	attrs       map[string]string
 	latency     time.Duration
 }
-type bufferedSpan struct{ raw []byte }
+type bufferedSpan struct{ raw, resourceFields, scopeFields []byte }
 type shard struct {
 	sync.Mutex
 	traces map[[16]byte]*traceState
@@ -56,6 +56,7 @@ type Sampler struct {
 	stop, done chan struct{}
 	mu         sync.Mutex
 	closed     bool
+	flushMu    sync.Mutex
 }
 
 func New(cfg Config, output func([]byte) error) (*Sampler, error) {
@@ -108,6 +109,32 @@ func (s *Sampler) Ingest(b []byte) error {
 	for _, sp := range spans {
 		byID[sp.traceID] = append(byID[sp.traceID], sp)
 	}
+	if s.cfg.Overflow == "drop-newest" {
+		newCount := int64(0)
+		newBytes := int64(0)
+		traceTooLarge := false
+		for id, group := range byID {
+			sz := totalSpanBytes(group)
+			if sz > s.cfg.MaxTraceBytes {
+				traceTooLarge = true
+			}
+			sh := &s.shards[s.index(id)]
+			sh.Lock()
+			t := sh.traces[id]
+			sh.Unlock()
+			if t == nil {
+				newCount++
+			} else if t.size+sz > s.cfg.MaxTraceBytes {
+				traceTooLarge = true
+			}
+			newBytes += int64(sz)
+		}
+		if traceTooLarge || s.metrics.BufferedTraces.Load()+newCount > int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load()+newBytes > int64(s.cfg.MaxBytes) {
+			s.metrics.Overflows.Add(1)
+			s.metrics.Dropped.Add(int64(len(spans)))
+			return nil
+		}
+	}
 	for id, group := range byID {
 		sz := totalSpanBytes(group)
 		if sz > s.cfg.MaxTraceBytes {
@@ -119,28 +146,23 @@ func (s *Sampler) Ingest(b []byte) error {
 		sh.Lock()
 		t := sh.traces[id]
 		if t == nil {
-			if s.cfg.Overflow == "drop-newest" && (s.metrics.BufferedTraces.Load() >= int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load()+int64(sz) > int64(s.cfg.MaxBytes)) {
-				sh.Unlock()
-				s.metrics.Overflows.Add(1)
-				s.metrics.Dropped.Add(int64(len(group)))
-				continue
-			}
 			t = &traceState{first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}}
 			sh.traces[id] = t
 			s.metrics.BufferedTraces.Add(1)
 		}
 		if t.size+sz > s.cfg.MaxTraceBytes {
-			delete(sh.traces, id)
-			s.metrics.BufferedTraces.Add(-1)
-			s.metrics.BufferedBytes.Add(-int64(t.size))
-			s.metrics.Dropped.Add(int64(len(t.spans) + len(group)))
-			s.metrics.Overflows.Add(1)
+			if len(t.spans) == 0 {
+				delete(sh.traces, id)
+				s.metrics.BufferedTraces.Add(-1)
+			}
 			sh.Unlock()
+			s.metrics.Overflows.Add(1)
+			s.metrics.Dropped.Add(int64(len(group)))
 			continue
 		}
 		t.last = time.Now()
 		for _, sp := range group {
-			t.spans = append(t.spans, bufferedSpan{raw: sp.wire})
+			t.spans = append(t.spans, bufferedSpan{raw: sp.wire, resourceFields: sp.resourceFields, scopeFields: sp.scopeFields})
 			t.size += len(sp.wire)
 			t.status[sp.status] = true
 			if sp.status == 2 {
@@ -172,6 +194,9 @@ func totalSpanBytes(spans []span) int {
 
 func (s *Sampler) enforceBounds() {
 	for s.metrics.BufferedTraces.Load() > int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load() > int64(s.cfg.MaxBytes) {
+		if s.cfg.Overflow == "drop-newest" {
+			return
+		}
 		var victim [16]byte
 		var victimShard *shard
 		var stamp time.Time
@@ -180,11 +205,8 @@ func (s *Sampler) enforceBounds() {
 			sh := &s.shards[i]
 			sh.Lock()
 			for id, t := range sh.traces {
-				if !found || (s.cfg.Overflow == "oldest" && t.first.Before(stamp)) || (s.cfg.Overflow == "drop-newest" && t.first.After(stamp)) {
-					victim = id
-					victimShard = sh
-					stamp = t.first
-					found = true
+				if !found || t.first.Before(stamp) {
+					victim, victimShard, stamp, found = id, sh, t.first, true
 				}
 			}
 			sh.Unlock()
@@ -195,6 +217,7 @@ func (s *Sampler) enforceBounds() {
 		sh := victimShard
 		sh.Lock()
 		t := sh.traces[victim]
+		// The global admission mutex is held by Ingest, so this trace cannot be replaced.
 		if t != nil {
 			delete(sh.traces, victim)
 			s.metrics.BufferedBytes.Add(-int64(t.size))
@@ -225,14 +248,39 @@ func (s *Sampler) keep(t *traceState) bool {
 	return false
 }
 func (s *Sampler) encodeTrace(t *traceState) []byte {
-	var scope, resource []byte
-	for _, sp := range t.spans {
-		scope = append(scope, bytesField(2, sp.raw)...)
+	type grouping struct {
+		resource, scope []byte
+		spans           [][]byte
 	}
-	resource = bytesField(2, scope)
-	return bytesField(1, resource)
+	groups := make([]grouping, 0)
+	index := make(map[string]int)
+	for _, sp := range t.spans {
+		key := string(sp.resourceFields) + "\x00" + string(sp.scopeFields)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, grouping{resource: sp.resourceFields, scope: sp.scopeFields})
+		}
+		groups[i].spans = append(groups[i].spans, sp.raw)
+	}
+	var out []byte
+	for _, g := range groups {
+		var scope []byte
+		scope = append(scope, g.scope...)
+		for _, raw := range g.spans {
+			scope = append(scope, bytesField(2, raw)...)
+		}
+		var resource []byte
+		resource = append(resource, g.resource...)
+		resource = append(resource, bytesField(2, scope)...)
+		out = append(out, bytesField(1, resource)...)
+	}
+	return out
 }
 func (s *Sampler) flush(sh *shard, id [16]byte, timeout, shutdown bool) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	sh.Lock()
 	t := sh.traces[id]
 	if t == nil {
@@ -323,6 +371,9 @@ func (s *Sampler) Shutdown(ctx context.Context) error {
 		for _, id := range ids {
 			s.flush(sh, id, false, true)
 		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return nil
 }

@@ -29,7 +29,7 @@ func testSpan(id byte, status uint64, attr bool) []byte {
 		kv := append(fT(1, []byte("tier")), fT(2, fT(1, []byte("gold")))...)
 		b = append(b, fT(9, kv)...)
 	}
-	st := append(uvT(16), uvT(status)...)
+	st := append(uvT(24), uvT(status)...)
 	b = append(b, fT(15, st)...)
 	return b
 }

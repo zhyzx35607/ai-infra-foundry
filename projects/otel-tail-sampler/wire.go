@@ -78,6 +78,7 @@ type span struct {
 	start, end                  uint64
 	status                      uint64
 	attrs                       map[string]string
+	resourceFields, scopeFields []byte
 }
 
 func parseSpan(b []byte) (span, error) {
@@ -113,7 +114,7 @@ func parseSpan(b []byte) (span, error) {
 				return errWire
 			}
 			e := fields(f.b, func(x field) error {
-				if x.num == 2 && x.typ == 0 {
+				if x.num == 3 && x.typ == 0 {
 					s.status = x.v
 				}
 				return nil
@@ -187,8 +188,8 @@ func parseRequest(b []byte) ([]resourceSpans, []span, error) {
 				if e != nil {
 					return e
 				}
-				sp.resourceRaw = append([]byte(nil), r.prefix...)
-				sp.scopeRaw = append([]byte(nil), ss.prefix...)
+				sp.resourceFields = append([]byte(nil), r.prefix...)
+				sp.scopeFields = append([]byte(nil), ss.prefix...)
 				all = append(all, sp)
 			}
 		}
@@ -199,15 +200,19 @@ func parseRequest(b []byte) ([]resourceSpans, []span, error) {
 func parseResource(b []byte) (resourceSpans, error) {
 	r := resourceSpans{}
 	err := fields(b, func(f field) error {
-		if f.num != 2 || f.typ != 2 {
+		if f.num == 2 && f.typ == 2 {
+			ss, e := parseScope(f.b)
+			if e != nil {
+				return e
+			}
+			r.scopes = append(r.scopes, ss)
+			return nil
+		}
+		if f.num == 1 && f.typ == 2 {
 			r.prefix = append(r.prefix, rawField(f)...)
 			return nil
 		}
-		ss, e := parseScope(f.b)
-		if e != nil {
-			return e
-		}
-		r.scopes = append(r.scopes, ss)
+		r.suffix = append(r.suffix, rawField(f)...)
 		return nil
 	})
 	return r, err
@@ -215,13 +220,15 @@ func parseResource(b []byte) (resourceSpans, error) {
 func parseScope(b []byte) (scopeSpans, error) {
 	s := scopeSpans{}
 	err := fields(b, func(f field) error {
-		if f.num != 2 || f.typ != 2 {
+		if f.num == 2 && f.typ == 2 {
+			s.spans = append(s.spans, append([]byte(nil), f.b...))
+			return nil
+		}
+		if f.num == 1 && f.typ == 2 {
 			s.prefix = append(s.prefix, rawField(f)...)
 			return nil
 		}
-		s.spans = append(s.spans, append([]byte(nil), f.b...))
-		s.prefix = append(s.prefix, rawField(f)...)
-		s.raw = append(s.raw, rawField(f)...)
+		s.suffix = append(s.suffix, rawField(f)...)
 		return nil
 	})
 	return s, err
