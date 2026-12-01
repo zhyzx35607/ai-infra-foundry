@@ -1,0 +1,6 @@
+{"version":1}
+{"id":"r1","arrival_ms":0,"prompt_tokens":120,"decode_tokens_estimate":32,"deadline_ms":250}
+{"id":"r2","arrival_ms":1,"prompt_tokens":180,"decode_tokens_estimate":48,"deadline_ms":180}
+{"id":"r3","arrival_ms":3,"prompt_tokens":90,"decode_tokens_estimate":16,"deadline_ms":300}
+{"id":"r4","arrival_ms":4,"prompt_tokens":220,"decode_tokens_estimate":64,"deadline_ms":500}
+{"id":"r5","arrival_ms":5,"prompt_tokens":700,"decode_tokens_estimate":160,"deadline_ms":120}
