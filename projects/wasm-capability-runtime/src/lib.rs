@@ -108,6 +108,11 @@ pub fn invoke(
             });
         }
     }
+    if limits.fuel == 0 || limits.memory_bytes == 0 || limits.wall_clock_ms == 0 {
+        return Err(Failure::InvalidInput {
+            message: "fuel, memory_bytes, and wall_clock_ms must be greater than zero".into(),
+        });
+    }
     for grant in &manifest.filesystem {
         let guest = Path::new(&grant.guest_path);
         if !guest.is_absolute()
@@ -236,7 +241,10 @@ fn classify(error: impl std::fmt::Display) -> Failure {
     let lower = message.to_lowercase();
     if lower.contains("fuel") {
         Failure::FuelExhausted
-    } else if lower.contains("memory") || lower.contains("resource limit") {
+    } else if lower.contains("memory")
+        || lower.contains("resource limit")
+        || lower.contains("instance limiter")
+    {
         Failure::MemoryLimit
     } else if lower.contains("epoch") || lower.contains("interrupt") {
         Failure::Timeout
