@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "embedding-calibration-lab"
+version = "0.1.0"
+description = "Offline calibration and retrieval diagnostics for labeled embedding pairs"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+embedding-calibrate = "embedding_calibration_lab.cli:main"
+
+[tool.setuptools]
+packages = ["embedding_calibration_lab"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
