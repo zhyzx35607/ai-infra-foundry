@@ -18,10 +18,6 @@ impl Drop for Gateway {
 async fn forwards_and_caches_real_http_upstream_response() {
     let upstream = StdListener::bind("127.0.0.1:0").unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
-    drop(upstream);
-    let gateway = StdListener::bind("127.0.0.1:0").unwrap();
-    let gateway_addr = gateway.local_addr().unwrap();
-    drop(gateway);
     let mock = tokio::spawn(async move {
         use axum::{routing::post, Json, Router};
         use std::sync::{
@@ -31,12 +27,15 @@ async fn forwards_and_caches_real_http_upstream_response() {
         let hits = Arc::new(AtomicUsize::new(0));
         let handler_hits = hits.clone();
         let app=Router::new().route("/v1/chat/completions",post(move |Json(_):Json<Value>|{handler_hits.fetch_add(1,Ordering::SeqCst);async{Json(json!({"id":"r1","model":"mock","choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}))}}));
-        let listener = tokio::net::TcpListener::bind(upstream_addr).await.unwrap();
+        let listener = tokio::net::TcpListener::from_std(upstream).unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         hits
     });
+    let gateway = StdListener::bind("127.0.0.1:0").unwrap();
+    let gateway_addr = gateway.local_addr().unwrap();
+    drop(gateway);
     let config = json!({"listen":gateway_addr.to_string(),"upstreams":[{"name":"mock","base_url":format!("http://{upstream_addr}"),"weight":1}],"max_retries":0,"cache_capacity":8,"rate_per_second":100.0,"rate_burst":100.0});
     let child = Command::new(env!("CARGO_BIN_EXE_astra-gateway"))
         .env("ASTRA_CONFIG", config.to_string())
