@@ -1,8 +1,0 @@
-/data/factory-workspaces/auto-20260529-foundry-structured-fsm/projects/structured-fsm/target/debug/build/anstyle-query/95c2ae111e0c93a0/out/anstyle_query-95c2ae111e0c93a0.d: /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/lib.rs /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/windows.rs
-
-/data/factory-workspaces/auto-20260529-foundry-structured-fsm/projects/structured-fsm/target/debug/build/anstyle-query/95c2ae111e0c93a0/out/libanstyle_query-95c2ae111e0c93a0.rlib: /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/lib.rs /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/windows.rs
-
-/data/factory-workspaces/auto-20260529-foundry-structured-fsm/projects/structured-fsm/target/debug/build/anstyle-query/95c2ae111e0c93a0/out/libanstyle_query-95c2ae111e0c93a0.rmeta: /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/lib.rs /data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/windows.rs
-
-/data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/lib.rs:
-/data/factory-tmp/auto-20260529-foundry-structured-fsm/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-query-1.1.5/src/windows.rs:
