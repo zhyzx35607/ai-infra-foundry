@@ -232,6 +232,7 @@ impl CompiledSchema {
             schema: self.schema.clone(),
             bytes: Vec::new(),
             status: Status::ValidPrefix,
+            parser: ParserState::default(),
         }
     }
     pub fn validate(&self, input: &[u8]) -> Result<(), Diagnostic> {
@@ -262,24 +263,36 @@ pub struct Machine {
     schema: Schema,
     bytes: Vec<u8>,
     status: Status,
+    parser: ParserState,
 }
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     bytes: Vec<u8>,
     status: Status,
+    parser: ParserState,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParserState {
+    started: bool,
+    string: bool,
+    escape: bool,
+    depth: usize,
+    complete: bool,
 }
 
 impl Machine {
     pub fn advance(&mut self, input: &[u8]) -> Result<(), Diagnostic> {
         for &byte in input {
-            if self.status == Status::Complete && !byte.is_ascii_whitespace() {
+            let mut parser = self.parser.clone();
+            if parser.complete && !byte.is_ascii_whitespace() {
                 return Err(Diagnostic {
                     offset: self.bytes.len(),
                     message: "trailing data".into(),
                 });
             }
             self.bytes.push(byte);
-            match prefix_state(&self.schema, &self.bytes) {
+            match advance_prefix(&self.schema, &mut parser, byte, &self.bytes) {
                 PrefixResult::Invalid(message) => {
                     self.bytes.pop();
                     return Err(Diagnostic {
@@ -290,6 +303,7 @@ impl Machine {
                 PrefixResult::Prefix => self.status = Status::ValidPrefix,
                 PrefixResult::Complete => self.status = Status::Complete,
             }
+            self.parser = parser;
         }
         Ok(())
     }
@@ -307,11 +321,13 @@ impl Machine {
         Snapshot {
             bytes: self.bytes.clone(),
             status: self.status,
+            parser: self.parser.clone(),
         }
     }
     pub fn restore(&mut self, snapshot: &Snapshot) {
         self.bytes.clone_from(&snapshot.bytes);
         self.status = snapshot.status;
+        self.parser = snapshot.parser.clone();
     }
     pub fn legal_next_bytes(&self) -> Vec<(u8, u8)> {
         let mut legal = Vec::new();
@@ -342,35 +358,87 @@ enum PrefixResult {
     Prefix,
     Complete,
 }
-fn prefix_state(schema: &Schema, input: &[u8]) -> PrefixResult {
+fn advance_prefix(
+    schema: &Schema,
+    parser: &mut ParserState,
+    byte: u8,
+    input: &[u8],
+) -> PrefixResult {
+    if byte >= 0x80 {
+        // UTF-8 continuation bytes are checked together with the completed value below.
+        let text = match std::str::from_utf8(input) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => return PrefixResult::Prefix,
+            Err(_) => return PrefixResult::Invalid("input is not UTF-8".into()),
+        };
+        if text.trim().is_empty() {
+            return PrefixResult::Prefix;
+        }
+    }
+    if !parser.started {
+        if byte.is_ascii_whitespace() {
+            return PrefixResult::Prefix;
+        }
+        parser.started = true;
+        let text = String::from_utf8_lossy(input);
+        if !could_match(schema, text.trim_start().as_bytes()) {
+            return PrefixResult::Invalid("byte cannot begin a value allowed by schema".into());
+        }
+    }
+    if parser.complete {
+        return PrefixResult::Complete;
+    }
+    if parser.string {
+        if parser.escape {
+            parser.escape = false;
+        } else if byte == b'\\' {
+            parser.escape = true;
+        } else if byte == b'"' {
+            parser.string = false;
+        }
+    } else {
+        match byte {
+            b'"' => parser.string = true,
+            b'{' | b'[' => parser.depth += 1,
+            b'}' | b']' if parser.depth > 0 => parser.depth -= 1,
+            _ => {}
+        }
+    }
     let text = match std::str::from_utf8(input) {
-        Ok(s) => s,
-        Err(e) if e.error_len().is_none() => return PrefixResult::Prefix,
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => return PrefixResult::Prefix,
         Err(_) => return PrefixResult::Invalid("input is not UTF-8".into()),
     };
-    let trimmed = text.trim_start();
-    if trimmed.is_empty() {
-        return PrefixResult::Prefix;
-    }
-    if !could_match(schema, trimmed.as_bytes()) || !structurally_possible(schema, trimmed) {
-        return PrefixResult::Invalid("byte cannot begin a value allowed by schema".into());
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) => {
-            if matches_schema(schema, &value) {
-                PrefixResult::Complete
-            } else {
-                PrefixResult::Invalid("JSON value violates schema".into())
+    if parser.depth == 0 && !parser.string && is_scalar_complete(text.trim_start()) {
+        match serde_json::from_str::<Value>(text.trim_start()) {
+            Ok(value) if matches_schema(schema, &value) => {
+                parser.complete = true;
+                return PrefixResult::Complete;
             }
-        }
-        Err(error) => {
-            if error.is_eof() || plausible_incomplete(trimmed) {
-                PrefixResult::Prefix
-            } else {
-                PrefixResult::Invalid(format!("invalid JSON prefix: {error}"))
-            }
+            Ok(_) => return PrefixResult::Invalid("JSON value violates schema".into()),
+            Err(_) => {}
         }
     }
+    if !structurally_possible(schema, text.trim_start()) {
+        return PrefixResult::Invalid("JSON value cannot satisfy schema".into());
+    }
+    match serde_json::from_str::<Value>(text.trim_start()) {
+        Ok(value) if matches_schema(schema, &value) => {
+            parser.complete = true;
+            PrefixResult::Complete
+        }
+        Ok(_) => PrefixResult::Invalid("JSON value violates schema".into()),
+        Err(error) if error.is_eof() || plausible_incomplete(text.trim_start()) => {
+            PrefixResult::Prefix
+        }
+        Err(error) => PrefixResult::Invalid(format!("invalid JSON prefix: {error}")),
+    }
+}
+
+fn is_scalar_complete(text: &str) -> bool {
+    text.starts_with('"')
+        || matches!(text, "true" | "false" | "null")
+        || text.parse::<f64>().is_ok()
 }
 
 // Reject prefixes whose already closed structure cannot be completed under the schema.
