@@ -1,0 +1,5 @@
+{"name":"disconnect-replay","event_buffer":4,"steps":[{"op":"publish","type":"progress","data":{"n":1}},{"op":"disconnect"},{"op":"publish","type":"progress","data":{"n":2}},{"op":"reconnect"},{"op":"resume","cursor":1}]}
+{"name":"buffer-overflow","event_buffer":2,"steps":[{"op":"publish","type":"item","data":1},{"op":"publish","type":"item","data":2},{"op":"publish","type":"item","data":3},{"op":"resume","cursor":0}]}
+{"name":"acknowledged-gap","event_buffer":2,"steps":[{"op":"publish","type":"item","data":1},{"op":"ack","cursor":1},{"op":"publish","type":"item","data":2},{"op":"resume","cursor":0}]}
+{"name":"cancellation","steps":[{"op":"call","method":"tools/call","params":{"name":"slow"},"upstream":"cancel"}]}
+{"name":"upstream-failure","steps":[{"op":"call","method":"tools/call","params":{"name":"fails"},"upstream":"failure"}]}
