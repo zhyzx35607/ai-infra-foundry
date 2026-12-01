@@ -1,0 +1,16 @@
+[package]
+name = "bitmap-index-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Adaptive compressed bitmap indexes and boolean query algebra"
+license = "MIT"
+
+[lib]
+name = "bitmap_index_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bitmap-index-engine"
+path = "src/main.rs"
+
+[dependencies]
