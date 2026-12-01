@@ -94,6 +94,12 @@ pub fn invoke(
     limits: &Limits,
     input: &str,
 ) -> Result<String, Failure> {
+    // Parse and canonicalize the request before loading an untrusted module. This
+    // keeps malformed requests from consuming compilation or instantiation work.
+    let input =
+        serde_json::from_str::<serde_json::Value>(input).map_err(|e| Failure::InvalidInput {
+            message: e.to_string(),
+        })?;
     // Socket imports are never linked. Network grants must not silently suggest
     // that they are enforced by this host until a mediated transport exists.
     if !manifest.network.is_empty() {
@@ -199,10 +205,6 @@ pub fn invoke(
     let func = instance
         .get_typed_func::<(String,), (String,)>(&mut store, "run")
         .map_err(runtime)?;
-    let input =
-        serde_json::from_str::<serde_json::Value>(input).map_err(|e| Failure::InvalidInput {
-            message: e.to_string(),
-        })?;
     let encoded = serde_json::to_string(&input).map_err(runtime)?;
     // Epoch interruption provides a hard deadline without blocking a timer thread.
     let deadline_engine = engine.clone();
@@ -239,14 +241,16 @@ fn runtime(error: impl std::fmt::Display) -> Failure {
 fn classify(error: impl std::fmt::Display) -> Failure {
     let message = error.to_string();
     let lower = message.to_lowercase();
-    if lower.contains("fuel") {
+    if lower.contains("fuel")
+        && (lower.contains("consum") || lower.contains("limit") || lower.contains("out of"))
+    {
         Failure::FuelExhausted
     } else if lower.contains("memory")
         || lower.contains("resource limit")
         || lower.contains("instance limiter")
     {
         Failure::MemoryLimit
-    } else if lower.contains("epoch") || lower.contains("interrupt") {
+    } else if lower.contains("epoch") || lower.contains("interrupt") || lower.contains("deadline") {
         Failure::Timeout
     } else {
         Failure::Trap { message }
@@ -312,5 +316,32 @@ mod tests {
             ),
             Err(Failure::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn malformed_json_is_rejected_before_component_loading() {
+        let error = invoke(
+            Path::new("missing.component.wasm"),
+            &CapabilityManifest::default(),
+            &Limits::default(),
+            "{",
+        )
+        .unwrap_err();
+        assert!(matches!(error, Failure::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn limits_must_be_positive() {
+        let error = invoke(
+            Path::new("missing.component.wasm"),
+            &CapabilityManifest::default(),
+            &Limits {
+                fuel: 0,
+                ..Limits::default()
+            },
+            "{}",
+        )
+        .unwrap_err();
+        assert!(matches!(error, Failure::InvalidInput { .. }));
     }
 }

@@ -1,7 +1,7 @@
 # wasm-capability-runtime
 
 A small Wasmtime Component Model host for JSON-in/JSON-out tool components.
-Components export `run: func(input: string) -> string`; both strings contain JSON. The host enables WASI Preview 2 with an empty default capability set, optional explicit filesystem preopens and environment variables, fuel metering, linear-memory limits, and epoch-based wall-clock interruption.
+Components export `run: func(input: string) -> string`; both strings contain JSON. The host enables WASI Preview 2 with an empty default capability set, optional explicit filesystem preopens and environment variables, fuel metering, linear-memory limits, and epoch-based wall-clock interruption. Requests are validated as JSON before module loading. Errors are structured JSON with `kind` values including `fuel_exhausted`, `memory_limit`, `timeout`, `trap`, `invalid_input`, and `capability_denied`.
 
 No socket interfaces are linked. Since this host has no mediated network transport, any non-empty network grant fails with a structured capability denial. Filesystem grants must point to host directories and absolute guest paths. The default manifest exposes no filesystem or environment capabilities.
 
@@ -22,7 +22,7 @@ Manifest example:
 }
 ```
 
-Install the component builder and target, then build and invoke the runnable ABI example:
+Install the component builder and target, then build and invoke the runnable ABI example. The example accepts any JSON value and returns it under `echo`:
 
 ```sh
 cargo install cargo-component
