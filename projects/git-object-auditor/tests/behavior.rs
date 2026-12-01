@@ -5,7 +5,7 @@ use std::process::Command;
 fn delta_copy_and_insert_produce_exact_target() {
     // base="abc", target="abXc": copy first two, insert X, copy final byte.
     assert_eq!(
-        apply_delta(b"abc", &[3, 4, 0x91, 0, 2, 1, b'X', 0x92, 2, 1]).unwrap(),
+        apply_delta(b"abc", &[3, 4, 0x91, 0, 2, 1, b'X', 0x91, 2, 1]).unwrap(),
         b"abXc"
     );
 }
