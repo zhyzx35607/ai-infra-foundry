@@ -1,6 +1,6 @@
 # MCP Sandbox
 
-A small Go JSON-RPC 2.0 proxy for MCP tool servers. The HTTP endpoint accepts one JSON-RPC request per POST and routes namespaced tool calls to configured backends. Each backend uses `prefix` (default: `<name>.`) to map public tool names to upstream names.
+A small Go JSON-RPC 2.0 proxy for MCP tool servers. The HTTP endpoint accepts one JSON-RPC request per POST and routes namespaced tool calls to configured backends. Clients can request a server-sent event response with `Accept: text/event-stream`; the JSON-RPC response is sent as a `message` event. A GET with the same Accept header opens an SSE stream and sends keepalive comments until the client disconnects. Each backend uses `prefix` (default: `<name>.`) to map public tool names to upstream names.
 
 ## Configuration
 

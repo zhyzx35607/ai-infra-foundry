@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/audit"
-	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/policy"
-	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/rpc"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/audit"
+	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/policy"
+	"github.com/zhyzx35607/ai-infra-foundry/projects/mcp-sandbox/internal/rpc"
 )
 
 type Backend struct {
@@ -30,8 +31,13 @@ type Hub struct {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h.serveEvents(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", 405)
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
@@ -52,13 +58,58 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = h.Audit.Write(audit.Event{Method: req.Method, Tool: tool, Allowed: allowed, Reason: reason, Digest: digest, DurationMS: time.Since(started).Milliseconds()})
 	}
 	if !allowed {
-		write(w, rpc.Response{JSONRPC: "2.0", ID: req.ID, Error: &rpc.Error{Code: -32001, Message: reason}})
+		out, _ = json.Marshal(rpc.Response{JSONRPC: "2.0", ID: req.ID, Error: &rpc.Error{Code: -32001, Message: reason}})
+	} else {
+		out = h.scrub(out)
+	}
+	if acceptsEventStream(r) {
+		writeSSE(w, out)
 		return
 	}
-	out = h.scrub(out)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write(out)
+}
+
+func acceptsEventStream(r *http.Request) bool {
+	for _, value := range strings.Split(r.Header.Get("Accept"), ",") {
+		mediaType := strings.TrimSpace(strings.SplitN(value, ";", 2)[0])
+		if mediaType == "text/event-stream" {
+			return true
+		}
+	}
+	return false
+}
+
+func writeSSE(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (h *Hub) serveEvents(w http.ResponseWriter, r *http.Request) {
+	if !acceptsEventStream(r) {
+		http.Error(w, "Accept: text/event-stream required", http.StatusNotAcceptable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, ": connected\n\n")
+	flusher.Flush()
+	<-r.Context().Done()
 }
 func (h *Hub) dispatch(ctx context.Context, req rpc.Request) ([]byte, string, bool, string, string) {
 	tool := ""

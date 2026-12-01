@@ -3,6 +3,18 @@ on:
   push:
   pull_request:
 jobs:
+  mcp-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: projects/mcp-sandbox/go.mod
+          cache-dependency-path: projects/mcp-sandbox/go.sum
+      - run: go test ./...
+        working-directory: projects/mcp-sandbox
+      - run: go vet ./...
+        working-directory: projects/mcp-sandbox
   astra-gateway:
     runs-on: ubuntu-latest
     steps:
