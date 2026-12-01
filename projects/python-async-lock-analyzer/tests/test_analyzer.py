@@ -62,3 +62,24 @@ def test_fixture_scenarios(tmp_path: Path):
     assert any(cycle["locks"] == ["a", "b"] for cycle in report["cycles"])
     assert any(item["kind"] == "unsupported_syntax" for item in report["unsupported"])
     assert report == analyze_paths([tmp_path])
+
+
+def test_branch_paths_and_helper_call_are_reported(tmp_path: Path):
+    (tmp_path / "paths.py").write_text('''
+async def take(a, b):
+    async with a:
+        async with b: pass
+async def caller(a, b, choose):
+    if choose:
+        await take(a, b)
+    else:
+        async with b:
+            async with a: pass
+''')
+    report = analyze_paths([tmp_path])
+    caller_paths = [path["locks"] for path in report["acquisition_paths"]
+                    if path["function"].startswith("caller")]
+    assert ["a", "b"] in caller_paths
+    assert ["b", "a"] in caller_paths
+    cycle = next(cycle for cycle in report["cycles"] if cycle["locks"] == ["a", "b"])
+    assert any("caller" in explanation for explanation in cycle["paths"])

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 VERSION = 1
+MAX_PATHS = 64
 
 
 @dataclass(frozen=True, order=True)
@@ -53,7 +54,9 @@ class Analyzer:
         self.unsupported: list[dict[str, Any]] = []
         self.functions: dict[str, FunctionInfo] = {}
         self.summaries: dict[str, set[tuple[str, str, Site, Site]]] = {}
+        self.summary_paths: dict[str, list[tuple[Held, ...]]] = {}
         self._active: set[str] = set()
+        self.acquisition_paths: list[dict[str, Any]] = []
 
     def run(self, paths: list[str | Path]) -> dict[str, Any]:
         files = self._discover(paths)
@@ -79,6 +82,7 @@ class Analyzer:
         edges = sorted(set(self.edges), key=lambda e: (e.before, e.after, e.source, e.target, e.via))
         cycles = self._cycles(edges)
         return {"version": VERSION, "files": len(files), "edges": [edge.as_dict() for edge in edges],
+                "acquisition_paths": sorted(self.acquisition_paths, key=lambda p: (p["function"], p["locks"])),
                 "cycles": cycles, "unsupported": sorted(self.unsupported,
                     key=lambda x: (x.get("path", ""), x.get("line", 0), x["kind"], x.get("detail", "")))}
 
@@ -104,9 +108,14 @@ class Analyzer:
         if info.name in self._active:
             return set()
         self._active.add(info.name)
-        acquires = _Flow(self, info).block(info.node.body, ())
+        paths = _Flow(self, info).block(info.node.body, [()])
         self._active.remove(info.name)
-        summary = {(a.lock, b.lock, a.site, b.site) for a, b in _pairs(acquires)}
+        self.summary_paths[info.name] = paths[:MAX_PATHS]
+        summary = {(a.lock, b.lock, a.site, b.site) for path in paths for a, b in _pairs(path)}
+        for path in paths:
+            if path:
+                self.acquisition_paths.append({"path": info.path, "function": info.node.name,
+                    "locks": [held.lock for held in path], "sites": [held.site.as_dict() for held in path]})
         self.summaries[info.name] = summary
         return summary
 
@@ -123,6 +132,8 @@ class Analyzer:
             members = set(component)
             selected = [e for e in edges if e.before in members and e.after in members]
             output.append({"locks": component, "confidence": "possible", "edges": [e.as_dict() for e in selected],
+                           "paths": sorted({f"{e.source.function}: {e.before} -> {e.after} ({e.via})"
+                                            for e in selected}),
                            "explanation": "These lock-order edges form a strongly connected component; "
                                           "opposing acquisition orders may deadlock."})
         return sorted(output, key=lambda c: c["locks"])
@@ -138,76 +149,73 @@ class _Flow:
     def __init__(self, analyzer: Analyzer, info: FunctionInfo) -> None:
         self.analyzer, self.info = analyzer, info
 
-    def block(self, statements: list[ast.stmt], held: tuple[Held, ...]) -> tuple[Held, ...]:
-        current = held
+    def block(self, statements: list[ast.stmt], paths: list[tuple[Held, ...]]) -> list[tuple[Held, ...]]:
+        current = paths
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
-            if isinstance(stmt, ast.AsyncWith):
-                before = current
-                for item in stmt.items:
-                    lock = self.lock_name(item.context_expr)
-                    if lock is None:
-                        self.dynamic(item.context_expr)
-                        current = ()
-                    else:
-                        site = self.site(item.context_expr)
-                        self.add_edges(current, Held(lock, site), "async_with")
-                        current += (Held(lock, site),)
-                    if item.optional_vars:
-                        pass
-                current = self.block(stmt.body, current)
-                current = before
-            elif isinstance(stmt, ast.With):
-                self.dynamic(stmt)
-                current = ()
-                self.block(stmt.body, current)
-            elif isinstance(stmt, ast.If):
-                left = self.block(stmt.body, current)
-                right = self.block(stmt.orelse, current)
-                current = _common(left, right)
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(stmt, ast.If):
+                branches = self.block(stmt.body, current) + self.block(stmt.orelse, current)
+                current = _bounded(branches)
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 self.dynamic(stmt, "loop execution is path-dependent")
-                self.block(stmt.body, current)
-                self.block(stmt.orelse, current)
-            elif isinstance(stmt, ast.Try):
-                paths = [self.block(stmt.body, current)]
-                paths.extend(self.block(handler.body, current) for handler in stmt.handlers)
-                current = _common_many(paths)
-                current = self.block(stmt.orelse, current)
-                current = self.block(stmt.finalbody, current)
-            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Await):
-                call = stmt.value.value
-                if isinstance(call, ast.Call):
+                current = _bounded(current + self.block(stmt.body, current))
+                continue
+            if isinstance(stmt, ast.Try):
+                branches = self.block(stmt.body, current)
+                branches.extend(path for handler in stmt.handlers for path in self.block(handler.body, current))
+                current = self.block(stmt.finalbody, _bounded(branches))
+                continue
+            next_paths = []
+            for held in current:
+                if isinstance(stmt, ast.AsyncWith):
+                    acquired = held
+                    for item in stmt.items:
+                        lock = self.lock_name(item.context_expr)
+                        if lock is None:
+                            self.dynamic(item.context_expr)
+                            acquired = ()
+                        else:
+                            site = self.site(item.context_expr)
+                            self.add_edges(acquired, Held(lock, site), "async_with")
+                            acquired += (Held(lock, site),)
+                    next_paths.extend(self.block(stmt.body, [acquired]))
+                elif isinstance(stmt, ast.With):
+                    self.dynamic(stmt)
+                    next_paths.append(())
+                elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Await) and isinstance(stmt.value.value, ast.Call):
+                    call = stmt.value.value
                     if _is_acquire(call.func):
                         lock = _name(call.func.value)
                         if lock:
                             site = self.site(call)
-                            self.add_edges(current, Held(lock, site), "acquire")
-                            current += (Held(lock, site),)
+                            self.add_edges(held, Held(lock, site), "acquire")
+                            next_paths.append(held + (Held(lock, site),))
                         else:
                             self.dynamic(call)
-                            current = ()
+                            next_paths.append(())
                     else:
-                        updated = self.call(call, current)
-                        if updated == current and not _name(call.func):
+                        updated = self.call(call, held)
+                        if updated == held and not _name(call.func):
                             self.dynamic(call, "dynamic awaited call may acquire a lock")
-                            current = ()
-                        else:
-                            current = updated
-            elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Await) and isinstance(stmt.value.value, ast.Call):
-                call = stmt.value.value
-                if _is_acquire(call.func):
-                    self.dynamic(call, "acquire result is assigned dynamically")
-                    current = ()
+                            updated = ()
+                        next_paths.append(updated)
+                elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Await) and isinstance(stmt.value.value, ast.Call):
+                    call = stmt.value.value
+                    if _is_acquire(call.func):
+                        self.dynamic(call, "acquire result is assigned dynamically")
+                        next_paths.append(())
+                    else:
+                        next_paths.append(self.call(call, held))
                 else:
-                    current = self.call(call, current)
-            else:
-                for child in ast.walk(stmt):
-                    if isinstance(child, ast.Call) and _is_acquire(child.func):
-                        self.dynamic(child, "acquisition is nested in unsupported expression")
-                        current = ()
-                        break
+                    for child in ast.walk(stmt):
+                        if isinstance(child, ast.Call) and _is_acquire(child.func):
+                            self.dynamic(child, "acquisition is nested in unsupported expression")
+                            held = ()
+                            break
+                    next_paths.append(held)
+            current = _bounded(next_paths)
         return current
 
     def call(self, call: ast.Call, held: tuple[Held, ...]) -> tuple[Held, ...]:
@@ -223,6 +231,17 @@ class _Flow:
             if left and right and not left.startswith("lock@") and not right.startswith("lock@"):
                 self.analyzer.edges.append(Edge(left, right, src, dst, f"helper:{target}"))
                 self.add_edges(held, Held(left, src), f"helper:{target}")
+        mapping = {param: _name(arg) for param, arg in zip(info.node.args.args, call.args)}
+        expanded = []
+        for path in self.analyzer.summary_paths.get(info.name, []):
+            mapped = tuple(Held(mapping.get(item.lock, item.lock) or item.lock, item.site) for item in path)
+            if mapped:
+                self.add_edges(held, mapped[0], f"helper:{target}")
+                self.analyzer.acquisition_paths.append({"path": info.path, "function": f"{self.info.node.name} -> {target}",
+                    "locks": [item.lock for item in held + mapped], "sites": [item.site.as_dict() for item in held + mapped]})
+                expanded.append(held + mapped)
+        if expanded:
+            return expanded[0]
         return held
 
     def add_edges(self, held: tuple[Held, ...], new: Held, via: str) -> None:
@@ -263,6 +282,11 @@ def _common_many(paths: list[tuple[Held, ...]]) -> tuple[Held, ...]:
     for path in paths[1:]:
         result = _common(result, path)
     return result
+
+
+def _bounded(paths: list[tuple[Held, ...]]) -> list[tuple[Held, ...]]:
+    unique = list(dict.fromkeys(paths))
+    return unique[:MAX_PATHS]
 
 
 def _name(node: ast.AST) -> str | None:
