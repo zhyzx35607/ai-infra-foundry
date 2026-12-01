@@ -1,0 +1,7 @@
+{"type":"source","name":"orders","key":["id"],"batch":[]}
+{"type":"map","name":"mapped","input":"orders","field":"team","as_field":"mapped_team"}
+{"type":"filter","name":"active","input":"mapped","field":"enabled","equals":true}
+{"type":"group_count","name":"team_counts","input":"active","by":["mapped_team"]}
+{"type":"source","name":"teams","key":["team_id"],"batch":[]}
+{"type":"join","name":"enriched","left":"orders","right":"teams","left_key":"team","right_key":"team_id"}
+{"type":"run","steps":[[{"source":"orders","changes":[{"row":{"id":1,"team":"red","enabled":true},"weight":1},{"row":{"id":2,"team":"blue","enabled":false},"weight":1}]},{"source":"teams","changes":[{"row":{"team_id":"red","label":"Red"},"weight":1}]}],[{"source":"orders","changes":[{"row":{"id":2,"team":"blue","enabled":false},"weight":-1},{"row":{"id":2,"team":"red","enabled":true},"weight":1}]}],[{"source":"orders","changes":[{"row":{"id":1,"team":"red","enabled":true},"weight":-1}]}]]}
