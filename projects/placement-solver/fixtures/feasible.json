@@ -1,0 +1,11 @@
+{
+  "workloads": [
+    {"id":"chat-1","memory_mib":4096,"throughput_rps":12,"required_capabilities":["fp16"],"preferred_device":"gpu-a","deadline_ms":30},
+    {"id":"embed-1","memory_mib":2048,"throughput_rps":8,"required_capabilities":["int8"],"preferred_device":"gpu-b","deadline_ms":60}
+  ],
+  "devices": [
+    {"id":"gpu-a","memory_mib":8192,"capacity_rps":40,"latency_ms":10,"capabilities":["fp16","int8"]},
+    {"id":"gpu-b","memory_mib":8192,"capacity_rps":30,"latency_ms":20,"capabilities":["int8"]}
+  ],
+  "constraints": {"transfer_penalty":25,"separate":[["chat-1","embed-1"]]}
+}

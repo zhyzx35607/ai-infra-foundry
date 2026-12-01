@@ -1,0 +1,8 @@
+{
+  "workloads": [
+    {"id":"large-model","memory_mib":65536,"throughput_rps":20,"required_capabilities":["fp8"],"deadline_ms":5}
+  ],
+  "devices": [
+    {"id":"gpu-a","memory_mib":16384,"capacity_rps":40,"latency_ms":10,"capabilities":["fp16"]}
+  ]
+}
