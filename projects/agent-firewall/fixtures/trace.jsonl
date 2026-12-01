@@ -1,0 +1,5 @@
+{"identity":"alice","tool":"fetch","arguments":{"url":"https://example.org"},"destination":"https://example.org","conversation":"c1"}
+{"identity":"alice","tool":"fetch","arguments":{"url":"https://example.org"},"destination":"https://example.org","conversation":"c1","approval":{"identity":"alice","tool":"fetch","destination":"https://example.org","remaining_uses":1}}
+{"identity":"admin","tool":"shell","arguments":{},"conversation":"c1"}
+{"identity":"alice","tool":"fetch","arguments":{},"destination":"https://blocked.example.org","conversation":"c1"}
+{"identity":"alice","tool":"mail","arguments":{"to":"x","token":"secret"},"conversation":"c1"}

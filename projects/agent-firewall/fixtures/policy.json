@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {"id":"deny-admin","identity":"admin","tool":"shell","outcome":"deny","reason":"admin shell calls are denied"},
+    {"id":"approve-fetch","tool":"fetch","outcome":"approval_required","reason":"fetch needs approval"},
+    {"id":"redact-email","tool":"mail","outcome":"redact","reason":"mail fields require redaction"}
+  ],
+  "sensitive_fields":["token","password"],
+  "allowed_hosts":["example.org"],
+  "denied_hosts":["blocked.example.org"],
+  "allowed_networks":[],
+  "denied_networks":[],
+  "default":"allow"
+}
