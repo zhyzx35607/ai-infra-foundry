@@ -1,0 +1,3 @@
+{"schema_version":1,"id":"text-small","input_tokens":400,"output_tokens":128,"required":["text"],"max_cost_micros":null,"max_latency_ms":null}
+{"schema_version":1,"id":"text-large","input_tokens":4096,"output_tokens":512,"required":["text"],"max_cost_micros":null,"max_latency_ms":null}
+{"schema_version":1,"id":"requires-fast-capacity","input_tokens":100,"output_tokens":1500,"required":["text"],"max_cost_micros":null,"max_latency_ms":null}
