@@ -1,0 +1,18 @@
+# OpenTelemetry Cardinality Guard
+
+`otel-cardinality-guard` reads JSON Lines samples with a `metric` string and an `attributes` object. It counts distinct metric-plus-attribute series, reports per-attribute distinct values and the most frequent values, and checks configured per-metric budgets.
+
+The default HyperLogLog mode uses `2^precision` one-byte registers per metric and per observed attribute. Its standard relative error is approximately `1.04 / sqrt(2^precision)`. Precision is configurable from 4 through 18. The analyzer uses a stable 64-bit FNV-1a hash, and reports are deterministic. Top-value reports use a bounded Space-Saving table of `--max-tracked-values` entries per attribute. Exact series mode stores each distinct encoded series and aborts above `--max-exact-series`. Exact distinct-attribute counts use the same cap. Input is processed one bounded line at a time, controlled by `--max-line-bytes`; an oversized line is an error. Malformed JSON and structurally invalid samples are counted and skipped.
+
+String values are trimmed by default. `--lowercase` lowercases attribute names and string values. Reports sort metrics and attributes lexically, and top values by descending sample count then lexical value.
+
+```sh
+cargo run --manifest-path projects/otel-cardinality-guard/Cargo.toml --locked -- - \
+  --mode hll --precision 12 --budget request.duration=5000 < samples.jsonl
+
+cargo run --manifest-path projects/otel-cardinality-guard/Cargo.toml --locked -- \
+  --benchmark-samples 100000 --benchmark-cardinality 20000 --seed 7 \
+  --budget request.duration=5000
+```
+
+Synthetic generation is deterministic for a given seed and sample count. It generates a configurable number of distinct `trace_id` values on one metric, suitable for seeded scaling and budget checks.

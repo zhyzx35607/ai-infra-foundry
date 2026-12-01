@@ -1,0 +1,45 @@
+use otel_cardinality_guard::{analyze, AnalyzerOptions, CountMode};
+use std::collections::BTreeMap;
+
+#[test]
+fn exact_count_normalization_budget_and_top_values() {
+    let input = concat!(
+        "{\"metric\":\"m\",\"attributes\":{\"route\":\" /A \"}}\n",
+        "{\"metric\":\"m\",\"attributes\":{\"route\":\"/a\"}}\n",
+        "{\"metric\":\"m\",\"attributes\":{\"route\":\"/b\"}}\n",
+        "bad json\n"
+    );
+    let options = AnalyzerOptions {
+        count_mode: CountMode::Exact,
+        lowercase_values: true,
+        budgets: BTreeMap::from([("m".to_owned(), 1)]),
+        ..AnalyzerOptions::default()
+    };
+    let report = analyze(input.as_bytes(), &options).unwrap();
+    assert_eq!(report.samples, 3);
+    assert_eq!(report.malformed_samples, 1);
+    assert_eq!(report.metrics[0].series_estimate, 2);
+    assert!(report.metrics[0].over_budget);
+    assert_eq!(report.metrics[0].attributes[0].distinct_values, 2);
+    assert_eq!(report.metrics[0].attributes[0].top_values[0].value, "/a");
+}
+
+#[test]
+fn hll_is_repeatable_and_rejects_oversized_lines() {
+    let input = (0..2000)
+        .map(|i| format!("{{\"metric\":\"m\",\"attributes\":{{\"id\":\"{i}\"}}}}\n"))
+        .collect::<String>();
+    let options = AnalyzerOptions {
+        count_mode: CountMode::HyperLogLog { precision: 10 },
+        ..AnalyzerOptions::default()
+    };
+    let a = analyze(input.as_bytes(), &options).unwrap();
+    let b = analyze(input.as_bytes(), &options).unwrap();
+    assert_eq!(a.metrics[0].series_estimate, b.metrics[0].series_estimate);
+    assert!((1800..2200).contains(&a.metrics[0].series_estimate));
+    let tiny = AnalyzerOptions {
+        max_line_bytes: 8,
+        ..options
+    };
+    assert!(analyze(input.as_bytes(), &tiny).is_err());
+}
