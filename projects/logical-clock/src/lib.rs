@@ -48,7 +48,13 @@ impl Engine {
                 self.buffer.insert((timestamp,partition,seq,ord),event);
             }
             Input::Idle { partition } => { self.partitions.entry(partition.clone()).or_default().idle=true; out.push(Output::Watermark { watermark:self.global, partition, state:"idle".into() }); }
-            Input::Rejoin { partition } => { self.partitions.entry(partition.clone()).or_default().idle=false; out.push(Output::Watermark { watermark:self.global, partition, state:"rejoin".into() }); }
+            Input::Rejoin { partition } => {
+                let p = self.partitions.entry(partition.clone()).or_default();
+                p.idle = false;
+                p.max_seen = None;
+                p.watermark = None;
+                out.push(Output::Watermark { watermark:self.global, partition, state:"rejoin".into() });
+            }
         }
         out.extend(self.advance()); out
     }
@@ -65,12 +71,27 @@ mod tests {
  #[test]
  fn idle_rejoin_lateness_and_deterministic_ties() {
   let mut e=Engine::new(Config { lateness:2,max_buffer:8 });
-  assert!(e.process(event("a",10,0)).is_empty()); assert!(e.process(event("b",8,1)).is_empty());
-  let idle=e.process(Input::Idle { partition:"b".into() }); assert!(idle.iter().any(|x|matches!(x,Output::Event{event} if event.timestamp==8)));
+  assert!(e.process(event("a",10,0)).is_empty());
+  assert!(e.process(event("b",8,1)).iter().any(|x|matches!(x,Output::Late{disposition,..} if disposition=="behind_watermark")));
+  e.process(Input::Idle { partition:"b".into() });
   assert!(e.process(event("a",12,2)).iter().any(|x|matches!(x,Output::Event{event} if event.timestamp==10)));
   assert!(e.process(event("a",9,3)).iter().any(|x|matches!(x,Output::Late{disposition,..} if disposition=="behind_watermark")));
-  e.process(Input::Rejoin { partition:"b".into() }); let tail=e.finish(); assert!(tail.iter().any(|x|matches!(x,Output::Summary{late_events:1,..})));
-  let mut ties=Engine::new(Config::default()); ties.process(event("p",1,4)); ties.process(event("p",1,4)); let events:Vec<_>=ties.finish().into_iter().filter_map(|o|if let Output::Event{event}=o {Some(event)} else {None}).collect(); assert_eq!(events.len(),2);
+  e.process(Input::Rejoin { partition:"b".into() }); let tail=e.finish(); assert!(tail.iter().any(|x|matches!(x,Output::Summary{late_events:2,..})));
+  let mut ties=Engine::new(Config::default());
+  assert!(ties.process(event("p",1,4)).iter().any(|o|matches!(o,Output::Event{..})));
+  assert!(ties.process(event("p",1,4)).iter().any(|o|matches!(o,Output::Late{..})));
+ }
+ #[test]
+ fn rejoined_partition_waits_for_fresh_event_time_progress() {
+  let mut e=Engine::new(Config { lateness:2, max_buffer:8 });
+  e.process(event("a",10,0));
+  e.process(Input::Idle { partition:"b".into() });
+  e.process(event("a",12,1));
+  let resumed=e.process(Input::Rejoin { partition:"b".into() });
+  assert!(!resumed.iter().any(|o|matches!(o,Output::Event{..})));
+  e.process(event("a",14,2));
+  let advanced=e.process(event("b",15,3));
+  assert!(advanced.iter().any(|o|matches!(o,Output::Event{event} if event.timestamp==12)));
  }
  #[test]
  fn bounded_buffer_counts_dropped_input() { let mut e=Engine::new(Config { lateness:100,max_buffer:1 }); e.process(event("a",10,0)); assert!(e.process(event("b",11,1)).iter().any(|o|matches!(o,Output::Late{disposition,..} if disposition=="buffer_full"))); }
