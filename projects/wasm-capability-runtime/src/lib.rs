@@ -94,6 +94,48 @@ pub fn invoke(
     limits: &Limits,
     input: &str,
 ) -> Result<String, Failure> {
+    // Socket imports are never linked. Network grants must not silently suggest
+    // that they are enforced by this host until a mediated transport exists.
+    if !manifest.network.is_empty() {
+        return Err(Failure::CapabilityDenied {
+            capability: "network grants require a mediated transport".into(),
+        });
+    }
+    for (key, value) in &manifest.environment {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(Failure::InvalidInput {
+                message: format!("invalid environment variable name: {key:?}"),
+            });
+        }
+    }
+    for grant in &manifest.filesystem {
+        let guest = Path::new(&grant.guest_path);
+        if !guest.is_absolute()
+            || grant.guest_path.contains('\0')
+            || guest
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(Failure::InvalidInput {
+                message: format!(
+                    "guest filesystem path must be absolute: {}",
+                    grant.guest_path
+                ),
+            });
+        }
+        let metadata =
+            std::fs::metadata(&grant.host_path).map_err(|e| Failure::CapabilityDenied {
+                capability: format!("filesystem:{} ({e})", grant.host_path.display()),
+            })?;
+        if !metadata.is_dir() {
+            return Err(Failure::CapabilityDenied {
+                capability: format!(
+                    "filesystem grant is not a directory: {}",
+                    grant.host_path.display()
+                ),
+            });
+        }
+    }
     let mut config = Config::new();
     config
         .wasm_component_model(true)
@@ -160,21 +202,29 @@ pub fn invoke(
     // Epoch interruption provides a hard deadline without blocking a timer thread.
     let deadline_engine = engine.clone();
     let deadline = Duration::from_millis(limits.wall_clock_ms);
-    std::thread::spawn(move || {
-        std::thread::sleep(deadline);
-        deadline_engine.increment_epoch();
-    });
-    func.call(&mut store, (encoded,))
-        .map_err(classify)
-        .and_then(|result| {
-            func.post_return(&mut store).map_err(classify)?;
-            serde_json::from_str::<serde_json::Value>(&result.0).map_err(|e| {
-                Failure::InvalidInput {
-                    message: format!("component returned invalid JSON: {e}"),
-                }
-            })?;
-            Ok(result.0)
-        })
+    std::thread::scope(|scope| {
+        let (cancel_timer, timer_cancelled) = std::sync::mpsc::channel();
+        let deadline_thread = scope.spawn(move || {
+            if timer_cancelled.recv_timeout(deadline).is_err() {
+                deadline_engine.increment_epoch();
+            }
+        });
+        let result = func
+            .call(&mut store, (encoded,))
+            .map_err(classify)
+            .and_then(|result| {
+                func.post_return(&mut store).map_err(classify)?;
+                serde_json::from_str::<serde_json::Value>(&result.0).map_err(|e| {
+                    Failure::InvalidInput {
+                        message: format!("component returned invalid JSON: {e}"),
+                    }
+                })?;
+                Ok(result.0)
+            });
+        let _ = cancel_timer.send(());
+        let _ = deadline_thread.join();
+        result
+    })
 }
 fn runtime(error: impl std::fmt::Display) -> Failure {
     Failure::Runtime {
@@ -192,5 +242,67 @@ fn classify(error: impl std::fmt::Display) -> Failure {
         Failure::Timeout
     } else {
         Failure::Trap { message }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_is_denied_before_component_loading() {
+        let manifest = CapabilityManifest {
+            network: vec![NetworkGrant {
+                host: "example.invalid".into(),
+                ports: vec![443],
+            }],
+            ..Default::default()
+        };
+        let error = invoke(
+            Path::new("missing.component.wasm"),
+            &manifest,
+            &Limits::default(),
+            "{}",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Failure::CapabilityDenied {
+                capability: "network grants require a mediated transport".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn filesystem_grants_require_absolute_guest_paths_and_host_directories() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut manifest = CapabilityManifest {
+            filesystem: vec![FsGrant {
+                guest_path: "relative".into(),
+                host_path: file.path().to_path_buf(),
+                writable: false,
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            invoke(
+                Path::new("missing.component.wasm"),
+                &manifest,
+                &Limits::default(),
+                "{}"
+            ),
+            Err(Failure::InvalidInput { .. })
+        ));
+
+        manifest.filesystem[0].guest_path = "/data".into();
+        assert!(matches!(
+            invoke(
+                Path::new("missing.component.wasm"),
+                &manifest,
+                &Limits::default(),
+                "{}"
+            ),
+            Err(Failure::CapabilityDenied { .. })
+        ));
     }
 }

@@ -1,0 +1,5 @@
+package example:tool;
+
+world tool {
+    export run: func(input: string) -> string;
+}
