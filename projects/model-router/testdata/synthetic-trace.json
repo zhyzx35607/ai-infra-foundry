@@ -1,0 +1,18 @@
+{
+  "providers": [
+    {"name":"economy","capabilities":{"context_tokens":8192,"inputs":["text"],"outputs":["text"]},"input_price_per_mtok":0.2,"output_price_per_mtok":0.6,"latency_ms":180},
+    {"name":"balanced","capabilities":{"context_tokens":32768,"inputs":["text","image"],"outputs":["text"],"tools":true,"json":true},"input_price_per_mtok":1.5,"output_price_per_mtok":4,"latency_ms":320},
+    {"name":"fast","capabilities":{"context_tokens":16384,"inputs":["text"],"outputs":["text"]},"input_price_per_mtok":0.8,"output_price_per_mtok":1.2,"latency_ms":70}
+  ],
+  "policy":{"cost_weight":0.65,"latency_weight":0.35,"failure_threshold":2,"breaker_cooldown_ms":1000,"ewma_alpha":0.25,"max_attempts":3},
+  "steps":[
+    {"at_ms":0,"request":{"id":"text-cheap","input_tokens":900,"max_output_tokens":300,"input":["text"],"output":["text"],"deadline_ms":2000}},
+    {"at_ms":100,"event":{"provider":"economy","success":false}},
+    {"at_ms":120,"event":{"provider":"economy","success":false}},
+    {"at_ms":130,"request":{"id":"avoid-open-breaker","input_tokens":1200,"max_output_tokens":500,"input":["text"],"output":["text"],"deadline_ms":2000}},
+    {"at_ms":140,"event":{"provider":"balanced","success":true,"latency_ms":140}},
+    {"at_ms":150,"request":{"id":"image-input","input_tokens":3000,"max_output_tokens":900,"input":["image"],"output":["text"],"deadline_ms":1500}},
+    {"at_ms":200,"event":{"provider":"fast","success":false}},
+    {"at_ms":210,"request":{"id":"bounded-fallback","input_tokens":600,"max_output_tokens":400,"input":["text"],"output":["text"],"deadline_ms":80}}
+  ]
+}
