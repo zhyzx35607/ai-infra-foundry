@@ -27,6 +27,12 @@ pub struct Policy {
     pub max_imports: usize,
     pub max_exports: usize,
     pub require_exports: Vec<String>,
+    /// Interface-name prefixes forbidden on imports and exports.
+    #[serde(default)]
+    pub forbidden_interface_prefixes: Vec<String>,
+    /// Required exact component function signatures, keyed by external name.
+    #[serde(default)]
+    pub expected_function_signatures: std::collections::BTreeMap<String, String>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -35,6 +41,8 @@ impl Default for Policy {
             max_imports: 64,
             max_exports: 256,
             require_exports: vec![],
+            forbidden_interface_prefixes: vec![],
+            expected_function_signatures: Default::default(),
         }
     }
 }
@@ -56,8 +64,29 @@ pub struct Inventory {
     pub bytes: usize,
     pub imports: Vec<Interface>,
     pub exports: Vec<Interface>,
+    pub functions: Vec<FunctionSignature>,
+    pub resources: Vec<Resource>,
+    pub interface_shapes: Vec<InterfaceShape>,
     pub diagnostics: Vec<Diagnostic>,
     pub policy_violations: Vec<Diagnostic>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FunctionSignature {
+    pub name: String,
+    pub direction: String,
+    pub signature: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resource {
+    pub name: String,
+    pub direction: String,
+    pub type_index: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterfaceShape {
+    pub name: String,
+    pub direction: String,
+    pub shape: String,
 }
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -100,6 +129,9 @@ pub fn audit_bytes(
     let mut validator = Validator::new();
     let mut imports = Vec::new();
     let mut exports = Vec::new();
+    let mut functions = Vec::new();
+    let mut resources = Vec::new();
+    let mut interface_shapes = Vec::new();
     let mut depth = 0usize;
     let mut is_component = false;
     for payload in Parser::new(0).parse_all(bytes) {
@@ -123,6 +155,9 @@ pub fn audit_bytes(
                 depth = depth.saturating_sub(1);
             }
             Payload::ComponentImportSection(reader) => {
+                validator
+                    .payload(&Payload::ComponentImportSection(reader.clone()))
+                    .map_err(|e| AuditError::Parse(e.to_string()))?;
                 for item in reader {
                     let item = item.map_err(|e| AuditError::Parse(e.to_string()))?;
                     let name = item.name.0;
@@ -133,9 +168,44 @@ pub fn audit_bytes(
                         direction: "import".into(),
                         detail: format!("{:?}", item.ty),
                     });
+                    if let wasmparser::ComponentTypeRef::Func(index) = item.ty {
+                        if let Some(types) = validator.types(0) {
+                            let id = types.component_function_at(index);
+                            let ty = &types[id];
+                            functions.push(FunctionSignature {
+                                name: name.to_owned(),
+                                direction: "import".into(),
+                                signature: function_signature(ty),
+                            });
+                        }
+                    }
+                    if let wasmparser::ComponentTypeRef::Type(wasmparser::TypeBounds::Eq(index)) =
+                        item.ty
+                    {
+                        if validator.types(0).is_some_and(|types| {
+                            matches!(
+                                types.component_any_type_at(index),
+                                wasmparser::component_types::ComponentAnyTypeId::Resource(_)
+                            )
+                        }) {
+                            resources.push(Resource {
+                                name: name.to_owned(),
+                                direction: "import".into(),
+                                type_index: index,
+                            });
+                        }
+                    }
+                    interface_shapes.push(InterfaceShape {
+                        name: name.to_owned(),
+                        direction: "import".into(),
+                        shape: format!("{}:{:?}", component_type_name(&item.ty), item.ty),
+                    });
                 }
             }
             Payload::ComponentExportSection(reader) => {
+                validator
+                    .payload(&Payload::ComponentExportSection(reader.clone()))
+                    .map_err(|e| AuditError::Parse(e.to_string()))?;
                 for item in reader {
                     let item = item.map_err(|e| AuditError::Parse(e.to_string()))?;
                     let name = item.name.0;
@@ -145,6 +215,40 @@ pub fn audit_bytes(
                         kind: format!("{:?}", item.kind).to_lowercase(),
                         direction: "export".into(),
                         detail: format!("index={}", item.index),
+                    });
+                    if item.kind == wasmparser::ComponentExternalKind::Func {
+                        if let Some(types) = validator.types(0) {
+                            let id = types.component_function_at(item.index);
+                            let ty = &types[id];
+                            functions.push(FunctionSignature {
+                                name: name.to_owned(),
+                                direction: "export".into(),
+                                signature: function_signature(ty),
+                            });
+                        }
+                    }
+                    if item.kind == wasmparser::ComponentExternalKind::Type
+                        && validator.types(0).is_some_and(|types| {
+                            matches!(
+                                types.component_any_type_at(item.index),
+                                wasmparser::component_types::ComponentAnyTypeId::Resource(_)
+                            )
+                        })
+                    {
+                        resources.push(Resource {
+                            name: name.to_owned(),
+                            direction: "export".into(),
+                            type_index: item.index,
+                        });
+                    }
+                    interface_shapes.push(InterfaceShape {
+                        name: name.to_owned(),
+                        direction: "export".into(),
+                        shape: format!(
+                            "{}:index={}",
+                            format!("{:?}", item.kind).to_lowercase(),
+                            item.index
+                        ),
                     });
                 }
             }
@@ -194,6 +298,34 @@ pub fn audit_bytes(
             ));
         }
     }
+    for interface in imports.iter().chain(exports.iter()) {
+        if policy
+            .forbidden_interface_prefixes
+            .iter()
+            .any(|prefix| interface.name.starts_with(prefix))
+        {
+            policy_violations.push(diag(
+                "forbidden_interface",
+                format!("interface '{}' matches a forbidden prefix", interface.name),
+            ));
+        }
+    }
+    for (name, expected) in &policy.expected_function_signatures {
+        match functions.iter().find(|function| function.name == *name) {
+            Some(actual) if &actual.signature == expected => {}
+            Some(actual) => policy_violations.push(diag(
+                "function_signature_mismatch",
+                format!(
+                    "function '{}' has signature '{}', expected '{}'",
+                    name, actual.signature, expected
+                ),
+            )),
+            None => policy_violations.push(diag(
+                "missing_function_signature",
+                format!("required function '{}' is missing", name),
+            )),
+        }
+    }
     let present: BTreeSet<&str> = exports.iter().map(|e| e.name.as_str()).collect();
     for required in &policy.require_exports {
         if !present.contains(required.as_str()) {
@@ -204,14 +336,44 @@ pub fn audit_bytes(
         }
     }
     policy_violations.sort_by(|a, b| (&a.code, &a.message).cmp(&(&b.code, &b.message)));
+    functions.sort_by(|a, b| (&a.direction, &a.name).cmp(&(&b.direction, &b.name)));
+    resources.sort_by(|a, b| {
+        (&a.direction, &a.name, a.type_index).cmp(&(&b.direction, &b.name, b.type_index))
+    });
+    interface_shapes
+        .sort_by(|a, b| (&a.direction, &a.name, &a.shape).cmp(&(&b.direction, &b.name, &b.shape)));
     Ok(Inventory {
         format: "webassembly_component".into(),
         bytes: bytes.len(),
         imports,
         exports,
+        functions,
+        resources,
+        interface_shapes,
         diagnostics: vec![],
         policy_violations,
     })
+}
+fn function_signature(ty: &wasmparser::component_types::ComponentFuncType) -> String {
+    let params = ty
+        .params
+        .iter()
+        .map(|(name, value)| format!("{name}:{}", value_type(value)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = ty
+        .result
+        .map(|value| value_type(&value))
+        .unwrap_or_else(|| "()".into());
+    format!("({params})->{result}")
+}
+fn value_type(ty: &wasmparser::component_types::ComponentValType) -> String {
+    match ty {
+        wasmparser::component_types::ComponentValType::Primitive(ty) => {
+            format!("{ty:?}").to_lowercase()
+        }
+        wasmparser::component_types::ComponentValType::Type(index) => format!("type#{index:?}"),
+    }
 }
 fn check_name(name: &str, limits: &Limits) -> Result<(), AuditError> {
     if name.len() > limits.decoded_name_bytes {
