@@ -88,6 +88,15 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Entry>, Diagnostic> {
     }
     let fan = &data[8..264];
     let n = be32(&fan[252..]) as usize;
+    // The fanout table is cumulative and every bucket must be monotonic.
+    let mut previous = 0;
+    for i in 0..256 {
+        let value = be32(&fan[i * 4..i * 4 + 4]) as usize;
+        if value < previous || value > n {
+            return Err(diag("INDEX_FANOUT", "invalid cumulative fanout table", None));
+        }
+        previous = value;
+    }
     let names = 264usize
         .checked_add(
             n.checked_mul(20)
@@ -112,7 +121,7 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Entry>, Diagnostic> {
             None,
         ));
     }
-    let mut entries = Vec::with_capacity(n);
+    let mut entries: Vec<Entry> = Vec::with_capacity(n);
     let mut large = Vec::new();
     for i in 0..large_count / 8 {
         large.push(u64::from_be_bytes(
@@ -122,16 +131,24 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Entry>, Diagnostic> {
         ));
     }
     let mut last = [0u8; 20];
+    let mut used_large = HashSet::new();
+    let pack_checksum_at = data.len() - 40;
     for i in 0..n {
         let oid: [u8; 20] = data[264 + i * 20..284 + i * 20].try_into().unwrap();
         if i > 0 && oid < last {
             return Err(diag("INDEX_OID_ORDER", "object ids are not sorted", None));
         }
         last = oid;
+        let bucket = 8 + oid[0] as usize * 4;
+        if be32(&data[bucket..bucket + 4]) <= i as u32 {
+            return Err(diag("INDEX_FANOUT", "object id disagrees with fanout table", None));
+        }
         let raw = be32(&data[crcs + i * 4..crcs + i * 4 + 4]);
         let off = be32(&data[offs + i * 4..offs + i * 4 + 4]);
         let offset = if off & 0x80000000 != 0 {
-            *large.get((off & 0x7fffffff) as usize).ok_or_else(|| {
+            let slot = (off & 0x7fffffff) as usize;
+            if !used_large.insert(slot) { return Err(diag("INDEX_OFFSET_TABLE", "duplicate large offset reference", None)); }
+            *large.get(slot).ok_or_else(|| {
                 diag(
                     "INDEX_OFFSET_TABLE",
                     "large offset reference out of range",
@@ -141,11 +158,20 @@ pub fn parse_index(data: &[u8]) -> Result<Vec<Entry>, Diagnostic> {
         } else {
             off as u64
         };
+        if offset < 12 || offset >= pack_checksum_at as u64 {
+            return Err(diag("INDEX_OFFSET_RANGE", "object offset outside pack data", Some(offset)));
+        }
+        if i > 0 && offset == entries[i - 1].offset {
+            return Err(diag("INDEX_OFFSET_DUPLICATE", "duplicate object offset", Some(offset)));
+        }
         entries.push(Entry {
             offset,
             oid,
             crc: raw,
         });
+    }
+    if used_large.len() != large.len() {
+        return Err(diag("INDEX_OFFSET_TABLE", "unreferenced large offset entry", None));
     }
     Ok(entries)
 }
@@ -504,6 +530,12 @@ pub fn resolve(objects: &[PackObject], entries: &[Entry]) -> (Vec<(String, u64)>
         Ok(result)
     }
     let mut good = Vec::new();
+    let indexed_offsets: HashSet<u64> = entries.iter().map(|e| e.offset).collect();
+    for o in objects {
+        if !indexed_offsets.contains(&o.offset) {
+            diagnostics.push(diag("INDEX_PACK_MISMATCH", "pack object is absent from index", Some(o.offset)));
+        }
+    }
     for o in objects {
         match one(o.offset, &by_offset, &by_oid, &mut cache, &mut visiting, 0) {
             Ok((k, data)) => {
