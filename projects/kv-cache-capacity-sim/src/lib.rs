@@ -192,10 +192,36 @@ fn allocate_blocks(
     next: &mut u64,
 ) -> Result<Vec<u64>, SimError> {
     let mut selected = Vec::with_capacity(usize::try_from(count).map_err(|_| SimError::Overflow)?);
+    let mut runs: Vec<Vec<u64>> = Vec::new();
+    for &block in free.iter() {
+        if let Some(run) = runs.last_mut() {
+            if run
+                .last()
+                .is_some_and(|last| last.checked_add(1) == Some(block))
+            {
+                run.push(block);
+                continue;
+            }
+        }
+        runs.push(vec![block]);
+    }
+    let needed = usize::try_from(count).map_err(|_| SimError::Overflow)?;
+    let fitting = runs
+        .iter()
+        .filter(|run| run.len() >= needed)
+        .min_by_key(|run| match policy {
+            FreePolicy::FirstFit => (0, run[0]),
+            FreePolicy::SmallestFit => (run.len(), run[0]),
+        });
+    if let Some(run) = fitting {
+        for &block in run.iter().take(needed) {
+            free.remove(&block);
+            selected.push(block);
+        }
+        return Ok(selected);
+    }
     for _ in 0..count {
-        let block = match policy {
-            FreePolicy::FirstFit | FreePolicy::SmallestFit => free.iter().next().copied(),
-        };
+        let block = free.iter().next().copied();
         if let Some(block) = block {
             free.remove(&block);
             selected.push(block);
@@ -448,6 +474,38 @@ mod tests {
             metrics.outcomes[0].reason.as_deref(),
             Some("request_exceeds_capacity")
         );
+    }
+    #[test]
+    fn free_page_policies_choose_distinct_released_pages() {
+        let mut a = req("a", 0, 16, 1);
+        a.tokens_per_tick = 16;
+        let mut c = req("c", 0, 12, 1);
+        c.tokens_per_tick = 12;
+        let requests = vec![
+            a,
+            req("b", 0, 8, 100),
+            c,
+            req("d", 0, 8, 100),
+            req("e", 12, 8, 100),
+        ];
+        let first = replay(
+            &config(256, FreePolicy::FirstFit, EvictionPolicy::Reject),
+            requests.clone(),
+        )
+        .unwrap();
+        let compact = replay(
+            &config(256, FreePolicy::SmallestFit, EvictionPolicy::Reject),
+            requests,
+        )
+        .unwrap();
+        assert!(first
+            .trace
+            .iter()
+            .any(|event| event == "12:admit:e:16:0:[0,1]"));
+        assert!(compact
+            .trace
+            .iter()
+            .any(|event| event == "12:admit:e:16:0:[6,7]"));
     }
     #[test]
     #[allow(clippy::many_single_char_names)]

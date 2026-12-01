@@ -3,12 +3,16 @@ use kv_cache_capacity_sim::{
     replay, seeded_requests, Block, Config, Device, EvictionPolicy, FreePolicy, Head, Layer,
     Request, Workload,
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{self, BufRead},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 #[command(about = "Deterministic paged KV-cache capacity simulator")]
 struct Cli {
-    /// Read one JSON configuration line followed by request JSONL records.
+    /// Read a workload JSON object, or config JSON followed by request JSONL records.
     #[arg(long)]
     input: Option<PathBuf>,
     /// Seed for synthetic workload generation.
@@ -37,21 +41,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eviction: EvictionPolicy::Oldest,
     };
     let (config, requests) = if let Some(path) = cli.input {
-        let contents = fs::read_to_string(path)?;
-        let mut lines = contents.lines().filter(|line| !line.trim().is_empty());
-        let first = lines.next().ok_or("input JSONL is empty")?;
-        if let Ok(workload) = serde_json::from_str::<Workload>(first) {
+        let file = fs::File::open(path)?;
+        let mut lines = io::BufReader::new(file)
+            .lines()
+            .enumerate()
+            .filter_map(|(n, line)| match line {
+                Ok(line) if line.trim().is_empty() => None,
+                Ok(line) => Some(Ok((n + 1, line))),
+                Err(error) => Some(Err(error)),
+            });
+        let (line_no, first) = lines.next().ok_or("input JSONL is empty")??;
+        if let Ok(workload) = serde_json::from_str::<Workload>(&first) {
             (workload.config, workload.requests)
         } else {
-            let config: Config = serde_json::from_str(first)?;
-            let requests = lines
-                .map(serde_json::from_str)
-                .collect::<Result<Vec<Request>, _>>()?;
+            let config: Config =
+                serde_json::from_str(&first).map_err(|error| format!("line {line_no}: {error}"))?;
+            let mut requests = Vec::new();
+            for line in lines {
+                let (number, record) = line?;
+                let request = serde_json::from_str::<Request>(&record)
+                    .map_err(|error| format!("line {number}: {error}"))?;
+                requests.push(request);
+            }
             (config, requests)
         }
     } else {
         (default_config, seeded_requests(cli.seed, cli.requests))
     };
-    println!("{}", serde_json::to_string(&replay(&config, requests)?)?);
+    let metrics = replay(&config, requests)?;
+    for outcome in &metrics.outcomes {
+        println!("{}", serde_json::to_string(outcome)?);
+    }
+    println!("{}", serde_json::to_string(&metrics)?);
     Ok(())
 }
