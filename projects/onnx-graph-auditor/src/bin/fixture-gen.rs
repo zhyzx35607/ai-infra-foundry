@@ -53,6 +53,7 @@ fn model(nodes: usize, bad: bool) -> Vec<u8> {
     graph.extend_from_slice(&gname);
     let mut model = Vec::new();
     field(7, 2, &graph, &mut model);
+    field(8, 2, &[16, 13], &mut model); // default-domain opset 13
     model
 }
 fn main() {

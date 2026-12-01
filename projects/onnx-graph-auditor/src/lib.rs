@@ -62,6 +62,7 @@ struct ValueInfo {
 struct Node {
     name: String,
     op: String,
+    domain: String,
     inputs: Vec<String>,
     outputs: Vec<String>,
 }
@@ -72,6 +73,11 @@ struct Graph {
     outputs: Vec<ValueInfo>,
     values: Vec<ValueInfo>,
     initializers: Vec<Tensor>,
+}
+#[derive(Default)]
+struct Model {
+    graph: Graph,
+    opsets: HashMap<String, i64>,
 }
 
 struct Wire<'a> {
@@ -268,6 +274,7 @@ fn parse_node(b: &[u8], lim: &Limits) -> Result<Node, String> {
             2 => n.outputs.push(s(w.bytes(lim.tensor_metadata_bytes)?)),
             3 => n.name = s(w.bytes(lim.tensor_metadata_bytes)?),
             4 => n.op = s(w.bytes(lim.tensor_metadata_bytes)?),
+            7 => n.domain = s(w.bytes(lim.tensor_metadata_bytes)?),
             _ => w.skip(ww)?,
         }
     }
@@ -308,6 +315,30 @@ fn parse_graph(b: &[u8], lim: &Limits, depth: usize) -> Result<Graph, String> {
     }
     Ok(g)
 }
+fn parse_opset(b: &[u8], lim: &Limits) -> Result<(String, i64), String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let (mut domain, mut version) = (String::new(), 0);
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        match f {
+            1 => domain = s(w.bytes(lim.tensor_metadata_bytes)?),
+            2 => version = w.varint()? as i64,
+            _ => w.skip(ww)?,
+        }
+    }
+    Ok((domain, version))
+}
+fn operator_since(domain: &str, op: &str) -> Option<i64> {
+    // Latest schema introduction versions for the common ONNX operator set.
+    // Values track ONNX OpSchema::since_version; aliases use the default domain.
+    let version = match (domain, op) {
+        ("", "Identity" | "Relu" | "Sigmoid" | "Tanh" | "Add" | "Sub" | "Mul" | "Div" | "MatMul" | "Gemm" | "Conv" | "MaxPool" | "AveragePool" | "Flatten" | "Reshape" | "Transpose" | "Concat" | "Softmax" | "Shape" | "Gather" | "Cast" | "Squeeze" | "Unsqueeze" | "Slice" | "ReduceMean" | "BatchNormalization") => 1,
+        ("", "If" | "Loop" | "Scan") => 1,
+        ("", "BitShift") => 11,
+        _ => return None,
+    };
+    Some(version)
+}
 pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
     let mut diags = Vec::new();
     if bytes.len() as u64 > limits.file_bytes {
@@ -321,24 +352,27 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
             }],
         };
     }
-    let parsed = (|| -> Result<Graph, String> {
+    let parsed = (|| -> Result<Model, String> {
         let mut w = Wire { bytes, pos: 0 };
-        let mut graph = None;
+        let mut model = Model::default();
         while w.pos < bytes.len() {
             let (f, ww) = w.field()?;
             if f == 7 {
-                graph = Some(parse_graph(
+                model.graph = parse_graph(
                     w.bytes(limits.file_bytes.min(usize::MAX as u64) as usize)?,
                     limits,
                     0,
-                )?);
+                )?;
+            } else if f == 8 {
+                let (domain, version) = parse_opset(w.bytes(limits.tensor_metadata_bytes)?, limits)?;
+                model.opsets.insert(domain, version);
             } else {
                 w.skip(ww)?
             }
         }
-        Ok(graph.unwrap_or_default())
+        Ok(model)
     })();
-    let g = match parsed {
+    let model = match parsed {
         Ok(g) => g,
         Err(e) => {
             return Report {
@@ -352,6 +386,8 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
             }
         }
     };
+    let g = model.graph;
+    let opsets = model.opsets;
     let mut summary = Summary {
         nodes: g.nodes.len(),
         ..Summary::default()
@@ -468,6 +504,13 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
         if n.op.is_empty() {
             diags.push(diag("E_OP", &path, "operator type is empty"))
         }
+        let imported = opsets.get(&n.domain).copied();
+        match (imported, operator_since(&n.domain, &n.op)) {
+            (_, None) => diags.push(diag("E_OP_UNKNOWN", &path, "operator is not present in the known ONNX schemas")),
+            (None, Some(_)) => diags.push(diag("E_OPSET_MISSING", &path, "operator domain has no opset import")),
+            (Some(v), Some(since)) if v < since => diags.push(diag("E_OPSET_UNSUPPORTED", &path, "operator is unsupported by the imported opset version")),
+            _ => {}
+        }
         for input in &n.inputs {
             if input.is_empty() {
                 continue;
@@ -575,6 +618,8 @@ mod tests {
         }
         let mut model = Vec::new();
         field(7, &graph, &mut model);
+        let opset = vec![16, 13]; // OperatorSetIdProto.version, varint field 2
+        field(8, &opset, &mut model);
         model
     }
     #[test]
@@ -598,5 +643,23 @@ mod tests {
         };
         let report = audit_bytes(&model(false), &limits);
         assert_eq!(report.diagnostics[0].code, "E_FILE_LIMIT");
+    }
+    #[test]
+    fn reports_unknown_operator_and_schema_version_mismatch() {
+        let mut unknown = model(false);
+        let marker = b"Identity";
+        let pos = unknown.windows(marker.len()).position(|w| w == marker).unwrap();
+        unknown.splice(pos..pos + marker.len(), b"Unknown!".iter().copied());
+        let report = audit_bytes(&unknown, &Limits::default());
+        assert!(report.diagnostics.iter().any(|d| d.code == "E_OP_UNKNOWN"));
+
+        let mut unsupported = model(false);
+        let pos = unsupported.iter().rposition(|&b| b == 13).unwrap();
+        unsupported[pos] = 10;
+        let marker = b"Identity";
+        let pos = unsupported.windows(marker.len()).position(|w| w == marker).unwrap();
+        unsupported.splice(pos..pos + marker.len(), b"BitShift".iter().copied());
+        let report = audit_bytes(&unsupported, &Limits::default());
+        assert!(report.diagnostics.iter().any(|d| d.code == "E_OPSET_UNSUPPORTED"));
     }
 }
