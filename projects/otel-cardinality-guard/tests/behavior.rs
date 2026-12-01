@@ -35,6 +35,10 @@ fn hll_is_repeatable_and_rejects_oversized_lines() {
     };
     let a = analyze(input.as_bytes(), &options).unwrap();
     let b = analyze(input.as_bytes(), &options).unwrap();
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&b).unwrap()
+    );
     assert_eq!(a.metrics[0].series_estimate, b.metrics[0].series_estimate);
     assert!((1800..2200).contains(&a.metrics[0].series_estimate));
     let tiny = AnalyzerOptions {
@@ -42,4 +46,23 @@ fn hll_is_repeatable_and_rejects_oversized_lines() {
         ..options
     };
     assert!(analyze(input.as_bytes(), &tiny).is_err());
+}
+
+#[test]
+fn reports_joint_value_combinations_with_bounded_heavy_hitters() {
+    let input = concat!(
+        "{\"metric\":\"m\",\"attributes\":{\"region\":\"west\",\"route\":\"/a\"}}\n",
+        "{\"metric\":\"m\",\"attributes\":{\"region\":\"west\",\"route\":\"/a\"}}\n",
+        "{\"metric\":\"m\",\"attributes\":{\"region\":\"east\",\"route\":\"/b\"}}\n"
+    );
+    let options = AnalyzerOptions {
+        count_mode: CountMode::Exact,
+        max_tracked_values: 2,
+        ..AnalyzerOptions::default()
+    };
+    let report = analyze(input.as_bytes(), &options).unwrap();
+    let combinations = &report.metrics[0].top_combinations;
+    assert_eq!(combinations.len(), 2);
+    assert_eq!(combinations[0].samples, 2);
+    assert_eq!(combinations[0].attributes["route"], "/a");
 }

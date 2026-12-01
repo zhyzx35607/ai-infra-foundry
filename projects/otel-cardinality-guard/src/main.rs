@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use otel_cardinality_guard::{analyze, AnalyzerOptions, CountMode};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -26,6 +26,10 @@ struct Args {
     max_tracked_values: usize,
     #[arg(long, default_value_t = 1024 * 1024)]
     max_line_bytes: usize,
+    #[arg(long, default_value_t = 10_000)]
+    max_metrics: usize,
+    #[arg(long, default_value_t = 256)]
+    max_attributes_per_metric: usize,
     #[arg(long, default_value_t = 20)]
     top: usize,
     #[arg(long)]
@@ -69,14 +73,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         max_exact_series: args.max_exact_series,
         max_tracked_values: args.max_tracked_values,
         max_line_bytes: args.max_line_bytes,
+        max_metrics: args.max_metrics,
+        max_attributes_per_metric: args.max_attributes_per_metric,
         top_n: args.top,
         lowercase_values: args.lowercase,
         budgets,
         ..AnalyzerOptions::default()
     };
     let report = if let Some(count) = args.benchmark_samples {
-        let input = synthetic(count, args.benchmark_cardinality, args.seed);
-        analyze(BufReader::new(input.as_bytes()), &options)?
+        analyze(
+            BufReader::new(Synthetic::new(count, args.benchmark_cardinality, args.seed)),
+            &options,
+        )?
     } else {
         let reader: Box<dyn BufRead> = if args.input == "-" {
             Box::new(BufReader::new(io::stdin()))
@@ -96,16 +104,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn synthetic(samples: u64, cardinality: u64, seed: u64) -> String {
-    let cardinality = cardinality.max(1);
-    let mut state = seed;
-    let mut output = String::new();
-    for _ in 0..samples {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let trace = state % cardinality;
-        output.push_str(&format!("{{\"metric\":\"request.duration\",\"attributes\":{{\"service\":\"checkout\",\"trace_id\":\"{trace}\"}}}}\n"));
+struct Synthetic {
+    remaining: u64,
+    cardinality: u64,
+    state: u64,
+    pending: Vec<u8>,
+}
+
+impl Synthetic {
+    fn new(samples: u64, cardinality: u64, seed: u64) -> Self {
+        Self {
+            remaining: samples,
+            cardinality: cardinality.max(1),
+            state: seed,
+            pending: Vec::new(),
+        }
     }
-    output
+}
+
+impl Read for Synthetic {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0;
+        while written < output.len() {
+            if self.pending.is_empty() {
+                if self.remaining == 0 {
+                    break;
+                }
+                self.state = self
+                    .state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut mixed = self.state;
+                mixed ^= mixed >> 30;
+                mixed = mixed.wrapping_mul(0xbf58476d1ce4e5b9);
+                mixed ^= mixed >> 27;
+                mixed = mixed.wrapping_mul(0x94d049bb133111eb);
+                let trace = (mixed ^ (mixed >> 31)) % self.cardinality;
+                self.pending = format!("{{\"metric\":\"request.duration\",\"attributes\":{{\"service\":\"checkout\",\"trace_id\":\"{trace}\"}}}}\n").into_bytes();
+                self.remaining -= 1;
+            }
+            let take = (output.len() - written).min(self.pending.len());
+            output[written..written + take].copy_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+            written += take;
+        }
+        Ok(written)
+    }
 }

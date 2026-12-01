@@ -15,6 +15,8 @@ pub struct AnalyzerOptions {
     pub max_exact_series: usize,
     pub max_tracked_values: usize,
     pub max_line_bytes: usize,
+    pub max_metrics: usize,
+    pub max_attributes_per_metric: usize,
     pub top_n: usize,
     pub lowercase_values: bool,
     pub trim_values: bool,
@@ -28,6 +30,8 @@ impl Default for AnalyzerOptions {
             max_exact_series: 1_000_000,
             max_tracked_values: 256,
             max_line_bytes: 1024 * 1024,
+            max_metrics: 10_000,
+            max_attributes_per_metric: 256,
             top_n: 20,
             lowercase_values: false,
             trim_values: true,
@@ -54,6 +58,14 @@ pub struct MetricReport {
     pub budget: Option<u64>,
     pub over_budget: bool,
     pub attributes: Vec<AttributeReport>,
+    pub top_combinations: Vec<CombinationCount>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CombinationCount {
+    /// Canonically sorted attribute/value pairs, serialized as an object in the report.
+    pub attributes: BTreeMap<String, String>,
+    pub samples: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +184,7 @@ impl Counter {
 struct MetricData {
     series: Option<Counter>,
     dimensions: BTreeMap<String, DimensionData>,
+    combinations: HashMap<Vec<u8>, (BTreeMap<String, String>, u64)>,
 }
 
 struct DimensionData {
@@ -194,6 +207,11 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
     if options.max_line_bytes == 0 {
         return Err(AnalyzeError::Invalid(
             "max_line_bytes must be positive".into(),
+        ));
+    }
+    if options.max_line_bytes == usize::MAX {
+        return Err(AnalyzeError::Invalid(
+            "max_line_bytes must be smaller than the platform maximum".into(),
         ));
     }
     if let CountMode::HyperLogLog { precision } = options.count_mode {
@@ -252,7 +270,24 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
         let normalized = normalize_attributes(attributes, options);
         let encoded =
             serde_json::to_vec(&normalized).expect("JSON value serialization is infallible");
+        if !metrics.contains_key(metric) && metrics.len() >= options.max_metrics {
+            return Err(AnalyzeError::Invalid(format!(
+                "metric limit {} exceeded",
+                options.max_metrics
+            )));
+        }
         let data = metrics.entry(metric.to_owned()).or_default();
+        let new_attributes = normalized
+            .keys()
+            .filter(|name| !data.dimensions.contains_key(*name))
+            .count();
+        if data.dimensions.len().saturating_add(new_attributes) > options.max_attributes_per_metric
+        {
+            return Err(AnalyzeError::Invalid(format!(
+                "attribute limit {} exceeded for metric {metric}",
+                options.max_attributes_per_metric
+            )));
+        }
         let counter = data
             .series
             .get_or_insert_with(|| Counter::new(options.count_mode));
@@ -272,13 +307,43 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
             } else if dimension.counts.len() < options.max_tracked_values {
                 dimension.counts.insert(text, 1);
             } else if let Some((minimum, count)) =
-                dimension.counts.iter().min_by_key(|(_, count)| *count)
+                dimension
+                    .counts
+                    .iter()
+                    .min_by(|(a_value, a_count), (b_value, b_count)| {
+                        a_count.cmp(b_count).then_with(|| a_value.cmp(b_value))
+                    })
             {
                 let minimum = minimum.clone();
                 let next_count = *count + 1;
                 dimension.counts.remove(&minimum);
                 dimension.counts.insert(text, next_count);
             }
+        }
+        // Track the complete normalized attribute set as a bounded heavy-hitter. This
+        // highlights recurring joint combinations without retaining every series.
+        let combination: BTreeMap<String, String> = normalized
+            .iter()
+            .map(|(name, value)| (name.clone(), scalar_text(value)))
+            .collect();
+        let combination_key =
+            serde_json::to_vec(&combination).expect("JSON value serialization is infallible");
+        let max_combinations = options.max_tracked_values;
+        if let Some((_, count)) = data.combinations.get_mut(&combination_key) {
+            *count += 1;
+        } else if data.combinations.len() < max_combinations {
+            data.combinations.insert(combination_key, (combination, 1));
+        } else if let Some(minimum) = data
+            .combinations
+            .iter()
+            .min_by(|(a_key, (_, a_count)), (b_key, (_, b_count))| {
+                a_count.cmp(b_count).then_with(|| a_key.cmp(b_key))
+            })
+            .map(|(key, (_, count))| (key.clone(), *count))
+        {
+            data.combinations.remove(&minimum.0);
+            data.combinations
+                .insert(combination_key, (combination, minimum.1 + 1));
         }
     }
     let precision = match options.count_mode {
@@ -311,12 +376,27 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
                 }
             })
             .collect();
+        let mut top_combinations: Vec<_> = data
+            .combinations
+            .into_values()
+            .map(|(attributes, samples)| CombinationCount {
+                attributes,
+                samples,
+            })
+            .collect();
+        top_combinations.sort_by(|a, b| {
+            b.samples
+                .cmp(&a.samples)
+                .then_with(|| a.attributes.cmp(&b.attributes))
+        });
+        top_combinations.truncate(options.top_n);
         result.push(MetricReport {
             metric,
             series_estimate,
             budget,
             over_budget: budget.is_some_and(|limit| series_estimate > limit),
             attributes,
+            top_combinations,
         });
     }
     let (mode, relative_standard_error) = match precision {
@@ -409,5 +489,11 @@ fn stable_hash(bytes: &[u8]) -> u64 {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    hash
+    // FNV is deterministic but its low-order patterns are unsuitable as direct
+    // sketch input for structured identifiers. Apply a SplitMix64 finalizer.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d049bb133111eb);
+    hash ^ (hash >> 31)
 }
