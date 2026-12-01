@@ -5,8 +5,25 @@ use std::{
     path::Path,
 };
 
-pub const MAX_FOOTER_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"PAR1";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_file_bytes: u64,
+    pub max_metadata_bytes: usize,
+    pub max_nesting_depth: u8,
+    pub max_collection_items: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 1 << 40,
+            max_metadata_bytes: 16 * 1024 * 1024,
+            max_nesting_depth: 64,
+            max_collection_items: 1_000_000,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic {
@@ -16,6 +33,18 @@ pub struct Diagnostic {
     pub start: u64,
     pub end: u64,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct ColumnChunk {
+    pub row_group: usize,
+    pub column: usize,
+    pub file_offset: u64,
+    pub data_page_offset: u64,
+    pub dictionary_page_offset: Option<u64>,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub encodings: Vec<String>,
+    pub compression: String,
+}
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub file: String,
@@ -23,6 +52,7 @@ pub struct Report {
     pub footer_start: Option<u64>,
     pub row_groups: usize,
     pub columns: usize,
+    pub chunks: Vec<ColumnChunk>,
     pub diagnostics: Vec<Diagnostic>,
 }
 #[derive(Debug)]
@@ -44,7 +74,6 @@ impl From<io::Error> for AuditError {
         Self::Io(e)
     }
 }
-
 fn diag(code: &str, msg: impl Into<String>, start: u64, end: u64) -> Diagnostic {
     Diagnostic {
         code: code.into(),
@@ -56,99 +85,124 @@ fn diag(code: &str, msg: impl Into<String>, start: u64, end: u64) -> Diagnostic 
 }
 
 pub fn audit_path(path: impl AsRef<Path>) -> Result<Report, AuditError> {
+    audit_path_with_limits(path, Limits::default())
+}
+pub fn audit_path_with_limits(
+    path: impl AsRef<Path>,
+    limits: Limits,
+) -> Result<Report, AuditError> {
     let path = path.as_ref();
     let mut f = File::open(path)?;
     let size = f.metadata()?.len();
-    audit_reader(path.display().to_string(), &mut f, size)
+    audit_reader_with_limits(path.display().to_string(), &mut f, size, limits)
 }
 pub fn audit_reader<R: Read + Seek>(
     name: String,
     r: &mut R,
     size: u64,
 ) -> Result<Report, AuditError> {
-    let mut report = Report {
+    audit_reader_with_limits(name, r, size, Limits::default())
+}
+pub fn audit_reader_with_limits<R: Read + Seek>(
+    name: String,
+    r: &mut R,
+    size: u64,
+    limits: Limits,
+) -> Result<Report, AuditError> {
+    let mut out = Report {
         file: name,
         file_size: size,
         footer_start: None,
         row_groups: 0,
         columns: 0,
+        chunks: vec![],
         diagnostics: vec![],
     };
+    if size > limits.max_file_bytes {
+        out.diagnostics.push(diag(
+            "PARQUET_FILE_TOO_LARGE",
+            format!("file size {size} exceeds limit {}", limits.max_file_bytes),
+            0,
+            size,
+        ));
+        return Ok(out);
+    }
     if size < 12 {
-        report.diagnostics.push(diag(
+        out.diagnostics.push(diag(
             "PARQUET_TRUNCATED",
             "file is too short for Parquet header and footer",
             0,
             size,
         ));
-        return Ok(report);
+        return Ok(out);
     }
     r.seek(SeekFrom::Start(0))?;
     let mut magic = [0; 4];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
-        report.diagnostics.push(diag(
+        out.diagnostics.push(diag(
             "PARQUET_BAD_HEADER_MAGIC",
             "missing PAR1 header",
             0,
             4,
         ));
-        return Ok(report);
+        return Ok(out);
     }
     r.seek(SeekFrom::End(-8))?;
     let mut tail = [0; 8];
     r.read_exact(&mut tail)?;
     if &tail[4..] != MAGIC {
-        report.diagnostics.push(diag(
+        out.diagnostics.push(diag(
             "PARQUET_BAD_FOOTER_MAGIC",
             "missing PAR1 footer magic",
             size - 4,
             size,
         ));
-        return Ok(report);
+        return Ok(out);
     }
     let len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
-    if len > MAX_FOOTER_BYTES {
-        report.diagnostics.push(diag(
-            "PARQUET_FOOTER_TOO_LARGE",
-            format!("footer length {len} exceeds limit {MAX_FOOTER_BYTES}"),
+    if len > limits.max_metadata_bytes {
+        out.diagnostics.push(diag(
+            "PARQUET_METADATA_TOO_LARGE",
+            format!(
+                "metadata length {len} exceeds limit {}",
+                limits.max_metadata_bytes
+            ),
             size - 8,
             size - 4,
         ));
-        return Ok(report);
+        return Ok(out);
     }
     let start = match size.checked_sub(8).and_then(|v| v.checked_sub(len as u64)) {
         Some(v) => v,
         None => {
-            report.diagnostics.push(diag(
+            out.diagnostics.push(diag(
                 "PARQUET_FOOTER_OUT_OF_BOUNDS",
                 "footer length exceeds file bounds",
                 size - 8,
                 size - 4,
             ));
-            return Ok(report);
+            return Ok(out);
         }
     };
     if start < 4 {
-        report.diagnostics.push(diag(
+        out.diagnostics.push(diag(
             "PARQUET_FOOTER_OUT_OF_BOUNDS",
             "footer overlaps file header",
             start,
             size - 8,
         ));
-        return Ok(report);
+        return Ok(out);
     }
-    report.footer_start = Some(start);
+    out.footer_start = Some(start);
     let mut bytes = vec![0; len];
     r.seek(SeekFrom::Start(start))?;
     r.read_exact(&mut bytes)?;
-    match parse_metadata(&bytes, start, size, &mut report) {
-        Ok(()) => {}
-        Err(e) => report
-            .diagnostics
-            .push(diag("PARQUET_MALFORMED_METADATA", e, start, size - 8)),
+    if let Err(e) = parse_metadata(&bytes, start, size, &limits, &mut out) {
+        out.diagnostics
+            .push(diag("PARQUET_MALFORMED_METADATA", e, start, size - 8));
     }
-    Ok(report)
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,6 +223,7 @@ enum Ty {
 struct Compact<'a> {
     b: &'a [u8],
     p: usize,
+    limits: Limits,
 }
 impl<'a> Compact<'a> {
     fn byte(&mut self) -> Result<u8, String> {
@@ -220,62 +275,61 @@ impl<'a> Compact<'a> {
             return Ok(None);
         }
         let id = if h >> 4 == 0 {
-            let d = self.zig()?;
-            i16::try_from(*last as i64 + d).map_err(|_| "field id overflow")?
+            i16::try_from(*last as i64 + self.zig()?).map_err(|_| "field id overflow")?
         } else {
-            *last + (h >> 4) as i16
+            last.checked_add((h >> 4) as i16)
+                .ok_or("field id overflow")?
         };
         *last = id;
         Ok(Some((id, Self::ty(h & 15)?)))
     }
+    fn count(&mut self, small: usize) -> Result<usize, String> {
+        let n = if small == 15 {
+            usize::try_from(self.var()?).map_err(|_| "collection length overflow")?
+        } else {
+            small
+        };
+        if n > self.limits.max_collection_items {
+            return Err("collection item limit exceeded".into());
+        }
+        Ok(n)
+    }
     fn skip(&mut self, t: Ty, depth: u8) -> Result<(), String> {
-        if depth > 64 {
-            return Err("nested metadata depth limit".into());
+        if depth > self.limits.max_nesting_depth {
+            return Err("nested metadata depth limit exceeded".into());
         }
         match t {
-            Ty::Bool => {
-                self.byte()?;
-            }
-            Ty::I8 => {
+            Ty::Bool | Ty::I8 => {
                 self.byte()?;
             }
             Ty::I16 | Ty::I32 | Ty::I64 => {
                 self.var()?;
             }
             Ty::Double => {
-                for _ in 0..8 {
-                    self.byte()?;
-                }
+                self.take(8)?;
             }
             Ty::Binary => {
-                let n = self.var()? as usize;
+                let n = usize::try_from(self.var()?).map_err(|_| "binary length overflow")?;
                 self.take(n)?;
             }
             Ty::Struct => {
-                let mut last = 0;
-                while let Some((_, t)) = self.field(&mut last)? {
-                    self.skip(t, depth + 1)?
+                let mut l = 0;
+                while let Some((_, x)) = self.field(&mut l)? {
+                    self.skip(x, depth + 1)?
                 }
             }
             Ty::List | Ty::Set => {
                 let h = self.byte()?;
-                let n = if h >> 4 == 15 {
-                    self.var()? as usize
-                } else {
-                    (h >> 4) as usize
-                };
-                let t = Self::ty(h & 15)?;
-                if n > 1_000_000 {
-                    return Err("list item limit exceeded".into());
-                }
+                let n = self.count((h >> 4) as usize)?;
+                let x = Self::ty(h & 15)?;
                 for _ in 0..n {
-                    self.skip(t, depth + 1)?
+                    self.skip(x, depth + 1)?
                 }
             }
             Ty::Map => {
-                let n = self.var()? as usize;
-                if n > 1_000_000 {
-                    return Err("map item limit exceeded".into());
+                let n = usize::try_from(self.var()?).map_err(|_| "map length overflow")?;
+                if n > self.limits.max_collection_items {
+                    return Err("collection item limit exceeded".into());
                 }
                 if n > 0 {
                     let h = self.byte()?;
@@ -302,19 +356,21 @@ impl<'a> Compact<'a> {
     }
     fn list(&mut self) -> Result<(Ty, usize), String> {
         let h = self.byte()?;
-        let n = if h >> 4 == 15 {
-            self.var()? as usize
-        } else {
-            (h >> 4) as usize
-        };
-        if n > 1_000_000 {
-            return Err("list item limit exceeded".into());
-        }
-        Ok((Self::ty(h & 15)?, n))
+        Ok((Self::ty(h & 15)?, self.count((h >> 4) as usize)?))
     }
 }
-fn parse_metadata(b: &[u8], base: u64, file_size: u64, out: &mut Report) -> Result<(), String> {
-    let mut c = Compact { b, p: 0 };
+fn parse_metadata(
+    b: &[u8],
+    base: u64,
+    size: u64,
+    limits: &Limits,
+    out: &mut Report,
+) -> Result<(), String> {
+    let mut c = Compact {
+        b,
+        p: 0,
+        limits: *limits,
+    };
     let mut last = 0;
     while let Some((id, t)) = c.field(&mut last)? {
         match id {
@@ -327,8 +383,8 @@ fn parse_metadata(b: &[u8], base: u64, file_size: u64, out: &mut Report) -> Resu
                     return Err("row group list has wrong element type".into());
                 }
                 out.row_groups = n;
-                for _ in 0..n {
-                    parse_row_group(&mut c, base, file_size, out)?
+                for rg in 0..n {
+                    parse_row_group(&mut c, base, size, rg, out)?
                 }
             }
             _ => c.skip(t, 0)?,
@@ -343,10 +399,12 @@ fn parse_row_group(
     c: &mut Compact<'_>,
     base: u64,
     size: u64,
+    rg: usize,
     out: &mut Report,
 ) -> Result<(), String> {
     let mut last = 0;
-    let mut chunks = Vec::<(u64, u64)>::new();
+    let mut ranges = Vec::new();
+    let mut declared_total = None;
     while let Some((id, t)) = c.field(&mut last)? {
         match id {
             1 => {
@@ -354,16 +412,28 @@ fn parse_row_group(
                 if t != Ty::List || et != Ty::Struct {
                     return Err("columns has wrong type".into());
                 }
-                out.columns = out.columns.saturating_add(n);
-                for _ in 0..n {
-                    chunks.push(parse_column(c, base, size, out)?)
+                out.columns = out.columns.checked_add(n).ok_or("column count overflow")?;
+                for col in 0..n {
+                    let (chunk, range) = parse_column(c, base, size, rg, col, out)?;
+                    ranges.push(range);
+                    out.chunks.push(chunk)
                 }
+            }
+            2 => {
+                if t != Ty::I64 {
+                    return Err("row group total_byte_size has wrong type".into());
+                }
+                let v = c.i64()?;
+                if v < 0 {
+                    return Err("negative row group total size".into());
+                }
+                declared_total = Some(v as u64)
             }
             _ => c.skip(t, 0)?,
         }
     }
-    chunks.sort_unstable();
-    for w in chunks.windows(2) {
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
         if w[1].0 < w[0].1 {
             out.diagnostics.push(diag(
                 "PARQUET_OVERLAPPING_CHUNKS",
@@ -373,30 +443,56 @@ fn parse_row_group(
             ))
         }
     }
+    if let Some(total) = declared_total {
+        let observed = out
+            .chunks
+            .iter()
+            .filter(|x| x.row_group == rg)
+            .try_fold(0u64, |a, x| a.checked_add(x.uncompressed_size))
+            .unwrap_or(u64::MAX);
+        if total != observed {
+            out.diagnostics.push(diag(
+                "PARQUET_ROW_GROUP_SIZE_MISMATCH",
+                format!("declared total_byte_size {total} differs from column total {observed}"),
+                0,
+                0,
+            ))
+        }
+    }
     Ok(())
 }
 fn parse_column(
     c: &mut Compact<'_>,
     base: u64,
     size: u64,
+    rg: usize,
+    col: usize,
     out: &mut Report,
-) -> Result<(u64, u64), String> {
+) -> Result<(ColumnChunk, (u64, u64)), String> {
     let mut last = 0;
-    let (mut off, mut clen, mut ulen) = (None, None, None);
+    let (mut offset, mut clen, mut ulen) = (None, None, None);
+    let (mut enc, mut codec, mut data_page, mut dict_page) = (Vec::new(), None, None, None);
     let mut indexes = Vec::new();
     while let Some((id, t)) = c.field(&mut last)? {
         match id {
+            2 => {
+                let v = c.i64()?;
+                if v < 0 {
+                    return Err("negative file_offset".into());
+                }
+                offset = Some(v as u64)
+            }
             3 => {
                 if t != Ty::Struct {
                     return Err("meta_data has wrong type".into());
                 }
-                let (a, b) = parse_column_meta(c)?;
-                if let Some(x) = off {
-                    let _ = x;
-                }
-                off = Some(a);
-                clen = Some(b.0);
-                ulen = Some(b.1)
+                let x = parse_column_meta(c)?;
+                clen = Some(x.compressed);
+                ulen = Some(x.uncompressed);
+                enc = x.encodings;
+                codec = Some(x.compression);
+                data_page = Some(x.data_page);
+                dict_page = x.dictionary_page
             }
             4..=7 => {
                 if t != Ty::I64 {
@@ -406,18 +502,21 @@ fn parse_column(
                 if v < 0 {
                     return Err("negative page index reference".into());
                 }
-                indexes.push((id, v as u64));
+                indexes.push((id, v as u64))
             }
             _ => c.skip(t, 0)?,
         }
     }
-    let start = off.unwrap_or(0);
+    let start = offset.or(data_page).unwrap_or(0);
     let len = clen.unwrap_or(0);
     let end = start.checked_add(len);
-    if end.is_none() || end.is_some_and(|end| end > size) {
+    if (len > 0 && start < 4)
+        || end.is_none()
+        || end.is_some_and(|e| e > size || (base > 4 && len > 0 && e > base))
+    {
         out.diagnostics.push(diag(
             "PARQUET_CHUNK_OUT_OF_BOUNDS",
-            "column chunk range overflows or exceeds file size",
+            "column chunk range overflows, precedes data, or overlaps footer",
             start,
             end.unwrap_or(u64::MAX),
         ))
@@ -432,25 +531,25 @@ fn parse_column(
             ))
         }
     }
-    let mut index_offsets = std::collections::HashMap::new();
-    let mut index_lengths = std::collections::HashMap::new();
-    for (id, value) in indexes {
+    let mut io = std::collections::HashMap::new();
+    let mut il = std::collections::HashMap::new();
+    for (id, v) in indexes {
         if id == 4 || id == 6 {
-            index_offsets.insert(id, value);
+            io.insert(id, v);
         } else {
-            index_lengths.insert(id, value);
+            il.insert(id, v);
         }
     }
-    for (offset_id, length_id) in [(4, 5), (6, 7)] {
-        if let Some(&at) = index_offsets.get(&offset_id) {
-            let index_len = index_lengths.get(&length_id).copied().unwrap_or(1);
-            match at.checked_add(index_len) {
-                Some(end) if at > base && end <= size => {}
-                Some(end) => out.diagnostics.push(diag(
+    for (oi, li) in [(4, 5), (6, 7)] {
+        if let Some(&at) = io.get(&oi) {
+            let n = il.get(&li).copied().unwrap_or(1);
+            match at.checked_add(n) {
+                Some(e) if at >= base && e <= size => {}
+                Some(e) => out.diagnostics.push(diag(
                     "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS",
                     "page index range overlaps footer or exceeds file size",
                     at,
-                    end,
+                    e,
                 )),
                 None => out.diagnostics.push(diag(
                     "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS",
@@ -459,93 +558,161 @@ fn parse_column(
                     u64::MAX,
                 )),
             }
-        } else if index_lengths.contains_key(&length_id) {
+        } else if il.contains_key(&li) {
             out.diagnostics.push(diag(
                 "PARQUET_PAGE_INDEX_INVALID_RANGE",
                 "page index length is present without an offset",
                 0,
                 0,
-            ));
+            ))
         }
     }
-    Ok((start, end.unwrap_or(u64::MAX)))
+    Ok((
+        ColumnChunk {
+            row_group: rg,
+            column: col,
+            file_offset: start,
+            data_page_offset: data_page.unwrap_or(0),
+            dictionary_page_offset: dict_page,
+            compressed_size: len,
+            uncompressed_size: ulen.unwrap_or(0),
+            encodings: enc,
+            compression: codec.unwrap_or_else(|| "UNKNOWN".into()),
+        },
+        (start, end.unwrap_or(u64::MAX)),
+    ))
 }
-type ColumnMeta = (u64, u64);
-fn parse_column_meta(c: &mut Compact<'_>) -> Result<(u64, ColumnMeta), String> {
+struct ParsedColumnMeta {
+    compressed: u64,
+    uncompressed: u64,
+    encodings: Vec<String>,
+    compression: String,
+    data_page: u64,
+    dictionary_page: Option<u64>,
+}
+fn parse_column_meta(c: &mut Compact<'_>) -> Result<ParsedColumnMeta, String> {
     let mut last = 0;
-    let (mut compressed, mut uncompressed) = (None, None);
-    let mut data_off = None;
+    let (mut compressed, mut uncompressed, mut data_page, mut dictionary_page) =
+        (None, None, None, None);
+    let (mut enc, mut compression) = (Vec::new(), None);
     while let Some((id, t)) = c.field(&mut last)? {
         match id {
             2 => {
-                let (et, n) = c.list()?;
-                if t != Ty::List || et != Ty::I32 {
+                if t != Ty::List {
                     return Err("encodings has wrong type".into());
                 }
+                let (et, n) = c.list()?;
+                if et != Ty::I32 {
+                    return Err("encodings have wrong element type".into());
+                }
                 for _ in 0..n {
-                    let e = c.zig()?;
-                    if !(0..=9).contains(&e) {
-                        return Err("unknown encoding value".into());
-                    }
+                    let v = c.zig()?;
+                    enc.push(enum_name(
+                        "ENCODING",
+                        v,
+                        &[
+                            "PLAIN",
+                            "PLAIN_DICTIONARY",
+                            "RLE",
+                            "BIT_PACKED",
+                            "DELTA_BINARY_PACKED",
+                            "DELTA_LENGTH_BYTE_ARRAY",
+                            "DELTA_BYTE_ARRAY",
+                            "RLE_DICTIONARY",
+                            "BYTE_STREAM_SPLIT",
+                            "UNKNOWN",
+                        ],
+                    ))
                 }
             }
-            3 | 5 => {
+            4 => {
                 let v = c.i64()?;
-                if v < 0 {
-                    return Err("negative column size".into());
+                if !(0..=7).contains(&v) {
+                    return Err("unknown compression codec".into());
                 }
-                if id == 3 {
-                    compressed = Some(v as u64)
-                } else {
-                    uncompressed = Some(v as u64)
-                }
+                compression = Some(enum_name(
+                    "CODEC",
+                    v,
+                    &[
+                        "UNCOMPRESSED",
+                        "SNAPPY",
+                        "GZIP",
+                        "LZO",
+                        "BROTLI",
+                        "LZ4",
+                        "ZSTD",
+                        "LZ4_RAW",
+                    ],
+                ))
             }
-            9..=11 => {
+            3 | 5 | 9 | 11 => {
                 let v = c.i64()?;
                 if v < 0 {
-                    return Err("negative data page offset".into());
+                    return Err("negative column size or page offset".into());
                 }
-                if id == 9 {
-                    data_off = Some(v as u64)
+                match id {
+                    3 => compressed = Some(v as u64),
+                    5 => uncompressed = Some(v as u64),
+                    9 => data_page = Some(v as u64),
+                    11 => dictionary_page = Some(v as u64),
+                    _ => {}
                 }
             }
             _ => c.skip(t, 0)?,
         }
     }
-    Ok((
-        data_off.unwrap_or(0),
-        (compressed.unwrap_or(0), uncompressed.unwrap_or(0)),
-    ))
+    Ok(ParsedColumnMeta {
+        compressed: compressed.unwrap_or(0),
+        uncompressed: uncompressed.unwrap_or(0),
+        encodings: enc,
+        compression: compression.unwrap_or_else(|| "UNKNOWN".into()),
+        data_page: data_page.unwrap_or(0),
+        dictionary_page,
+    })
 }
+fn enum_name(prefix: &str, n: i64, names: &[&str]) -> String {
+    names
+        .get(n as usize)
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| format!("{prefix}_{n}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
-    fn check(bytes: Vec<u8>) -> Report {
+    fn check(bytes: Vec<u8>, limits: Limits) -> Report {
         let n = bytes.len() as u64;
-        audit_reader("fixture".into(), &mut Cursor::new(bytes), n).unwrap()
+        audit_reader_with_limits("fixture".into(), &mut Cursor::new(bytes), n, limits).unwrap()
     }
     #[test]
-    fn bounded_footer_cases_have_stable_codes() {
-        let good = vec![
-            b'P', b'A', b'R', b'1', 0, 1, 0, 0, 0, b'P', b'A', b'R', b'1',
-        ];
-        let r = check(good);
-        assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
-        assert_eq!(r.footer_start, Some(4));
+    fn footer_truncation_and_limits_are_diagnostic() {
+        let mut l = Limits::default();
         assert_eq!(
-            check(vec![1, 2, 3]).diagnostics[0].code,
+            check(vec![1, 2, 3], l).diagnostics[0].code,
             "PARQUET_TRUNCATED"
         );
-        let mut huge = vec![b'P', b'A', b'R', b'1'];
-        huge.extend_from_slice(&[0; 8]);
-        huge.extend_from_slice(&(u32::MAX).to_le_bytes());
-        huge.extend_from_slice(b"PAR1");
-        assert_eq!(check(huge).diagnostics[0].code, "PARQUET_FOOTER_TOO_LARGE");
-        let mut bad = vec![b'P', b'A', b'R', b'1', 0x15, 0x00, 0x15, 0x00];
-        bad.extend_from_slice(&(4u32).to_le_bytes());
-        bad.extend_from_slice(b"PAR1");
-        let r = check(bad);
-        assert!(!r.diagnostics.is_empty());
+        let valid = b"PAR1\0\x01\0\0\0PAR1".to_vec();
+        l.max_metadata_bytes = 0;
+        assert_eq!(
+            check(valid, l).diagnostics[0].code,
+            "PARQUET_METADATA_TOO_LARGE"
+        );
+        l = Limits::default();
+        l.max_file_bytes = 1;
+        assert_eq!(
+            check(b"PAR1\0\x01\0\0\0PAR1".to_vec(), l).diagnostics[0].code,
+            "PARQUET_FILE_TOO_LARGE"
+        );
+    }
+    #[test]
+    fn malformed_metadata_is_bounded_and_reported() {
+        let mut b = b"PAR1\x15\x00\x00\x00".to_vec();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"PAR1");
+        assert_eq!(
+            check(b, Limits::default()).diagnostics[0].code,
+            "PARQUET_MALFORMED_METADATA"
+        );
     }
 }

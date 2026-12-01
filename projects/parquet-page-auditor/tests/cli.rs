@@ -33,5 +33,17 @@ fn cli_emits_one_result_per_file_and_continues_after_diagnostics() {
     assert_eq!(lines[1]["diagnostics"][0]["code"], "PARQUET_CHUNK_OUT_OF_BOUNDS");
     assert_eq!(lines[2]["diagnostics"].as_array().unwrap().len(), 0);
     assert_eq!(lines[3]["diagnostics"][0]["code"], "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS");
+
+    let limited = Command::new(env!("CARGO_BIN_EXE_parquet-page-auditor"))
+        .args(["--max-metadata-bytes", "0"])
+        .arg(&good_a)
+        .output()
+        .unwrap();
+    assert!(!limited.status.success());
+    let limited_json: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(
+        limited_json["diagnostics"][0]["code"],
+        "PARQUET_METADATA_TOO_LARGE"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
