@@ -1,9 +1,33 @@
-# Structured Protocol Fuzzer
+# Mergeable Quantile Sketch
 
-A deterministic stateful protocol fuzzer with versioned JSON grammars, response-conditioned transition constraints, replayable sequences, subprocess and length-prefixed TCP adapters, and failure minimization.
+`mergeable-quantile-sketch` provides a streaming, bounded-memory quantile
+summary for telemetry values. It maps finite IEEE-754 `f64` values into an
+ordered fixed-width grid and stores only nonempty bin counts, the count, and
+exact extrema. Duplicate values are counted exactly; minimum and maximum
+queries return exact observed values, including extreme finite values.
 
-Grammar version 1 has `version`, `initial`, `rules`, and `transitions`. Expressions support `literal`, `sequence`, `choice`, bounded `repeat`, and fields with enumerated values and optional omission. A transition names its request rule, expected response, next state, optional context requirements, and context assignments. Generated sequence JSON records the grammar version, seed, requests, and expected responses.
+The width is configurable from 1 to 16, limiting storage to at most `2^width`
+bins. Merging adds counts for identical bins and combines extrema. This
+representation is canonical, so merge order does not affect the serialized
+result. The conservative rank-error estimate is `1 / 2^width + 1 / count`,
+reflecting the maximum count in a grid interval plus one order-statistic
+boundary observation. As with any value-domain grid, it estimates rank rather
+than value distance; distributions with many distinct values in one bin can
+have a less useful value estimate.
 
-Run a subprocess campaign with `cargo run -- run --grammar fixtures/protocol.json --harness /path/to/program --out findings`. The adapter writes newline-delimited requests, captures stdout, and bounds execution time and total bytes. The library `tcp` adapter uses four-byte big-endian length prefixes in both directions. Save finding JSON files as the replay corpus and invoke `cargo run -- replay --corpus findings/finding-000000.json --harness /path/to/program`.
+Summaries serialize as version 1 JSON. Deserialization checks version, width,
+bin range, total counts, extrema, and unknown fields. All inputs must be finite.
 
-`cargo run -- campaign` runs a fixed-seed fixture campaign twice against an intentionally faulty harness and checks byte-identical findings, replay, and reduction to one message.
+```sh
+cargo run --manifest-path projects/mergeable-quantile-sketch/Cargo.toml -- ingest --width 12 --quantiles 0.5,0.9,0.99 input.jsonl
+cargo run --manifest-path projects/mergeable-quantile-sketch/Cargo.toml -- synthetic --count 10000 --seed 42 --distribution heavy | cargo run --manifest-path projects/mergeable-quantile-sketch/Cargo.toml -- ingest -
+cargo run --manifest-path projects/mergeable-quantile-sketch/Cargo.toml -- bench --count 100000 --seed 42 --width 12
+cargo test --manifest-path projects/mergeable-quantile-sketch/Cargo.toml --offline
+cargo clippy --manifest-path projects/mergeable-quantile-sketch/Cargo.toml --offline -- -D warnings
+```
+
+JSONL ingestion accepts a JSON number or an object with numeric `value` per
+line. Output includes quantile estimates, bin count, serialized summary, and
+the rank-error estimate. The benchmark uses seeded uniform, cubic-skewed, and
+signed Pareto-like heavy-tailed samples and compares summary bytes and measured
+rank error against exact sorted values.
