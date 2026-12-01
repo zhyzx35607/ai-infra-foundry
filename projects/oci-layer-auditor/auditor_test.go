@@ -33,7 +33,7 @@ func TestAuditWhiteoutsAndDeterministicFindings(t *testing.T) {
 	for _, f := range first.Findings {
 		seen[f.Kind+":"+f.Path] = true
 	}
-	for _, want := range []string{"overwritten_payload:same", "layer_size_attribution:kept", "layer_size_attribution:same"} {
+	for _, want := range []string{"overwritten_payload:same", "layer_size_attribution:kept", "layer_size_attribution:same", "path_removed:gone", "path_removed:dir/old"} {
 		if !seen[want] {
 			t.Errorf("missing finding %s", want)
 		}
@@ -41,17 +41,22 @@ func TestAuditWhiteoutsAndDeterministicFindings(t *testing.T) {
 	if seen["layer_size_attribution:gone"] || seen["layer_size_attribution:dir/old"] {
 		t.Fatal("whiteout failed to remove final paths")
 	}
+	for _, finding := range first.Findings {
+		if finding.Kind == "path_removed" && finding.Path == "gone" && (finding.Layer != 1 || finding.Previous != 0) {
+			t.Fatalf("incorrect removal provenance: %+v", finding)
+		}
+	}
 }
 
 func TestAuditRejectsTruncatedOrCorruptLayer(t *testing.T) {
 	root := t.TempDir()
 	writeFixture(t, root)
-	var idx index
+	var idx fullIndex
 	if err := readJSON(filepath.Join(root, "index.json"), 1<<20, &idx); err != nil {
 		t.Fatal(err)
 	}
 	var man manifest
-	b, err := readBlob(root, idx.Manifests[0], 1<<20)
+	b, err := readBlob(root, idx.Manifests[0].descriptor, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +108,7 @@ func writeFixture(t *testing.T, root string) {
 	cfg := putJSON(map[string]any{"architecture": "amd64"})
 	md := putJSON(manifest{SchemaVersion: 2, MediaType: OCIManifest, Config: cfg, Layers: ds})
 	md.MediaType = OCIManifest
-	if err := os.WriteFile(filepath.Join(root, "index.json"), mustJSON(t, index{SchemaVersion: 2, MediaType: "application/vnd.oci.image.index.v1+json", Manifests: []descriptor{md}}), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "index.json"), mustJSON(t, fullIndex{SchemaVersion: 2, Manifests: []indexedDescriptor{{descriptor: md}}}), 0600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -148,4 +153,52 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(e)
 	}
 	return b
+}
+
+func TestAuditSensitiveRuleAndLimits(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	report, err := AuditWithOptions(root, DefaultLimits(), AuditOptions{SensitivePaths: []string{"dir"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, finding := range report.Findings {
+		if finding.Kind == "sensitive_path" && finding.Path == "dir/old" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("configured sensitive path was not reported")
+	}
+	limits := DefaultLimits()
+	limits.MaxEntries = 1
+	if _, err := Audit(root, limits); err == nil || !strings.Contains(err.Error(), "entry limit") {
+		t.Fatalf("expected entry limit error, got %v", err)
+	}
+	limits = DefaultLimits()
+	limits.MaxLayerBytes = 10
+	if _, err := Audit(root, limits); err == nil || !strings.Contains(err.Error(), "expanded layer") {
+		t.Fatalf("expected expanded layer limit error, got %v", err)
+	}
+}
+
+func TestAuditPlatformSelection(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	var idx fullIndex
+	if err := readJSON(filepath.Join(root, "index.json"), 1<<20, &idx); err != nil {
+		t.Fatal(err)
+	}
+	idx.Manifests[0].Platform = &Platform{OS: "linux", Architecture: "amd64"}
+	idx.Manifests = append(idx.Manifests, indexedDescriptor{descriptor: idx.Manifests[0].descriptor, Platform: &Platform{OS: "linux", Architecture: "arm64"}})
+	if err := os.WriteFile(filepath.Join(root, "index.json"), mustJSON(t, idx), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AuditWithOptions(root, DefaultLimits(), AuditOptions{Platform: Platform{OS: "linux", Architecture: "arm64"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AuditWithOptions(root, DefaultLimits(), AuditOptions{Platform: Platform{OS: "windows", Architecture: "amd64"}}); err == nil {
+		t.Fatal("expected missing platform error")
+	}
 }

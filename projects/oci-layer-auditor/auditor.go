@@ -58,16 +58,28 @@ type Report struct {
 	Layers         []LayerReport `json:"layers"`
 	Findings       []Finding     `json:"findings"`
 }
+type Platform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant,omitempty"`
+}
+type AuditOptions struct {
+	Platform       Platform
+	SensitivePaths []string
+}
 
 type descriptor struct {
 	MediaType string `json:"mediaType"`
 	Digest    string `json:"digest"`
 	Size      int64  `json:"size"`
 }
-type index struct {
-	SchemaVersion int          `json:"schemaVersion"`
-	MediaType     string       `json:"mediaType"`
-	Manifests     []descriptor `json:"manifests"`
+type indexedDescriptor struct {
+	descriptor
+	Platform *Platform `json:"platform,omitempty"`
+}
+type fullIndex struct {
+	SchemaVersion int                 `json:"schemaVersion"`
+	Manifests     []indexedDescriptor `json:"manifests"`
 }
 type manifest struct {
 	SchemaVersion int          `json:"schemaVersion"`
@@ -86,6 +98,12 @@ type fileState struct {
 
 // Audit reads the first image manifest in layout/index.json and applies its layers.
 func Audit(layoutDir string, limits Limits) (Report, error) {
+	return AuditWithOptions(layoutDir, limits, AuditOptions{})
+}
+
+// AuditWithOptions optionally selects a platform from an OCI image index and
+// applies configured path prefixes as sensitive-path rules.
+func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Report, error) {
 	if limits.MaxManifestBytes <= 0 || limits.MaxBlobBytes <= 0 || limits.MaxLayerBytes <= 0 || limits.MaxEntries <= 0 || limits.MaxFileBytes < 0 {
 		return Report{}, errors.New("all limits must be positive (max_file_bytes may be zero)")
 	}
@@ -96,14 +114,32 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 	if ly.ImageLayoutVersion != "1.0.0" {
 		return Report{}, fmt.Errorf("unsupported imageLayoutVersion %q", ly.ImageLayoutVersion)
 	}
-	var idx index
+	var idx fullIndex
 	if err := readJSON(filepath.Join(layoutDir, "index.json"), limits.MaxManifestBytes, &idx); err != nil {
 		return Report{}, fmt.Errorf("index.json: %w", err)
 	}
 	if idx.SchemaVersion != 2 || len(idx.Manifests) == 0 {
 		return Report{}, errors.New("index.json: schemaVersion 2 and at least one manifest are required")
 	}
-	md := idx.Manifests[0]
+	selected := -1
+	for i, candidate := range idx.Manifests {
+		if candidate.MediaType != "" && candidate.MediaType != OCIManifest {
+			continue
+		}
+		if options.Platform.OS == "" && options.Platform.Architecture == "" {
+			selected = i
+			break
+		}
+		p := candidate.Platform
+		if p != nil && p.OS == options.Platform.OS && p.Architecture == options.Platform.Architecture && (options.Platform.Variant == "" || p.Variant == options.Platform.Variant) {
+			selected = i
+			break
+		}
+	}
+	if selected < 0 {
+		return Report{}, errors.New("index.json: no manifest matches requested platform")
+	}
+	md := idx.Manifests[selected].descriptor
 	if md.MediaType != "" && md.MediaType != OCIManifest {
 		return Report{}, fmt.Errorf("index.json: unsupported manifest media type %q", md.MediaType)
 	}
@@ -147,6 +183,8 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 		}
 		counting := &boundedHashReader{r: stream, h: sha256.New(), limit: limits.MaxLayerBytes}
 		tr := tar.NewReader(counting)
+		type removal struct{ layer, previous int }
+		removed := make(map[string]removal)
 		for entries := 0; ; entries++ {
 			h, e := tr.Next()
 			if e == io.EOF {
@@ -174,6 +212,13 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 				}
 				continue
 			}
+			for _, rule := range options.SensitivePaths {
+				rule = strings.Trim(strings.TrimSpace(rule), "/")
+				if rule != "" && (name == rule || strings.HasPrefix(name, rule+"/")) {
+					report.Findings = append(report.Findings, Finding{Kind: "sensitive_path", Path: name, Layer: li, Message: "path matches configured sensitive-path rule"})
+					break
+				}
+			}
 			base := path.Base(name)
 			dir := path.Dir(name)
 			if strings.HasPrefix(base, ".wh.") {
@@ -183,6 +228,7 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 				if base == ".wh..wh..opq" {
 					for p := range state {
 						if p != dir && (dir == "." || strings.HasPrefix(p, dir+"/")) {
+							removed[p] = removal{layer: li, previous: state[p].layer}
 							delete(state, p)
 						}
 					}
@@ -190,6 +236,9 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 					target := path.Join(dir, strings.TrimPrefix(base, ".wh."))
 					if target == "." {
 						target = strings.TrimPrefix(base, ".wh.")
+					}
+					if old, exists := state[target]; exists {
+						removed[target] = removal{layer: li, previous: old.layer}
 					}
 					delete(state, target)
 				}
@@ -203,7 +252,13 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 				}
 				continue
 			}
-			if h.Size < 0 || h.Size > limits.MaxFileBytes {
+			if h.Size < 0 {
+				return Report{}, fmt.Errorf("layer %d file %q: negative size", li, name)
+			}
+			if h.Size > counting.limit-counting.n {
+				return Report{}, fmt.Errorf("layer %d: expanded layer exceeds limit", li)
+			}
+			if h.Size > limits.MaxFileBytes {
 				report.Findings = append(report.Findings, Finding{Kind: "oversized_file", Path: name, Layer: li, Size: h.Size, Message: "file exceeds configured per-file limit"})
 			}
 			old, exists := state[name]
@@ -241,6 +296,9 @@ func Audit(layoutDir string, limits Limits) (Report, error) {
 				f.Close()
 				return Report{}, fmt.Errorf("layer %d gzip: %w", li, err)
 			}
+		}
+		for p, removal := range removed {
+			report.Findings = append(report.Findings, Finding{Kind: "path_removed", Path: p, Layer: removal.layer, Previous: removal.previous, Message: "whiteout removed a path from the effective filesystem"})
 		}
 		if err = f.Close(); err != nil {
 			return Report{}, err
@@ -386,7 +444,12 @@ type boundedHashReader struct {
 
 func (b *boundedHashReader) Read(p []byte) (int, error) {
 	if b.n >= b.limit {
-		return 0, errors.New("expanded layer exceeds configured limit")
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errors.New("expanded layer exceeds configured limit")
+		}
+		return 0, err
 	}
 	if int64(len(p)) > b.limit-b.n {
 		p = p[:b.limit-b.n]
