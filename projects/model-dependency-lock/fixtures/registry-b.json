@@ -1,0 +1,1 @@
+{"schema_version":1,"artifacts":[{"identity":"acme/adapter","kind":"adapter","version":"1.2.3","digest":"sha256:ccc"},{"identity":"acme/model","kind":"weights","version":"2.1.0","digest":"sha256:ddd"},{"identity":"acme/tokenizer","kind":"tokenizer","version":"1.1.0","digest":"sha256:eee"}]}

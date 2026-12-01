@@ -1,0 +1,1 @@
+{"schema_version":1,"artifacts":[{"identity":"acme/tokenizer","kind":"tokenizer","version":"1.0.0","digest":"sha256:aaa"},{"identity":"acme/model","kind":"weights","version":"2.4.0","digest":"sha256:bbb"}]}
