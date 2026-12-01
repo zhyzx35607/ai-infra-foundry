@@ -1,1 +1,0 @@
-/data/factory-workspaces/auto-20260529-foundry-continuous-batcher/projects/continuous-batcher/target/debug/libcontinuous_batcher.rlib: /data/factory-workspaces/auto-20260529-foundry-continuous-batcher/projects/continuous-batcher/src/lib.rs
