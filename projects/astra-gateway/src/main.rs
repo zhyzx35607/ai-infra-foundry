@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,8 +16,8 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use futures_util::stream;
-use futures_util::StreamExt;
+use futures_util::{stream, Stream, StreamExt};
+use http_body_util::BodyExt;
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
@@ -281,7 +282,7 @@ async fn proxy(
     let original: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let is_stream = original.get("stream").and_then(Value::as_bool) == Some(true);
     let cache_key = if !is_stream {
-        Some(format!("{}:{}", path, body))
+        Some(format!("{}:{:?}", path, body.as_ref()))
     } else {
         None
     };
@@ -325,7 +326,7 @@ async fn proxy(
             Err(_) => {
                 return response(
                     StatusCode::BAD_GATEWAY,
-                    "invalid upstream URL".into(),
+                    "invalid upstream URL",
                     "text/plain",
                 )
             }
@@ -363,56 +364,61 @@ async fn proxy(
                     .to_owned();
                 if is_stream && status.is_success() {
                     let upstream_stream = resp.into_body().into_data_stream();
-                    let stream = if matches!(protocol, Protocol::OpenAi) {
-                        upstream_stream
-                            .map(|part| part.map_err(|e| std::io::Error::other(e.to_string())))
-                    } else {
-                        let protocol = protocol;
-                        stream::unfold(
-                            (upstream_stream, Vec::<u8>::new(), false),
-                            move |(mut upstream, mut pending, done)| async move {
-                                if done {
-                                    return None;
-                                }
-                                loop {
-                                    if let Some(index) =
-                                        pending.windows(2).position(|w| w == b"\n\n")
-                                    {
-                                        let frame: Vec<u8> = pending.drain(..index + 2).collect();
-                                        let converted = translate_sse_frame(&frame, protocol);
-                                        return Some((
-                                            Ok::<Bytes, std::io::Error>(Bytes::from(converted)),
-                                            (upstream, pending, false),
-                                        ));
+                    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+                        if matches!(protocol, Protocol::OpenAi) {
+                            Box::pin(
+                                upstream_stream.map(|part| {
+                                    part.map_err(|e| std::io::Error::other(e.to_string()))
+                                }),
+                            )
+                        } else {
+                            let protocol = protocol;
+                            Box::pin(stream::unfold(
+                                (upstream_stream, Vec::<u8>::new(), false),
+                                move |(mut upstream, mut pending, done)| async move {
+                                    if done {
+                                        return None;
                                     }
-                                    match upstream.next().await {
-                                        Some(Ok(bytes)) => pending.extend_from_slice(&bytes),
-                                        Some(Err(e)) => {
+                                    loop {
+                                        if let Some(index) =
+                                            pending.windows(2).position(|w| w == b"\n\n")
+                                        {
+                                            let frame: Vec<u8> =
+                                                pending.drain(..index + 2).collect();
+                                            let converted = translate_sse_frame(&frame, protocol);
                                             return Some((
-                                                Err(std::io::Error::other(e.to_string())),
-                                                (upstream, pending, true),
-                                            ))
+                                                Ok::<Bytes, std::io::Error>(Bytes::from(converted)),
+                                                (upstream, pending, false),
+                                            ));
                                         }
-                                        None => {
-                                            let tail = if pending.is_empty() {
-                                                Vec::new()
-                                            } else {
-                                                translate_sse_frame(&pending, protocol)
-                                            };
-                                            return if tail.is_empty() {
-                                                None
-                                            } else {
-                                                Some((
-                                                    Ok(Bytes::from(tail)),
-                                                    (upstream, Vec::new(), true),
+                                        match upstream.next().await {
+                                            Some(Ok(bytes)) => pending.extend_from_slice(&bytes),
+                                            Some(Err(e)) => {
+                                                return Some((
+                                                    Err(std::io::Error::other(e.to_string())),
+                                                    (upstream, pending, true),
                                                 ))
-                                            };
+                                            }
+                                            None => {
+                                                let tail = if pending.is_empty() {
+                                                    Vec::new()
+                                                } else {
+                                                    translate_sse_frame(&pending, protocol)
+                                                };
+                                                return if tail.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some((
+                                                        Ok(Bytes::from(tail)),
+                                                        (upstream, Vec::new(), true),
+                                                    ))
+                                                };
+                                            }
                                         }
                                     }
-                                }
-                            },
-                        )
-                    };
+                                },
+                            ))
+                        };
                     let mut response = Response::new(Body::from_stream(stream));
                     *response.status_mut() = status;
                     response.headers_mut().insert(
@@ -498,7 +504,7 @@ async fn proxy(
     }
     response(
         StatusCode::BAD_GATEWAY,
-        "gateway exhausted retries".into(),
+        "gateway exhausted retries",
         "text/plain",
     )
 }
