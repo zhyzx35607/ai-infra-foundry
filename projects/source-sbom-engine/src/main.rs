@@ -1,5 +1,5 @@
 use clap::Parser;
-use source_sbom_engine::{scan, Policy, UnknownAction};
+use source_sbom_engine::{scan_excluding, Policy, UnknownAction};
 use std::{collections::BTreeSet, fs, path::PathBuf, process};
 #[derive(Parser)]
 #[command(about = "Offline source lockfile inventory and license policy engine")]
@@ -26,7 +26,11 @@ fn default_unknown() -> String {
 fn main() {
     let a = Args::parse();
     let result = (|| -> Result<bool, String> {
-        let bom = scan(&a.root)?;
+        let excluded = a
+            .output
+            .as_deref()
+            .filter(|output| output.starts_with(&a.root));
+        let bom = scan_excluding(&a.root, excluded)?;
         let policies = if let Some(path) = a.policy {
             let f: PolicyFile = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;

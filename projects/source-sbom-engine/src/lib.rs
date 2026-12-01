@@ -156,20 +156,42 @@ pub fn normalize_expression(input: &str) -> Option<String> {
         return None;
     }
     let mut out = Vec::new();
+    let mut expect_operand = true;
+    let mut previous_was_close = false;
     for (i, token) in tokens.iter().enumerate() {
         let upper = token.to_ascii_uppercase();
-        if matches!(upper.as_str(), "AND" | "OR" | "WITH") {
-            if i == 0
-                || i + 1 == tokens.len()
-                || matches!(tokens[i - 1].as_str(), "(" | "AND" | "OR" | "WITH")
-                || matches!(tokens[i + 1].as_str(), ")" | "AND" | "OR" | "WITH")
-            {
+        if token == "(" {
+            if !expect_operand || previous_was_close {
                 return None;
             }
+            expect_operand = true;
+            previous_was_close = false;
+            out.push(token.clone());
+        } else if token == ")" {
+            if expect_operand || i == 0 {
+                return None;
+            }
+            expect_operand = false;
+            previous_was_close = true;
+            out.push(token.clone());
+        } else if matches!(upper.as_str(), "AND" | "OR" | "WITH") {
+            if expect_operand {
+                return None;
+            }
+            expect_operand = true;
+            previous_was_close = false;
             out.push(upper);
         } else {
+            if !expect_operand {
+                return None;
+            }
+            expect_operand = false;
+            previous_was_close = false;
             out.push(token.clone());
         }
+    }
+    if expect_operand {
+        return None;
     }
     let mut result = String::new();
     for token in out {
@@ -192,6 +214,9 @@ struct RawPkg {
 }
 fn package_key(name: &str, version: &str) -> String {
     format!("{}@{}", name, version)
+}
+fn component_purl(name: &str, version: &str) -> String {
+    format!("pkg:{}@{}", name, version)
 }
 fn parse_cargo(
     path: &str,
@@ -288,6 +313,12 @@ fn parse_npm(
     }
 }
 pub fn scan(root: &Path) -> Result<Sbom, String> {
+    scan_inner(root, None)
+}
+pub fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Sbom, String> {
+    scan_inner(root, excluded)
+}
+fn scan_inner(root: &Path, excluded: Option<&Path>) -> Result<Sbom, String> {
     let mut paths = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut diagnostics = Vec::new();
@@ -296,7 +327,14 @@ pub fn scan(root: &Path) -> Result<Sbom, String> {
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let p = entry.path();
-            if p.is_dir() {
+            if excluded.is_some_and(|excluded| p == excluded) {
+                continue;
+            }
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
                 let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
                 if !matches!(name, ".git" | "target" | "node_modules" | "vendor") {
                     stack.push(p)
@@ -359,7 +397,7 @@ pub fn scan(root: &Path) -> Result<Sbom, String> {
             kind: "library".into(),
             name: p.name.clone(),
             version: p.version.clone(),
-            purl: format!("pkg:{}@{}", p.name, p.version),
+            purl: component_purl(&p.name, &p.version),
             licenses: p
                 .license
                 .clone()
@@ -369,11 +407,11 @@ pub fn scan(root: &Path) -> Result<Sbom, String> {
     let dependencies: Vec<_> = packages
         .keys()
         .map(|k| Dependency {
-            reference: format!("pkg:{}", k),
+            reference: component_purl(&packages[k].name, &packages[k].version),
             depends_on: edges
                 .iter()
                 .filter(|(from, _)| from == k)
-                .map(|(_, to)| format!("pkg:{}", to))
+                .map(|(_, to)| component_purl(&packages[to].name, &packages[to].version))
                 .collect(),
         })
         .collect();
@@ -407,6 +445,9 @@ mod tests {
             serde_json::to_vec(&b).unwrap()
         );
         assert_eq!(a.components.len(), 4);
+        assert!(a.dependencies.iter().any(|d| {
+            d.reference == "pkg:root-app@1.0.0" && d.depends_on.contains(&"pkg:serde@1.0.0".into())
+        }));
         assert!(a
             .dependencies
             .iter()
@@ -448,5 +489,8 @@ mod tests {
         );
         assert_eq!(normalize_expression("GPL-3.0+"), None);
         assert_eq!(normalize_expression("(MIT OR Apache-2.0"), None);
+        assert_eq!(normalize_expression("MIT Apache-2.0"), None);
+        assert_eq!(normalize_expression("MIT OR OR Apache-2.0"), None);
+        assert_eq!(normalize_expression("MIT (Apache-2.0)"), None);
     }
 }
