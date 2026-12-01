@@ -1,0 +1,1 @@
+{"host":{"cpu_millis":1000,"memory_bytes":536870912,"process_count":16},"workloads":[{"name":"large","cpu_millis":1200,"memory_bytes":805306368,"processes":32,"cpu_quota":true}],"parent_limits":[]}
