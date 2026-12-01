@@ -1,0 +1,5 @@
+# Git object auditor
+
+`git-object-auditor PACK.idx PACK.pack [reachable-oids.txt]` parses Git pack v2 indexes and pack v2/v3 streams without invoking Git. It verifies the pack trailer, zlib object sizes, object identifiers, delta instructions and index offsets, then emits one JSON report (or a JSON diagnostic on input failure). Diagnostic codes are stable API values. The optional text file contains one reachable object id per line; verified packed ids absent from it are reported as unreachable.
+
+The parser caps inflated objects at 512 MiB and delta chains at 128 levels. It supports SHA-1 repositories and pack index v2. Generate reproducible Git fixtures with `cargo run --locked --bin fixture-gen -- fixtures/generated`, then scan them with `cargo run --locked --bin git-object-auditor -- fixtures/generated/fixture.idx fixtures/generated/fixture.pack`. `cargo run --locked --bin inspection-bench -- fixtures/generated` measures combined scan and resolution time. The fixture generator uses Git solely to create the sample repository; the analyzer's core parsing is self-contained.
