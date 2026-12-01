@@ -25,6 +25,7 @@ pub struct TraceStep {
     pub proposed: usize,
     pub accepted: usize,
     pub emitted: usize,
+    pub correction_tokens: usize,
     pub wasted_draft_tokens: usize,
     pub verifier_calls: usize,
     pub latency_ms: f64,
@@ -34,7 +35,11 @@ pub struct TraceStep {
 pub struct Metrics {
     pub emitted_tokens: usize,
     pub accepted_prefixes: usize,
+    pub correction_tokens: usize,
+    pub proposed_draft_tokens: usize,
     pub wasted_draft_tokens: usize,
+    /// Draft positions evaluated by the target plus target-sampled corrections.
+    pub target_tokens: usize,
     pub verifier_calls: usize,
     pub modeled_latency_ms: f64,
     pub baseline_latency_ms: f64,
@@ -44,14 +49,14 @@ pub struct Metrics {
 
 #[derive(Clone, Debug)]
 pub struct AcceptanceTrace {
-    /// Probability of accepting each successive proposal. Values repeat the last
-    /// element when a round is longer than the supplied distribution.
     pub probabilities: Vec<f64>,
 }
 
 impl AcceptanceTrace {
     pub fn constant(probability: f64) -> Self {
-        Self { probabilities: vec![probability] }
+        Self {
+            probabilities: vec![probability],
+        }
     }
 
     fn probability(&self, index: usize) -> f64 {
@@ -79,22 +84,39 @@ impl Rng {
 fn validate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result<()> {
     anyhow::ensure!(config.draft_length > 0, "draft_length must be positive");
     anyhow::ensure!(config.max_tokens > 0, "max_tokens must be positive");
-    anyhow::ensure!(!acceptance.probabilities.is_empty(), "acceptance distribution must not be empty");
+    anyhow::ensure!(
+        !acceptance.probabilities.is_empty(),
+        "acceptance distribution must not be empty"
+    );
     for probability in &acceptance.probabilities {
-        anyhow::ensure!(probability.is_finite() && (0.0..=1.0).contains(probability), "acceptance probabilities must be finite and in [0, 1]");
+        anyhow::ensure!(
+            probability.is_finite() && (0.0..=1.0).contains(probability),
+            "acceptance probabilities must be finite and in [0, 1]"
+        );
     }
-    for latency in [config.verifier_batch_ms, config.verifier_token_ms, config.draft_token_ms] {
-        anyhow::ensure!(latency.is_finite() && latency >= 0.0, "latencies must be finite and non-negative");
+    for latency in [
+        config.verifier_batch_ms,
+        config.verifier_token_ms,
+        config.draft_token_ms,
+    ] {
+        anyhow::ensure!(
+            latency.is_finite() && latency >= 0.0,
+            "latencies must be finite and non-negative"
+        );
     }
     Ok(())
 }
 
-/// Simulate deterministic rounds. Random decisions are reproducible for a given seed.
+/// Simulate a single request. Each verification emits the accepted prefix and,
+/// upon rejection, one target-sampled correction token.
 pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result<Metrics> {
     validate(config, acceptance)?;
     let mut rng = Rng(config.seed);
     let mut emitted = 0usize;
     let mut accepted_prefixes = 0usize;
+    let mut corrections = 0usize;
+    let mut target_work = 0usize;
+    let mut proposed_total = 0usize;
     let mut wasted = 0usize;
     let mut calls = 0usize;
     let mut latency = 0.0;
@@ -113,14 +135,17 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
                 break;
             }
         }
-        // The verifier emits the accepted prefix plus one correction token after
-        // rejection, or the whole proposal when every draft token is accepted.
-        let round_emitted = (accepted + usize::from(accepted < proposed)).min(config.max_tokens - emitted);
+        let correction_tokens = usize::from(accepted < proposed);
+        let round_emitted = (accepted + correction_tokens).min(config.max_tokens - emitted);
+        let round_target_work = proposed + correction_tokens;
         let round_latency = proposed as f64 * config.draft_token_ms
             + config.verifier_batch_ms
-            + round_emitted as f64 * config.verifier_token_ms;
+            + round_target_work as f64 * config.verifier_token_ms;
         emitted += round_emitted;
         accepted_prefixes += accepted;
+        corrections += correction_tokens;
+        target_work += round_target_work;
+        proposed_total += proposed;
         wasted += proposed - accepted;
         calls += 1;
         latency += round_latency;
@@ -129,20 +154,29 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
             proposed,
             accepted,
             emitted: round_emitted,
+            correction_tokens,
             wasted_draft_tokens: proposed - accepted,
             verifier_calls: 1,
             latency_ms: round_latency,
         });
     }
-    let baseline_latency = config.max_tokens as f64 * (config.verifier_token_ms + config.verifier_batch_ms);
+    let baseline_latency =
+        config.max_tokens as f64 * (config.verifier_batch_ms + config.verifier_token_ms);
     Ok(Metrics {
         emitted_tokens: emitted,
         accepted_prefixes,
+        correction_tokens: corrections,
+        proposed_draft_tokens: proposed_total,
         wasted_draft_tokens: wasted,
+        target_tokens: target_work,
         verifier_calls: calls,
         modeled_latency_ms: latency,
         baseline_latency_ms: baseline_latency,
-        speedup: baseline_latency / latency,
+        speedup: if latency == 0.0 {
+            0.0
+        } else {
+            baseline_latency / latency
+        },
         trace,
     })
 }
@@ -152,26 +186,46 @@ mod tests {
     use super::*;
 
     fn config() -> Config {
-        Config { draft_length: 3, acceptance_probability: 1.0, verifier_batch_ms: 2.0, verifier_token_ms: 1.0, draft_token_ms: 0.1, sampling: SamplingMode::Greedy, max_tokens: 8, seed: 7 }
+        Config {
+            draft_length: 3,
+            acceptance_probability: 1.0,
+            verifier_batch_ms: 2.0,
+            verifier_token_ms: 1.0,
+            draft_token_ms: 0.1,
+            sampling: SamplingMode::Greedy,
+            max_tokens: 8,
+            seed: 7,
+        }
     }
 
     #[test]
-    fn full_acceptance_and_fixed_seed_are_reproducible() {
-        let acceptance = AcceptanceTrace::constant(1.0);
-        let first = simulate(&config(), &acceptance).unwrap();
-        let second = simulate(&config(), &acceptance).unwrap();
-        assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    fn deterministic_and_accounting_invariants_hold() {
+        let cfg = config();
+        let acceptance = AcceptanceTrace::constant(0.0);
+        let first = simulate(&cfg, &acceptance).unwrap();
+        let second = simulate(&cfg, &acceptance).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
+        );
         assert_eq!(first.emitted_tokens, 8);
-        assert_eq!(first.accepted_prefixes, 8);
+        assert_eq!(first.accepted_prefixes + first.correction_tokens, 8);
+        assert_eq!(
+            first.proposed_draft_tokens,
+            first.accepted_prefixes + first.wasted_draft_tokens
+        );
+        assert_eq!(first.correction_tokens, first.verifier_calls);
     }
 
     #[test]
-    fn rejection_emits_correction_and_counts_waste() {
+    fn full_acceptance_and_rejection_have_expected_work() {
         let mut cfg = config();
-        cfg.max_tokens = 1;
-        let metrics = simulate(&cfg, &AcceptanceTrace::constant(0.0)).unwrap();
-        assert_eq!(metrics.emitted_tokens, 1);
-        assert_eq!(metrics.accepted_prefixes, 0);
-        assert_eq!(metrics.wasted_draft_tokens, 1);
+        cfg.max_tokens = 6;
+        let full = simulate(&cfg, &AcceptanceTrace::constant(1.0)).unwrap();
+        assert_eq!(full.accepted_prefixes, 6);
+        assert_eq!(full.correction_tokens, 0);
+        let rejected = simulate(&cfg, &AcceptanceTrace::constant(0.0)).unwrap();
+        assert_eq!(rejected.accepted_prefixes, 0);
+        assert_eq!(rejected.correction_tokens, 6);
     }
 }
