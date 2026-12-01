@@ -48,3 +48,55 @@ fn rejects_bad_range_and_truncated_metadata() {
         .to_string()
         .contains("truncated file"));
 }
+
+#[test]
+fn rejects_duplicate_keys_and_invalid_metadata_values() {
+    let mut duplicate = b"GGUF".to_vec();
+    u32w(&mut duplicate, 3);
+    u64w(&mut duplicate, 0);
+    u64w(&mut duplicate, 2);
+    for _ in 0..2 {
+        s(&mut duplicate, "same");
+        u32w(&mut duplicate, 7);
+        duplicate.push(1);
+    }
+    assert!(inspect(Cursor::new(duplicate))
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate metadata key"));
+
+    let mut invalid_bool = b"GGUF".to_vec();
+    u32w(&mut invalid_bool, 3);
+    u64w(&mut invalid_bool, 0);
+    u64w(&mut invalid_bool, 1);
+    s(&mut invalid_bool, "flag");
+    u32w(&mut invalid_bool, 7);
+    invalid_bool.push(2);
+    assert!(inspect(Cursor::new(invalid_bool))
+        .unwrap_err()
+        .to_string()
+        .contains("boolean metadata must be 0 or 1"));
+}
+
+#[test]
+fn inspects_sparse_file_without_reading_tensor_payload() {
+    use std::fs::{remove_file, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let path = std::env::temp_dir().join(format!("gguf-sparse-{}.gguf", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let bytes = fixture(0);
+    file.write_all(&bytes).unwrap();
+    // Extend the file sparsely; the fixture's tensor descriptor only needs 36 payload bytes.
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+    let report = inspect(file).unwrap();
+    assert_eq!(report.total_storage_bytes, 36);
+    remove_file(path).unwrap();
+}

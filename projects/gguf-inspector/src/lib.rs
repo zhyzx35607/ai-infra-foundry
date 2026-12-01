@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const MAX_STRING: u64 = 64 * 1024 * 1024;
 const MAX_ARRAY_ITEMS: u64 = 10_000_000;
+const MAX_METADATA_ENTRIES: u64 = 1_000_000;
 
 #[derive(Debug)]
 pub enum Error {
@@ -84,21 +85,6 @@ impl<R: Read + Seek> Reader<R> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
-    fn skip(&mut self, n: u64) -> Result<()> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| Error::Invalid("file offset overflow".into()))?;
-        if end > self.len {
-            return Err(Error::Invalid(format!(
-                "truncated file at byte {} while skipping {} bytes",
-                self.pos, n
-            )));
-        }
-        self.inner.seek(SeekFrom::Start(end))?;
-        self.pos = end;
-        Ok(())
-    }
     fn string(&mut self) -> Result<String> {
         let n = self.u64()?;
         if n > MAX_STRING {
@@ -140,15 +126,15 @@ impl<R: Read + Seek> Reader<R> {
             8 => self.string()?.into(),
             9 => {
                 let elem = self.u32()?;
-                if elem == 9 {
+                if elem == 9 || elem > 12 {
                     return Err(Error::Invalid(
-                        "nested metadata arrays are not supported by GGUF".into(),
+                        "invalid or nested metadata array element type".into(),
                     ));
                 }
                 let n = self.u64()?;
-                if n > MAX_ARRAY_ITEMS {
+                if n > MAX_ARRAY_ITEMS || n > self.len.saturating_sub(self.pos) {
                     return Err(Error::Invalid(format!(
-                        "array length {n} exceeds limit {MAX_ARRAY_ITEMS}"
+                        "array length {n} exceeds file bounds or limit {MAX_ARRAY_ITEMS}"
                     )));
                 }
                 let mut a = Vec::with_capacity(n.min(1_000_000) as usize);
@@ -176,6 +162,8 @@ fn type_layout(ty: u32) -> Option<(u64, u64)> {
         1 => (1, 2),
         2 => (32, 18),
         3 => (32, 20),
+        4 => (16, 10),
+        5 => (16, 12),
         6 => (32, 22),
         7 => (32, 24),
         8 => (32, 34),
@@ -191,20 +179,18 @@ fn type_layout(ty: u32) -> Option<(u64, u64)> {
         18 => (256, 98),
         19 => (256, 50),
         20 => (32, 18),
-        21 => (256, 66),
-        22 => (256, 74),
-        23 => (256, 98),
-        24 => (256, 50),
-        25 => (256, 56),
-        26 => (256, 56),
-        27 => (256, 56),
-        28 => (256, 56),
+        21 => (256, 110),
+        22 => (256, 82),
+        23 => (256, 136),
+        24 => (1, 1),
+        25 => (1, 2),
+        26 => (1, 4),
+        27 => (1, 8),
+        28 => (1, 8),
         29 => (256, 56),
-        30 => (256, 56),
-        31 => (256, 56),
-        32 => (256, 56),
-        33 => (256, 56),
-        34 => (256, 56),
+        30 => (1, 2),
+        34 => (256, 54),
+        35 => (256, 66),
         _ => return None,
     })
 }
@@ -221,7 +207,7 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
     }
     let tensor_count = r.u64()?;
     let metadata_count = r.u64()?;
-    if tensor_count > MAX_ARRAY_ITEMS || metadata_count > MAX_ARRAY_ITEMS {
+    if tensor_count > MAX_ARRAY_ITEMS || metadata_count > MAX_METADATA_ENTRIES {
         return Err(Error::Invalid("header count exceeds safety limit".into()));
     }
     let mut metadata = Vec::with_capacity(metadata_count.min(100_000) as usize);
@@ -283,10 +269,12 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
         let (block, bytes) = type_layout(ty).ok_or_else(|| {
             Error::Invalid(format!("tensor {name:?} uses unsupported GGML type {ty}"))
         })?;
-        if elements % block != 0 {
+        if !elements.is_multiple_of(block) {
             return Err(Error::Invalid(format!("tensor {name:?} element count {elements} is not divisible by type {ty} block size {block}")));
         }
-        let storage = elements / block * bytes;
+        let storage = (elements / block)
+            .checked_mul(bytes)
+            .ok_or_else(|| Error::Invalid(format!("tensor {name:?} storage size overflow")))?;
         tensors.push(Tensor {
             name,
             dimensions: dims,
@@ -296,13 +284,16 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
             storage_bytes: storage,
         });
     }
+    // GGUF tensor offsets are relative to the aligned data section. Check the
+    // declared ranges as well as each range's alignment; payloads are never read.
     let data_start = r
         .pos
-        .checked_add((alignment as u64 - 1))
+        .checked_add(alignment as u64 - 1)
         .ok_or_else(|| Error::Invalid("data offset overflow".into()))?
         & !(alignment as u64 - 1);
     let mut total = 0u64;
-    for t in &mut tensors {
+    let mut ranges = Vec::with_capacity(tensors.len());
+    for (index, t) in tensors.iter_mut().enumerate() {
         if t.offset % (alignment as u64) != 0 {
             return Err(Error::Invalid(format!(
                 "tensor {:?} offset {} is not aligned to {alignment}",
@@ -322,9 +313,22 @@ pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
                 t.name, t.absolute_offset, end, r.len
             )));
         }
+        if t.storage_bytes != 0 {
+            ranges.push((t.absolute_offset, end, index));
+        }
         total = total
             .checked_add(t.storage_bytes)
             .ok_or_else(|| Error::Invalid("aggregate storage size overflow".into()))?;
+    }
+    ranges.sort_unstable_by_key(|range| range.0);
+    for pair in ranges.windows(2) {
+        let (_, end, _) = pair[0];
+        let (next_start, _, _) = pair[1];
+        if next_start < end {
+            return Err(Error::Invalid(format!(
+                "tensor storage ranges overlap at byte {next_start} (previous range ends at {end})"
+            )));
+        }
     }
     Ok(Report {
         version,
