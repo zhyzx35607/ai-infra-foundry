@@ -28,6 +28,7 @@ async fn forwards_and_caches_real_http_upstream_response() {
         let hits = Arc::new(AtomicUsize::new(0));
         let handler_hits = hits.clone();
         let app=Router::new().route("/v1/chat/completions",post(move |Json(_):Json<Value>|{handler_hits.fetch_add(1,Ordering::SeqCst);async{Json(json!({"id":"r1","model":"mock","choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}))}}));
+        upstream.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(upstream).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         hits
