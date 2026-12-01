@@ -1,0 +1,22 @@
+{
+  "scenario": "valid",
+  "method": "POST",
+  "url": "https://hooks.example.test/events",
+  "host": "hooks.example.test",
+  "body": "{\"event\":\"created\"}",
+  "signature": "WGsjwdZASWBN82gf92WNuZpvmv2vifhAbUhBpsJcmOc=",
+  "params": {
+    "KeyID": "fixture-key",
+    "Algorithm": "hmac-sha256",
+    "Created": "2026-12-01T18:39:40.140533912Z",
+    "Expires": "2026-12-01T19:39:41.140533912Z",
+    "Nonce": "fixture-nonce-01",
+    "Components": [
+      "@method",
+      "@authority",
+      "@path",
+      "content-digest",
+      "content-type"
+    ]
+  }
+}
