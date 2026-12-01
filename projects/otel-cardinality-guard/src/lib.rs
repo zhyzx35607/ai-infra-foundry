@@ -174,11 +174,20 @@ struct MetricData {
     dimensions: BTreeMap<String, DimensionData>,
 }
 
-#[derive(Default)]
 struct DimensionData {
     distinct: Counter,
     counts: HashMap<String, u64>,
     total_values: u64,
+}
+
+impl Default for DimensionData {
+    fn default() -> Self {
+        Self {
+            distinct: Counter::new(CountMode::Exact),
+            counts: HashMap::new(),
+            total_values: 0,
+        }
+    }
 }
 
 pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Report, AnalyzeError> {
@@ -201,8 +210,7 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
     let mut input = reader;
     loop {
         line.clear();
-        let mut limited = input.by_ref().take(options.max_line_bytes as u64 + 1);
-        let bytes = limited.read_until(b'\n', &mut line)?;
+        let bytes = read_limited_line(&mut input, options.max_line_bytes + 1, &mut line)?;
         if bytes == 0 {
             break;
         }
@@ -327,6 +335,33 @@ pub fn analyze<R: BufRead>(reader: R, options: &AnalyzerOptions) -> Result<Repor
         malformed_samples: malformed,
         metrics: result,
     })
+}
+
+fn read_limited_line<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    line: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let mut bytes = 0;
+    while bytes < limit {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |newline| newline + 1)
+            .min(limit - bytes);
+        line.extend_from_slice(&available[..take]);
+        let has_newline = available.get(take.wrapping_sub(1)) == Some(&b'\n');
+        reader.consume(take);
+        bytes += take;
+        if has_newline {
+            break;
+        }
+    }
+    Ok(bytes)
 }
 
 fn normalize_attributes(
