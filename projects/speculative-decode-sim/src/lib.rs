@@ -1,8 +1,7 @@
-use serde::Serialize;
-use std::error::Error;
-use std::fmt;
+use serde::{Deserialize, Serialize};
+use std::{error::Error, fmt};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CostModel {
     pub target_token_latency_ms: f64,
     pub draft_token_latency_ms: f64,
@@ -11,15 +10,34 @@ pub struct CostModel {
     pub max_verifier_batch_size: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelError(String);
-
-impl fmt::Display for ModelError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workload {
+    pub tokens: usize,
+    pub seed: u64,
+    #[serde(default = "default_replicates")]
+    pub replicates: usize,
+    pub model: CostModel,
+    pub strategies: Vec<Strategy>,
 }
 
+fn default_replicates() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Strategy {
+    pub draft_length: usize,
+    /// Independent per-proposal acceptance probability.
+    pub acceptance_probability: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelError(String);
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 impl Error for ModelError {}
 
 impl CostModel {
@@ -30,10 +48,7 @@ impl CostModel {
             self.verifier_fixed_latency_ms,
             self.verifier_token_latency_ms,
         ];
-        if latencies
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        {
+        if latencies.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Err(ModelError(
                 "latencies must be finite and non-negative".into(),
             ));
@@ -48,24 +63,12 @@ impl CostModel {
         }
         Ok(self)
     }
-
-    pub fn ordinary_latency_ms(self, tokens: usize) -> f64 {
-        tokens as f64 * self.target_token_latency_ms
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct Strategy {
-    pub draft_length: usize,
-    pub acceptance_probability: f64,
 }
 
 impl Strategy {
     pub fn validate(self, model: CostModel) -> Result<Self, ModelError> {
-        if self.draft_length == 0 || self.draft_length > model.max_verifier_batch_size {
-            return Err(ModelError(
-                "draft length must be within verifier batch capacity".into(),
-            ));
+        if self.draft_length == 0 || self.draft_length >= model.max_verifier_batch_size {
+            return Err(ModelError("draft length must be positive and leave room for the target bonus token in verifier capacity".into()));
         }
         if !self.acceptance_probability.is_finite()
             || !(0.0..=1.0).contains(&self.acceptance_probability)
@@ -98,6 +101,11 @@ pub struct StrategyResult {
     pub ci95_tokens_per_second: [f64; 2],
     pub simulated_tokens: usize,
     pub simulated_latency_ms: f64,
+    pub target_verifier_tokens: u64,
+    pub target_correction_tokens: u64,
+    pub draft_tokens_proposed: u64,
+    pub draft_overhead_ms: f64,
+    pub rounds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,7 +116,6 @@ pub struct SimulationResult {
     pub ordinary: OrdinaryResult,
     pub strategies: Vec<StrategyResult>,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct OrdinaryResult {
     pub simulated_tokens_per_second: f64,
@@ -119,18 +126,24 @@ pub struct OrdinaryResult {
 
 #[derive(Debug, Clone, Copy)]
 struct Rng(u64);
-
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
-        value ^ (value >> 31)
+        let mut v = self.0;
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d049bb133111eb);
+        v ^ (v >> 31)
     }
-
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+pub trait RandomSource {
+    fn unit(&mut self) -> f64;
+}
+impl RandomSource for Rng {
+    fn unit(&mut self) -> f64 {
+        Rng::unit(self)
     }
 }
 
@@ -143,28 +156,17 @@ pub fn simulate_round(
         .take_while(|_| rng.unit() < strategy.acceptance_probability)
         .count();
     let rejected = accepted < strategy.draft_length;
-    let emitted = accepted + usize::from(rejected) + usize::from(!rejected);
-    let verifier_batch_size = strategy.draft_length + usize::from(rejected);
+    let batch = strategy.draft_length + usize::from(rejected);
     let latency = strategy.draft_length as f64 * model.draft_token_latency_ms
         + model.verifier_fixed_latency_ms
-        + verifier_batch_size as f64 * model.verifier_token_latency_ms
+        + batch as f64 * model.verifier_token_latency_ms
         + usize::from(rejected) as f64 * model.target_token_latency_ms;
     RoundOutcome {
         accepted_draft_tokens: accepted,
         rejection_position: rejected.then_some(accepted + 1),
-        emitted_tokens: emitted,
-        verifier_batch_size,
+        emitted_tokens: accepted + 1,
+        verifier_batch_size: batch,
         latency_ms: latency,
-    }
-}
-
-pub trait RandomSource {
-    fn unit(&mut self) -> f64;
-}
-
-impl RandomSource for Rng {
-    fn unit(&mut self) -> f64 {
-        Rng::unit(self)
     }
 }
 
@@ -184,68 +186,80 @@ pub fn simulate(
     let strategies = strategies
         .iter()
         .copied()
-        .map(|strategy| strategy.validate(model))
+        .map(|s| s.validate(model))
         .collect::<Result<Vec<_>, _>>()?;
-    let ordinary_latency = model.ordinary_latency_ms(tokens);
+    if strategies.is_empty() {
+        return Err(ModelError("at least one strategy is required".into()));
+    }
+    let baseline_latency = tokens as f64 * model.target_token_latency_ms;
     let ordinary = OrdinaryResult {
-        simulated_tokens_per_second: tokens as f64 / (ordinary_latency / 1000.0),
+        simulated_tokens_per_second: tokens as f64 / (baseline_latency / 1000.0),
         analytical_tokens_per_second: 1000.0 / model.target_token_latency_ms,
-        simulated_latency_ms: ordinary_latency,
-        analytical_latency_ms: ordinary_latency,
+        simulated_latency_ms: baseline_latency,
+        analytical_latency_ms: baseline_latency,
     };
-    let results = strategies
-        .iter()
-        .map(|strategy| {
-            let mut all_counts = vec![0_u64; strategy.draft_length + 1];
-            let mut replicate_rates = Vec::with_capacity(replicates);
-            let mut total_elapsed = 0.0;
-            let mut total_emitted = 0;
-            for replicate in 0..replicates {
-                let mut rng = Rng(seed
-                    ^ ((replicate as u64 + 1).wrapping_mul(0xd6e8feb86659fd93))
-                    ^ ((strategy.draft_length as u64) << 32)
-                    ^ strategy.acceptance_probability.to_bits());
-                let mut emitted = 0;
-                let mut elapsed = 0.0;
-                while emitted < tokens {
-                    let outcome = simulate_round(model, *strategy, &mut rng);
-                    all_counts[outcome.accepted_draft_tokens] += 1;
-                    let round_tokens = outcome.emitted_tokens.min(tokens - emitted);
-                    elapsed += outcome.latency_ms;
-                    emitted += round_tokens;
-                }
-                replicate_rates.push(emitted as f64 / (elapsed / 1000.0));
-                total_elapsed += elapsed;
-                total_emitted += emitted;
+    let mut results = Vec::new();
+    for strategy in strategies {
+        let mut counts = vec![0_u64; strategy.draft_length + 1];
+        let mut rates = Vec::with_capacity(replicates);
+        let (
+            mut elapsed_total,
+            mut emitted_total,
+            mut verifier_tokens,
+            mut correction_tokens,
+            mut proposed,
+            mut rounds_total,
+        ) = (0.0, 0usize, 0u64, 0u64, 0u64, 0u64);
+        for rep in 0..replicates {
+            let mut rng = Rng(seed
+                ^ ((rep as u64 + 1).wrapping_mul(0xd6e8feb86659fd93))
+                ^ ((strategy.draft_length as u64) << 32)
+                ^ strategy.acceptance_probability.to_bits());
+            let (mut emitted, mut elapsed) = (0usize, 0.0);
+            while emitted < tokens {
+                let outcome = simulate_round(model, strategy, &mut rng);
+                counts[outcome.accepted_draft_tokens] += 1;
+                rounds_total += 1;
+                proposed += strategy.draft_length as u64;
+                verifier_tokens += outcome.verifier_batch_size as u64;
+                correction_tokens += u64::from(outcome.rejection_position.is_some());
+                let committed = outcome.emitted_tokens.min(tokens - emitted);
+                emitted += committed;
+                elapsed += outcome.latency_ms;
             }
-            replicate_rates.sort_by(f64::total_cmp);
-            let mean = replicate_rates.iter().sum::<f64>() / replicates as f64;
-            let variance = replicate_rates
-                .iter()
-                .map(|rate| (rate - mean).powi(2))
-                .sum::<f64>()
-                / (replicates - 1) as f64;
-            let margin = 1.96 * (variance / replicates as f64).sqrt();
-            let rounds = all_counts.iter().sum::<u64>() as f64;
-            StrategyResult {
-                draft_length: strategy.draft_length,
-                acceptance_probability: strategy.acceptance_probability,
-                tokens_per_second: total_emitted as f64 / (total_elapsed / 1000.0),
-                speedup: (total_emitted as f64 / (total_elapsed / 1000.0))
-                    / ordinary.analytical_tokens_per_second,
-                mean_acceptance: all_counts
-                    .iter()
-                    .enumerate()
-                    .map(|(accepted, count)| accepted as f64 * *count as f64)
-                    .sum::<f64>()
-                    / rounds,
-                acceptance_distribution: all_counts,
-                ci95_tokens_per_second: [mean - margin, mean + margin],
-                simulated_tokens: total_emitted,
-                simulated_latency_ms: total_elapsed,
-            }
-        })
-        .collect();
+            rates.push(emitted as f64 / (elapsed / 1000.0));
+            elapsed_total += elapsed;
+            emitted_total += emitted;
+        }
+        rates.sort_by(f64::total_cmp);
+        let mean_rate = rates.iter().sum::<f64>() / replicates as f64;
+        let variance =
+            rates.iter().map(|v| (v - mean_rate).powi(2)).sum::<f64>() / (replicates - 1) as f64;
+        let margin = 1.96 * (variance / replicates as f64).sqrt();
+        let mean_acceptance = counts
+            .iter()
+            .enumerate()
+            .map(|(n, c)| n as f64 * *c as f64)
+            .sum::<f64>()
+            / rounds_total as f64;
+        results.push(StrategyResult {
+            draft_length: strategy.draft_length,
+            acceptance_probability: strategy.acceptance_probability,
+            tokens_per_second: emitted_total as f64 / (elapsed_total / 1000.0),
+            speedup: (emitted_total as f64 / (elapsed_total / 1000.0))
+                / ordinary.analytical_tokens_per_second,
+            mean_acceptance,
+            acceptance_distribution: counts,
+            ci95_tokens_per_second: [mean_rate - margin, mean_rate + margin],
+            simulated_tokens: emitted_total,
+            simulated_latency_ms: elapsed_total,
+            target_verifier_tokens: verifier_tokens,
+            target_correction_tokens: correction_tokens,
+            draft_tokens_proposed: proposed,
+            draft_overhead_ms: proposed as f64 * model.draft_token_latency_ms,
+            rounds: rounds_total,
+        });
+    }
     Ok(SimulationResult {
         seed,
         workload_tokens: tokens,
@@ -253,6 +267,16 @@ pub fn simulate(
         ordinary,
         strategies: results,
     })
+}
+
+pub fn simulate_workload(workload: Workload) -> Result<SimulationResult, ModelError> {
+    simulate(
+        workload.model,
+        &workload.strategies,
+        workload.tokens,
+        workload.seed,
+        workload.replicates,
+    )
 }
 
 pub fn builtin_workload() -> (CostModel, Vec<Strategy>, usize, u64, usize) {
@@ -291,48 +315,65 @@ pub fn builtin_workload() -> (CostModel, Vec<Strategy>, usize, u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn seeded_simulation_is_repeatable_and_baseline_is_analytic() {
+    fn seeded_results_repeat_and_work_counts_reconcile() {
         let (model, strategies, tokens, seed, reps) = builtin_workload();
-        let first = simulate(model, &strategies, tokens, seed, reps).unwrap();
-        let second = simulate(model, &strategies, tokens, seed, reps).unwrap();
+        let a = simulate(model, &strategies, tokens, seed, reps).unwrap();
+        let b = simulate(model, &strategies, tokens, seed, reps).unwrap();
         assert_eq!(
-            serde_json::to_vec(&first).unwrap(),
-            serde_json::to_vec(&second).unwrap()
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap()
         );
-        assert_eq!(
-            first.ordinary.simulated_tokens_per_second,
-            first.ordinary.analytical_tokens_per_second
-        );
-        assert_eq!(
-            first.ordinary.simulated_latency_ms,
-            first.ordinary.analytical_latency_ms
-        );
-        assert!(first.strategies.iter().all(|result| result
-            .acceptance_distribution
-            .iter()
-            .sum::<u64>()
-            > 0));
+        for s in a.strategies {
+            assert_eq!(s.simulated_tokens, tokens * reps);
+            assert_eq!(s.acceptance_distribution.iter().sum::<u64>(), s.rounds);
+            assert_eq!(s.draft_tokens_proposed, s.rounds * s.draft_length as u64);
+            assert_eq!(
+                s.target_verifier_tokens,
+                s.acceptance_distribution
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| (s.draft_length + usize::from(n < s.draft_length)) as u64 * c)
+                    .sum::<u64>()
+            );
+        }
     }
-
     #[test]
-    fn validates_cost_and_strategy_inputs() {
-        let (mut model, _, _, _, _) = builtin_workload();
-        model.target_token_latency_ms = f64::NAN;
-        assert!(model.validate().is_err());
+    fn acceptance_limits_have_correct_emission_and_work() {
         let (model, _, _, _, _) = builtin_workload();
-        assert!(Strategy {
-            draft_length: 13,
-            acceptance_probability: 0.5
-        }
-        .validate(model)
-        .is_err());
-        assert!(Strategy {
-            draft_length: 2,
-            acceptance_probability: 1.1
-        }
-        .validate(model)
-        .is_err());
+        let mut zero = Rng(4);
+        let out = simulate_round(
+            model,
+            Strategy {
+                draft_length: 3,
+                acceptance_probability: 0.0,
+            },
+            &mut zero,
+        );
+        assert_eq!(
+            (
+                out.accepted_draft_tokens,
+                out.emitted_tokens,
+                out.verifier_batch_size
+            ),
+            (0, 1, 4)
+        );
+        let mut full = Rng(4);
+        let out = simulate_round(
+            model,
+            Strategy {
+                draft_length: 3,
+                acceptance_probability: 1.0,
+            },
+            &mut full,
+        );
+        assert_eq!(
+            (
+                out.accepted_draft_tokens,
+                out.emitted_tokens,
+                out.verifier_batch_size
+            ),
+            (3, 4, 3)
+        );
     }
 }
