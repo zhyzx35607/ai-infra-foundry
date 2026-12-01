@@ -1,0 +1,94 @@
+{
+  "alerts": [],
+  "batch_count": 2000,
+  "dimensions": [
+    {
+      "batch_mean": 0.014361652066300825,
+      "batch_variance": 0.9434089379982623,
+      "index": 0,
+      "mean_delta": -0.03410537754268493,
+      "reference_mean": 0.04846702960898575,
+      "reference_variance": 0.9873472287411743,
+      "variance_ratio": 0.9554986437761243
+    },
+    {
+      "batch_mean": -0.0002631473789783351,
+      "batch_variance": 0.9713825101688479,
+      "index": 1,
+      "mean_delta": 0.0006245987793701262,
+      "reference_mean": -0.0008877461583484613,
+      "reference_variance": 1.0488180124123594,
+      "variance_ratio": 0.9261687906509821
+    },
+    {
+      "batch_mean": 0.03179646913004547,
+      "batch_variance": 1.0121599332470006,
+      "index": 2,
+      "mean_delta": 0.005892772277859431,
+      "reference_mean": 0.025903696852186037,
+      "reference_variance": 0.9890208781529789,
+      "variance_ratio": 1.0233959217698327
+    },
+    {
+      "batch_mean": -0.02564938392854562,
+      "batch_variance": 1.0197208028465634,
+      "index": 3,
+      "mean_delta": -0.013434793137427684,
+      "reference_mean": -0.012214590791117936,
+      "reference_variance": 1.0133541194908011,
+      "variance_ratio": 1.0062827823297893
+    },
+    {
+      "batch_mean": -0.017021699903098236,
+      "batch_variance": 0.9716782244867868,
+      "index": 4,
+      "mean_delta": 0.0030281129079063676,
+      "reference_mean": -0.020049812811004604,
+      "reference_variance": 1.0060293727733136,
+      "variance_ratio": 0.9658547262971088
+    },
+    {
+      "batch_mean": -0.00896430134597051,
+      "batch_variance": 1.0365756189150672,
+      "index": 5,
+      "mean_delta": 0.021285913457248465,
+      "reference_mean": -0.030250214803218975,
+      "reference_variance": 1.0025183187977098,
+      "variance_ratio": 1.0339717484246744
+    },
+    {
+      "batch_mean": -0.009643584671598145,
+      "batch_variance": 0.9645433884524016,
+      "index": 6,
+      "mean_delta": -0.010617323673073165,
+      "reference_mean": 0.0009737390014750196,
+      "reference_variance": 1.0214810353532973,
+      "variance_ratio": 0.9442597121921631
+    },
+    {
+      "batch_mean": -0.011781055960441005,
+      "batch_variance": 0.9973607630011954,
+      "index": 7,
+      "mean_delta": -0.008761552214379156,
+      "reference_mean": -0.0030195037460618497,
+      "reference_variance": 1.0202198619531744,
+      "variance_ratio": 0.97759394831993
+    }
+  ],
+  "max_projection_cdf_distance": 0.026000000000000134,
+  "norm": {
+    "batch_mean": 2.7280508246836535,
+    "cdf_distance": 0.02499999999999991,
+    "mean_delta": -0.03160469262706833,
+    "reference_mean": 2.759655517310722
+  },
+  "reference_count": 2000,
+  "schema_version": 1,
+  "status": "ok",
+  "thresholds": {
+    "mean_delta": 0.25,
+    "norm_cdf": 0.2,
+    "projection_cdf": 0.2,
+    "variance_ratio": 2.0
+  }
+}

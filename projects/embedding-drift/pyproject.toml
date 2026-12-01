@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "embedding-drift"
+version = "0.1.0"
+description = "Bounded-memory streaming embedding distribution drift monitor"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+embedding-drift = "embedding_drift.cli:main"
+
+[tool.setuptools]
+packages = ["embedding_drift"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
