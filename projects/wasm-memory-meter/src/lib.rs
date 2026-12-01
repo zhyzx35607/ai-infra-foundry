@@ -1,7 +1,7 @@
 use std::{path::Path, sync::mpsc, time::Duration};
 
 use serde::Serialize;
-use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -215,7 +215,21 @@ pub fn execute(
     store.set_epoch_deadline(1);
     let instance = match linker.instantiate(&mut store, &module) {
         Ok(instance) => instance,
-        Err(error) => return Ok(record_error(error.to_string(), None, 0, Vec::new(), None)),
+        Err(error) => {
+            let consumed_fuel = store.get_fuel().ok().map(|remaining| limits.fuel - remaining);
+            let rejected = store.data().rejected.clone();
+            if let Some(detail) = rejected {
+                return Ok(ExecutionRecord {
+                    termination: Termination::HostCallRejected,
+                    consumed_fuel,
+                    memory_bytes: 0,
+                    output: Vec::new(),
+                    error: Some(detail),
+                });
+            }
+            let trap = error.downcast_ref::<Trap>().copied();
+            return Ok(record_error(error.to_string(), consumed_fuel, 0, Vec::new(), None, trap));
+        }
     };
     let function_void = instance
         .get_typed_func::<(), ()>(&mut store, export_name)
@@ -238,19 +252,19 @@ pub fn execute(
     let result = if let Some(function) = function_void {
         function
             .call(&mut store, ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| (error.to_string(), error.downcast_ref::<Trap>().copied()))
     } else if let Some(function) = function_i32 {
         function
             .call(&mut store, ())
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| (error.to_string(), error.downcast_ref::<Trap>().copied()))
     } else {
         unreachable!("an accepted export signature was checked above")
     };
     let _ = cancel.send(());
     let _ = timer.join();
 
-    let consumed_fuel = store.fuel_consumed();
+    let consumed_fuel = store.get_fuel().ok().map(|remaining| limits.fuel - remaining);
     let memory_bytes = instance
         .get_export(&mut store, "memory")
         .and_then(|export| export.into_memory())
@@ -259,14 +273,17 @@ pub fn execute(
     let output = store.data().output.clone();
     match result {
         Ok(()) => Ok(ExecutionRecord {
-            termination: host_rejection
-                .map_or(Termination::Completed, |_| Termination::HostCallRejected),
+            termination: if host_rejection.is_some() {
+                Termination::HostCallRejected
+            } else {
+                Termination::Completed
+            },
             consumed_fuel,
             memory_bytes,
             output,
             error: host_rejection,
         }),
-        Err(message) => {
+        Err((message, trap)) => {
             let rejected = store.data().rejected.clone();
             Ok(record_error(
                 message,
@@ -274,6 +291,7 @@ pub fn execute(
                 memory_bytes,
                 output,
                 rejected,
+                trap,
             ))
         }
     }
@@ -285,13 +303,21 @@ fn record_error(
     memory_bytes: usize,
     output: Vec<u8>,
     rejected: Option<String>,
+    trap: Option<Trap>,
 ) -> ExecutionRecord {
     let lower = message.to_lowercase();
     let (termination, detail) = if let Some(rejected) = rejected {
         (Termination::HostCallRejected, rejected)
-    } else if lower.contains("fuel") {
+    } else if trap == Some(Trap::OutOfFuel) {
         (Termination::FuelExhausted, message)
-    } else if lower.contains("growth operation limited") || lower.contains("failed to grow memory")
+    } else if trap == Some(Trap::Interrupt) {
+        (Termination::Timeout, message)
+    } else if trap == Some(Trap::MemoryOutOfBounds)
+        || lower.contains("forcing trap when growing memory")
+        || lower.contains("forcing trap when allocating memory")
+        || lower.contains("growth operation limited")
+        || lower.contains("failed to grow memory")
+        || lower.contains("memory minimum size")
     {
         (Termination::MemoryLimit, message)
     } else if lower.contains("epoch") || lower.contains("interrupt") {
