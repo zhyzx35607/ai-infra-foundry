@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schema-compat-engine"
+version = "0.1.0"
+description = "Directional compatibility analysis for bounded JSON Schema"
+requires-python = ">=3.10"
+
+[project.scripts]
+schema-compat = "schema_compat_engine.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
