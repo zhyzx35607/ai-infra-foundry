@@ -1,0 +1,13 @@
+{"op":"start","id":"short-a"}
+{"op":"grow","id":"short-a","tokens":9}
+{"op":"start","id":"short-b"}
+{"op":"grow","id":"short-b","tokens":13}
+{"op":"start","id":"long-a"}
+{"op":"grow","id":"long-a","tokens":37}
+{"op":"share","source":"long-a","id":"branch-a","prefix_tokens":32}
+{"op":"grow","id":"branch-a","tokens":11}
+{"op":"release","id":"short-b"}
+{"op":"start","id":"bursty"}
+{"op":"grow","id":"bursty","tokens":21}
+{"op":"release","id":"long-a"}
+{"op":"release","id":"short-a"}
