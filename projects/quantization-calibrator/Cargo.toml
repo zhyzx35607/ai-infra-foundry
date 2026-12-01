@@ -1,0 +1,16 @@
+[package]
+name = "quantization-calibrator"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded-memory streaming activation calibration and quantization planning"
+license = "MIT"
+
+[lib]
+name = "quantization_calibrator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quantization-calibrator"
+path = "src/main.rs"
+
+[dependencies]
