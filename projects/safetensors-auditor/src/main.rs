@@ -1,4 +1,4 @@
-use safetensors_auditor::{inspect, inspect_shards, AuditError, Diagnostic, Limits, Report};
+use safetensors_auditor::{inspect, AuditError, Diagnostic, Limits, Report};
 use serde::Serialize;
 use std::{
     env, fs,
@@ -19,15 +19,24 @@ struct Summary {
     diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Serialize)]
+struct JsonlRecord<'a> {
+    path: &'a str,
+    report: &'a Option<Report>,
+    diagnostics: &'a [Diagnostic],
+}
+
 fn main() -> ExitCode {
     let mut limits = Limits::default();
     let mut json = false;
+    let mut jsonl = false;
     let mut fail_on = "error".to_owned();
     let mut paths = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--jsonl" => jsonl = true,
             "--checksum" => limits.checksums = true,
             "--max-header-bytes" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(v) => limits.max_header_bytes = v,
@@ -50,7 +59,7 @@ fn main() -> ExitCode {
                 _ => return usage(),
             },
             "-h" | "--help" => {
-                println!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
+                println!("usage: safetensors-auditor [--json|--jsonl] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
                 return ExitCode::SUCCESS;
             }
             _ if arg.starts_with('-') => return usage(),
@@ -67,17 +76,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let shard_result = inspect_shards(&expanded, &limits);
     let mut summary = Summary {
         files: Vec::new(),
         diagnostics: Vec::new(),
     };
-    match shard_result {
-        Ok(shards) => {
-            summary.diagnostics = shards.diagnostics;
-            for shard in shards.shards {
-                let mut diagnostics = shard
-                    .report
+    for path in &expanded {
+        match fs::File::open(path)
+            .map_err(AuditError::from)
+            .and_then(|file| inspect(file, &limits))
+        {
+            Ok(report) => {
+                let diagnostics = report
                     .diagnostics
                     .iter()
                     .map(|d| Diagnostic {
@@ -86,44 +95,18 @@ fn main() -> ExitCode {
                         offset: d.offset,
                         range: d.range,
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
                 summary.files.push(FileResult {
-                    path: shard.path,
-                    report: Some(shard.report),
-                    diagnostics: std::mem::take(&mut diagnostics),
+                    path: path.display().to_string(),
+                    report: Some(report),
+                    diagnostics,
                 });
             }
-        }
-        Err(_) => {
-            for path in expanded {
-                match fs::File::open(&path)
-                    .map_err(AuditError::from)
-                    .and_then(|file| inspect(file, &limits))
-                {
-                    Ok(report) => {
-                        let diagnostics = report
-                            .diagnostics
-                            .iter()
-                            .map(|d| Diagnostic {
-                                code: d.code,
-                                message: d.message.clone(),
-                                offset: d.offset,
-                                range: d.range,
-                            })
-                            .collect();
-                        summary.files.push(FileResult {
-                            path: path.display().to_string(),
-                            report: Some(report),
-                            diagnostics,
-                        });
-                    }
-                    Err(error) => summary.files.push(FileResult {
-                        path: path.display().to_string(),
-                        report: None,
-                        diagnostics: vec![error.0],
-                    }),
-                }
-            }
+            Err(error) => summary.files.push(FileResult {
+                path: path.display().to_string(),
+                report: None,
+                diagnostics: vec![error.0],
+            }),
         }
     }
     let has_integrity_failures = summary
@@ -131,7 +114,25 @@ fn main() -> ExitCode {
         .iter()
         .any(|file| !file.diagnostics.is_empty())
         || !summary.diagnostics.is_empty();
-    if json {
+    if jsonl {
+        for file in &summary.files {
+            println!(
+                "{}",
+                serde_json::to_string(&JsonlRecord {
+                    path: &file.path,
+                    report: &file.report,
+                    diagnostics: &file.diagnostics
+                })
+                .unwrap()
+            );
+        }
+        if !summary.diagnostics.is_empty() {
+            println!(
+                "{}",
+                serde_json::json!({"type":"summary","diagnostics":summary.diagnostics})
+            );
+        }
+    } else if json {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     } else {
         print_summary(&summary);
@@ -202,6 +203,6 @@ fn print_summary(summary: &Summary) {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
+    eprintln!("usage: safetensors-auditor [--json|--jsonl] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
     ExitCode::from(2)
 }
