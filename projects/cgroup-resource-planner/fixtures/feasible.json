@@ -1,1 +1,1 @@
-{"host":{"cpu_cores":8,"memory_bytes":8589934592,"processes":1024},"workloads":[{"id":"api","cpu_cores":2.5,"memory_mib":512,"processes":64}]}
+{"host":{"cpu_millis":8000,"memory_bytes":8589934592,"process_count":1024},"workloads":[{"name":"api","cpu_millis":2500,"memory_bytes":536870912,"processes":64,"cpu_quota":true}]}
