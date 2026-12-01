@@ -126,6 +126,81 @@ pub struct Matrix {
     pub values: Vec<f32>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub values: Vec<i8>,
+}
+
+impl IntMatrix {
+    pub fn new(rows: usize, cols: usize, values: Vec<i8>) -> Result<Self, Error> {
+        if rows.checked_mul(cols) != Some(values.len()) {
+            return Err(Error::ShapeMismatch {
+                expected: rows.saturating_mul(cols),
+                actual: values.len(),
+            });
+        }
+        Ok(Self { rows, cols, values })
+    }
+}
+
+pub fn matmul_i8_reference(a: &IntMatrix, b: &IntMatrix) -> Result<Vec<i32>, Error> {
+    matmul_i8_tiled(a, b, usize::MAX)
+}
+
+pub fn matmul_i8_tiled(a: &IntMatrix, b: &IntMatrix, tile: usize) -> Result<Vec<i32>, Error> {
+    if tile == 0 {
+        return Err(Error::InvalidBlockSize);
+    }
+    if a.cols != b.rows {
+        return Err(Error::DimensionMismatch {
+            left_cols: a.cols,
+            right_rows: b.rows,
+        });
+    }
+    let out_len = a
+        .rows
+        .checked_mul(b.cols)
+        .ok_or(Error::AccumulatorOverflow)?;
+    if a.rows.checked_mul(a.cols) != Some(a.values.len()) {
+        return Err(Error::ShapeMismatch {
+            expected: a.rows.saturating_mul(a.cols),
+            actual: a.values.len(),
+        });
+    }
+    if b.rows.checked_mul(b.cols) != Some(b.values.len()) {
+        return Err(Error::ShapeMismatch {
+            expected: b.rows.saturating_mul(b.cols),
+            actual: b.values.len(),
+        });
+    }
+    // Bound the largest possible signed-byte dot product before entering the kernel.
+    if a.cols > i32::MAX as usize / (128 * 128) {
+        return Err(Error::AccumulatorOverflow);
+    }
+    let mut out = vec![0_i32; out_len];
+    let step = tile.min(a.rows.max(a.cols).max(b.cols).max(1));
+    for ii in (0..a.rows).step_by(step) {
+        for kk in (0..a.cols).step_by(step) {
+            for jj in (0..b.cols).step_by(step) {
+                for i in ii..(ii + step).min(a.rows) {
+                    for k in kk..(kk + step).min(a.cols) {
+                        let av = i32::from(a.values[i * a.cols + k]);
+                        for j in jj..(jj + step).min(b.cols) {
+                            let idx = i * b.cols + j;
+                            out[idx] = out[idx]
+                                .checked_add(av * i32::from(b.values[k * b.cols + j]))
+                                .ok_or(Error::AccumulatorOverflow)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Matrix {
     pub fn new(rows: usize, cols: usize, values: Vec<f32>) -> Result<Self, Error> {
         if rows.checked_mul(cols) != Some(values.len()) {
@@ -309,5 +384,20 @@ mod tests {
             matmul_blocked(&q, &q, 0),
             Err(Error::InvalidBlockSize)
         ));
+    }
+
+    #[test]
+    fn integer_kernels_match_for_non_square_shapes() {
+        let a = IntMatrix::new(
+            3,
+            5,
+            vec![1, -2, 3, 4, -5, 6, 7, -8, 9, 10, 11, 12, -13, 14, 15],
+        )
+        .unwrap();
+        let b = IntMatrix::new(5, 2, vec![2, 1, -3, 4, 5, -6, 7, 8, -9, 10]).unwrap();
+        assert_eq!(
+            matmul_i8_reference(&a, &b).unwrap(),
+            matmul_i8_tiled(&a, &b, 2).unwrap()
+        );
     }
 }

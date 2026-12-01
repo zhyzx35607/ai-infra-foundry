@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n = arg(&args, "--n", 128);
     let block = arg(&args, "--block", 32);
     let seed = arg(&args, "--seed", 1) as u64;
+    let repeats = arg(&args, "--repeat", 1).max(1);
     if block == 0 || m.checked_mul(k).is_none() || k.checked_mul(n).is_none() {
         usage();
     }
@@ -36,16 +37,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let av: Vec<f32> = (0..m * k).map(|_| gen()).collect();
     let bv: Vec<f32> = (0..k * n).map(|_| gen()).collect();
+    let checksum = av
+        .iter()
+        .chain(&bv)
+        .fold(0xcbf29ce484222325_u64, |hash, value| {
+            (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3)
+        });
     let a = quantize_per_row(&av, m, k)?;
     let b = quantize_per_tensor(&bv, k, n)?;
     let af = Matrix::new(m, k, av)?;
     let bf = Matrix::new(k, n, bv)?;
     let reference = matmul_f32(&af, &bf)?;
     let start = Instant::now();
-    let actual = matmul_blocked(&a, &b, block)?;
-    let elapsed = start.elapsed().as_secs_f64();
+    let mut actual = matmul_blocked(&a, &b, block)?;
+    for _ in 1..repeats {
+        actual = matmul_blocked(&a, &b, block)?;
+    }
+    let elapsed = start.elapsed().as_secs_f64() / repeats as f64;
     let err = profile_error(&actual, &reference)?;
     let ops = 2.0 * m as f64 * k as f64 * n as f64;
-    println!("{{\"m\":{m},\"k\":{k},\"n\":{n},\"seed\":{seed},\"block\":{block},\"elapsed_seconds\":{elapsed:.9},\"throughput_gops\":{},\"max_absolute_error\":{},\"mean_squared_error\":{},\"mean_relative_error\":{}}}", ops/elapsed/1e9, err.max_absolute_error, err.mean_squared_error, err.mean_relative_error);
+    println!("{{\"m\":{m},\"k\":{k},\"n\":{n},\"seed\":{seed},\"block\":{block},\"kernel\":\"blocked_quantized\",\"repeat\":{repeats},\"input_checksum\":\"{checksum:016x}\",\"elapsed_seconds\":{elapsed:.9},\"throughput_gops\":{},\"max_absolute_error\":{},\"mean_squared_error\":{},\"mean_relative_error\":{}}}", ops/elapsed/1e9, err.max_absolute_error, err.mean_squared_error, err.mean_relative_error);
     Ok(())
 }
