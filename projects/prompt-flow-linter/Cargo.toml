@@ -1,0 +1,13 @@
+[package]
+name = "prompt-flow-linter"
+version = "0.1.0"
+edition = "2021"
+description = "Static taint and trust-boundary analysis for declarative prompt flows"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "prompt-flow-linter"
+path = "src/main.rs"

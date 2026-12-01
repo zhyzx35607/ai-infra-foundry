@@ -1,0 +1,5 @@
+{
+  "sources": {"request": {"line": 2}},
+  "variables": {"copied": {"template": "value={{request}}"}},
+  "messages": [{"role": "system", "line": 12, "content": {"template": "{{copied}}"}}]
+}

@@ -1,0 +1,4 @@
+{
+  "sources": {"question": {"line": 2}},
+  "messages": [{"role": "user", "line": 8, "content": {"template": "{{question}}"}}]
+}

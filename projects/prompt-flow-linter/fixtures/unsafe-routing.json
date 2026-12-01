@@ -1,0 +1,4 @@
+{
+  "sources": {"destination": {"line": 3}},
+  "tools": [{"name": "dispatch", "line": 24, "arguments": {"route": {"template": "{{destination}}"}}}]
+}

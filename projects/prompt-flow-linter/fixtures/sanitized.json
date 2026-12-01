@@ -1,0 +1,5 @@
+{
+  "sources": {"request": {"line": 2}},
+  "variables": {"quoted": {"sanitize": "quote", "input": {"template": "{{request}}"}}},
+  "messages": [{"role": "developer", "line": 10, "content": {"var": "quoted"}}]
+}
