@@ -1,0 +1,9 @@
+[package]
+name = "int8-matmul-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Symmetric int8 quantization and blocked matrix multiplication laboratory"
+license = "MIT"
+
+[dependencies]
+
