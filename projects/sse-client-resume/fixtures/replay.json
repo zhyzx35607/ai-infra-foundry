@@ -1,0 +1,6 @@
+{
+  "fixtures": [
+    {"gap": {"requested": "expired", "earliest": "1"}},
+    {"chunks": ["id: 2\r", "\ndata: fir", "st\ndata: line\n", "\nevent: update\nid: 2\ndata: duplicate\n\n", "retry: 5\n\nid: 3\ndata: recovered\n\n"]}
+  ]
+}
