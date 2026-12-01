@@ -1,0 +1,9 @@
+{
+  "model": {"layers": 32, "query_heads": 32, "kv_heads": 32, "head_dim": 128},
+  "dtype": "fp16", "quantization": "none", "page_tokens": 16,
+  "scale_bytes_per_group": 4, "quant_group_elements": 128,
+  "metadata_bytes_per_page": 0,
+  "parallelism": {"tensor_parallel": 1, "pipeline_parallel": 1},
+  "memory_budget_bytes": 17179869184, "reserved_memory_bytes": 2147483648,
+  "fragmentation_fraction": {"numerator": 1, "denominator": 20}, "sequence_tokens": 4096
+}

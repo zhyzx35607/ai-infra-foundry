@@ -1,0 +1,8 @@
+use clap::{Parser, Subcommand};
+use kv_cache_layout_planner::{estimate, Config, Quantization};
+use std::{path::PathBuf, str::FromStr};
+#[derive(Parser)] #[command(name="kv-cache-layout-planner",about="Estimate quantized KV-cache memory and sequence capacity")]
+struct Cli { #[command(subcommand)] command:Command }
+#[derive(Subcommand)] enum Command { Plan{#[arg(long)] input:Option<PathBuf>}, Sweep{#[arg(long)] input:Option<PathBuf>,#[arg(long,value_delimiter=',')] page_tokens:Vec<u64>,#[arg(long,value_delimiter=',')] quantizations:Vec<String>} }
+fn read(path:Option<PathBuf>)->Result<Config,Box<dyn std::error::Error>>{let bytes=if let Some(p)=path{std::fs::read(p)?}else{use std::io::Read;let mut b=Vec::new();std::io::stdin().read_to_end(&mut b)?;b};Ok(serde_json::from_slice(&bytes)?)}
+fn main()->Result<(),Box<dyn std::error::Error>>{let cli=Cli::parse();let (path,sweep)=match cli.command{Command::Plan{input}=>(input,None),Command::Sweep{input,page_tokens,quantizations}=>(input,Some((page_tokens,quantizations)))};let mut c=read(path)?;let output=if let Some((pages,quants))=sweep{let pages=if pages.is_empty(){vec![c.page_tokens]}else{pages};let quants=if quants.is_empty(){vec![c.quantization]}else{quants.iter().map(|s|Quantization::from_str(s)).collect::<Result<Vec<_>,_>>()?};let mut rows=Vec::new();for page in pages{for quant in &quants{c.page_tokens=page;c.quantization = *quant;rows.push(serde_json::json!({"page_tokens":page,"quantization":quant,"estimate":estimate(&c)?}));}}serde_json::Value::Array(rows)}else{serde_json::to_value(estimate(&c)?)?};println!("{}",serde_json::to_string_pretty(&output)?);Ok(())}
