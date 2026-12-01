@@ -95,7 +95,7 @@ pub struct Decision {
     pub excluded: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     Snapshot { snapshot: Snapshot },

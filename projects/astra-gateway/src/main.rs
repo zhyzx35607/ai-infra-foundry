@@ -94,10 +94,15 @@ struct Circuit {
     failures: u32,
     opened: Option<Instant>,
 }
+#[derive(Default)]
+struct ResponseCache {
+    entries: HashMap<String, (Bytes, String)>,
+    order: VecDeque<String>,
+}
 struct GatewayState {
     cfg: Config,
     client: Client<HttpConnector, Body>,
-    cache: Mutex<(HashMap<String, (Bytes, String)>, VecDeque<String>)>,
+    cache: Mutex<ResponseCache>,
     buckets: Mutex<HashMap<String, Bucket>>,
     circuits: Mutex<HashMap<String, Circuit>>,
     metrics: Mutex<Metrics>,
@@ -107,7 +112,7 @@ impl GatewayState {
         Self {
             cfg,
             client: Client::builder(TokioExecutor::new()).build_http(),
-            cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            cache: Mutex::new(ResponseCache::default()),
             buckets: Mutex::new(HashMap::new()),
             circuits: Mutex::new(HashMap::new()),
             metrics: Mutex::new(Metrics::default()),
@@ -287,7 +292,8 @@ async fn proxy(
         None
     };
     if let Some(key) = &cache_key {
-        if let Some((cached, content_type)) = state.cache.lock().unwrap().0.get(key).cloned() {
+        if let Some((cached, content_type)) = state.cache.lock().unwrap().entries.get(key).cloned()
+        {
             state.metrics.lock().unwrap().cache_hits += 1;
             return response(StatusCode::OK, cached, &content_type);
         }
@@ -372,7 +378,6 @@ async fn proxy(
                                 }),
                             )
                         } else {
-                            let protocol = protocol;
                             Box::pin(stream::unfold(
                                 (upstream_stream, Vec::<u8>::new(), false),
                                 move |(mut upstream, mut pending, done)| async move {
@@ -437,13 +442,13 @@ async fn proxy(
                         Bytes::new()
                     }
                 };
-                if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-                    if attempt < state.cfg.max_retries {
-                        state.metrics.lock().unwrap().retries += 1;
-                        mark_failure(&state, &upstream.name);
-                        retry_delay(attempt).await;
-                        continue;
-                    }
+                if (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+                    && attempt < state.cfg.max_retries
+                {
+                    state.metrics.lock().unwrap().retries += 1;
+                    mark_failure(&state, &upstream.name);
+                    retry_delay(attempt).await;
+                    continue;
                 }
                 {
                     let mut circuits = state.circuits.lock().unwrap();
@@ -473,12 +478,12 @@ async fn proxy(
                     if let Some(key) = cache_key {
                         let mut cache = state.cache.lock().unwrap();
                         cache
-                            .0
+                            .entries
                             .insert(key.clone(), (result_bytes.clone(), content_type.clone()));
-                        cache.1.push_back(key);
-                        while cache.0.len() > state.cfg.cache_capacity {
-                            if let Some(old) = cache.1.pop_front() {
-                                cache.0.remove(&old);
+                        cache.order.push_back(key);
+                        while cache.entries.len() > state.cfg.cache_capacity {
+                            if let Some(old) = cache.order.pop_front() {
+                                cache.entries.remove(&old);
                             }
                         }
                     }
