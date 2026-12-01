@@ -1,0 +1,10 @@
+[package]
+name = "lora-composer"
+version = "0.1.0"
+edition = "2021"
+description = "Metadata-driven LoRA compatibility and composition planner"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
