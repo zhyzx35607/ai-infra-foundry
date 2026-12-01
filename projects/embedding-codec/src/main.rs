@@ -1,4 +1,4 @@
-use embedding_codec::{Codec, QuantizerKind};
+use embedding_codec::Codec;
 use std::env;
 use std::fs;
 use std::time::Instant;
@@ -156,7 +156,7 @@ fn benchmark(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut recall_sum = 0.0;
     for query_index in 0..count {
         let exact = ranked(&vectors, &vectors[query_index], query_index, k);
-        let approx = ranked(&decoded, &decoded[query_index], query_index, k);
+        let approx = ranked(&decoded, &vectors[query_index], query_index, k);
         let overlap = exact.iter().filter(|i| approx.contains(i)).count();
         recall_sum += overlap as f64 / k as f64;
     }
@@ -205,12 +205,4 @@ fn ranked(vectors: &[Vec<f32>], query: &[f32], exclude: usize, k: usize) -> Vec<
         .collect();
     scores.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     scores.into_iter().take(k).map(|(_, i)| i).collect()
-}
-
-#[allow(dead_code)]
-fn kind_name(kind: QuantizerKind) -> &'static str {
-    match kind {
-        QuantizerKind::Scalar => "scalar",
-        QuantizerKind::Product => "pq",
-    }
 }

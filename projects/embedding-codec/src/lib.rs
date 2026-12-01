@@ -214,6 +214,9 @@ impl Codec {
                 "metadata length disagrees with configuration",
             ));
         }
+        if metadata_len > MAX_DIMENSION.saturating_mul(256) {
+            return Err(Error::InvalidDimension);
+        }
         let metadata_bytes = metadata_len.checked_mul(4).ok_or(Error::InvalidDimension)?;
         if frame.len() != HEADER_BYTES + metadata_bytes + 4 {
             return Err(Error::LengthMismatch);
@@ -260,7 +263,10 @@ impl Codec {
                     let q = if high == low {
                         0
                     } else {
-                        (((x - low) / (high - low) * 255.0).round()).clamp(0.0, 255.0) as u8
+                        ((((f64::from(x) - f64::from(low)) / (f64::from(high) - f64::from(low)))
+                            * 255.0)
+                            .round())
+                        .clamp(0.0, 255.0) as u8
                     };
                     payload.push(q);
                 }
@@ -303,7 +309,9 @@ impl Codec {
                     vector.push(if high == low {
                         low
                     } else {
-                        low + (f32::from(q) / 255.0) * (high - low)
+                        (f64::from(low)
+                            + (f64::from(q) / 255.0) * (f64::from(high) - f64::from(low)))
+                            as f32
                     });
                 }
             }
@@ -425,6 +433,9 @@ impl Codec {
             return Err(Error::InvalidFrame(
                 "metadata length disagrees with configuration",
             ));
+        }
+        if metadata_len > MAX_DIMENSION.saturating_mul(256) {
+            return Err(Error::InvalidDimension);
         }
         let metadata_bytes = metadata_len.checked_mul(4).ok_or(Error::InvalidDimension)?;
         let payload_len = match kind {
