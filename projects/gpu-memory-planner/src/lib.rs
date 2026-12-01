@@ -1,143 +1,159 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const MIB: u128 = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Precision { Fp32, Bf16, Fp16, Int8, Int4 }
-
-impl Precision {
-    fn bytes(self) -> u128 {
-        match self { Self::Fp32 => 4, Self::Bf16 | Self::Fp16 => 2, Self::Int8 => 1, Self::Int4 => 1 }
-    }
-    fn bits(self) -> u128 { if matches!(self, Self::Int4) { 4 } else { self.bytes() * 8 } }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Model { pub parameters: u128, pub layers: u64, pub hidden_size: u64, pub kv_heads: u64, pub head_dim: u64 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Device { pub name: String, pub memory_mib: u64 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Workload {
-    pub batch_size: u64,
-    pub prompt_tokens: u64,
-    pub generation_tokens: u64,
-    pub activation_factor: u64,
-    pub utilization: f64,
+    pub capacity_bytes: u64,
+    pub operations: Vec<Operation>,
+    pub tensors: Vec<Tensor>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Scenario { pub model: Model, pub precision: Precision, pub devices: Vec<Device>, pub workload: Workload }
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DevicePlan {
-    pub name: String,
-    pub capacity_bytes: u128,
-    pub usable_bytes: u128,
-    pub model_bytes: u128,
-    pub activation_bytes: u128,
-    pub kv_bytes: u128,
-    pub total_bytes: u128,
-    pub kv_capacity_sequences: u128,
-    pub fits: bool,
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Operation {
+    pub id: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Diagnostic { pub device: String, pub overflow_bytes: u128, pub largest_contributor: String }
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Plan { pub schema_version: u32, pub feasible: bool, pub model_bytes: u128, pub activation_bytes_per_device: u128, pub kv_bytes_per_sequence: u128, pub devices: Vec<DevicePlan>, pub diagnostic: Option<Diagnostic> }
-
-fn mul(values: &[u128]) -> Result<u128, String> {
-    values.iter().try_fold(1u128, |acc, n| acc.checked_mul(*n).ok_or_else(|| "memory accounting overflow".to_string()))
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Tensor {
+    pub id: String,
+    pub bytes: u64,
+    #[serde(default = "default_alignment")]
+    pub alignment: u64,
+    pub produced_by: String,
+    #[serde(default)]
+    pub consumed_by: Vec<String>,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub may_alias: Vec<String>,
 }
 
-impl Scenario {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.model.parameters == 0 || self.model.layers == 0 || self.model.hidden_size == 0 || self.model.kv_heads == 0 || self.model.head_dim == 0 { return Err("model dimensions and parameter count must be positive".into()); }
-        if self.devices.is_empty() || self.devices.iter().any(|d| d.name.trim().is_empty() || d.memory_mib == 0) { return Err("at least one named device with positive memory is required".into()); }
-        if self.devices.iter().map(|d| &d.name).collect::<std::collections::BTreeSet<_>>().len() != self.devices.len() { return Err("device names must be unique".into()); }
-        let w = &self.workload;
-        if w.batch_size == 0 || w.prompt_tokens == 0 || w.activation_factor == 0 { return Err("batch size, prompt tokens, and activation factor must be positive".into()); }
-        if !w.utilization.is_finite() || !(0.0..=1.0).contains(&w.utilization) || w.utilization == 0.0 { return Err("utilization must be greater than zero and at most one".into()); }
-        Ok(())
-    }
+fn default_alignment() -> u64 { 1 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveInterval { pub tensor: String, pub start: usize, pub end: usize }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BufferPlacement { pub tensor: String, pub offset: u64, pub bytes: u64, pub alignment: u64, pub start: usize, pub end: usize, pub aliases: Option<String> }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Plan {
+    pub schema_version: u32,
+    pub feasible: bool,
+    pub capacity_bytes: u64,
+    pub peak_allocation_bytes: u64,
+    pub fragmentation_bytes: u64,
+    pub intervals: Vec<LiveInterval>,
+    pub placements: Vec<BufferPlacement>,
+    pub infeasibility_causes: Vec<String>,
+}
+
+impl Workload {
     pub fn plan(&self) -> Result<Plan, String> {
-        self.validate()?;
-        let model_bytes = mul(&[self.model.parameters, self.precision.bits()])?.div_ceil(8);
-        let device_count = self.devices.len() as u128;
-        let model_shard = model_bytes.div_ceil(device_count);
-        let activation = mul(&[self.workload.batch_size as u128, self.workload.prompt_tokens as u128, self.model.hidden_size as u128, self.model.layers as u128, self.workload.activation_factor as u128, self.precision.bytes()])?;
-        let sequence_tokens = (self.workload.prompt_tokens as u128).checked_add(self.workload.generation_tokens as u128).ok_or("token count overflow")?;
-        let kv_per_sequence = mul(&[2, self.model.layers as u128, self.model.kv_heads as u128, self.model.head_dim as u128, sequence_tokens, self.precision.bytes()])?;
-        let kv_total = mul(&[kv_per_sequence, self.workload.batch_size as u128])?;
-        let kv_shard = kv_total.div_ceil(device_count);
-        let mut devices = Vec::with_capacity(self.devices.len());
-        for device in &self.devices {
-            let capacity = device.memory_mib as u128 * MIB;
-            let usable = (capacity as f64 * self.workload.utilization).floor() as u128;
-            let total = model_shard.checked_add(activation).and_then(|v| v.checked_add(kv_shard)).ok_or("memory accounting overflow")?;
-            let remaining = usable.saturating_sub(model_shard.saturating_add(activation));
-            let kv_capacity_sequences = remaining.saturating_mul(device_count).checked_div(kv_per_sequence).unwrap_or(0);
-            devices.push(DevicePlan { name: device.name.clone(), capacity_bytes: capacity, usable_bytes: usable, model_bytes: model_shard, activation_bytes: activation, kv_bytes: kv_shard, total_bytes: total, kv_capacity_sequences, fits: total <= usable });
+        let mut op_index = BTreeMap::new();
+        for (i, op) in self.operations.iter().enumerate() {
+            if op.id.is_empty() || op_index.insert(op.id.as_str(), i).is_some() { return Err("operation IDs must be nonempty and unique".into()); }
         }
-        let limiting = devices.iter().enumerate().filter(|(_, d)| !d.fits).max_by_key(|(index, d)| (d.total_bytes.saturating_sub(d.usable_bytes), std::cmp::Reverse(*index))).map(|(_, d)| d);
-        let diagnostic = limiting.map(|d| {
-            let overflow = d.total_bytes - d.usable_bytes;
-            let contributors = [("model_weights", d.model_bytes), ("activations", d.activation_bytes), ("kv_cache", d.kv_bytes)];
-            let largest_contributor = contributors.into_iter().max_by_key(|(_, bytes)| *bytes).map(|(name, _)| name.to_string()).unwrap_or_default();
-            Diagnostic { device: d.name.clone(), overflow_bytes: overflow, largest_contributor }
-        });
-        Ok(Plan { schema_version: 1, feasible: diagnostic.is_none(), model_bytes, activation_bytes_per_device: activation, kv_bytes_per_sequence: kv_per_sequence, devices, diagnostic })
-    }
-
-    pub fn sweep(&self, field: &str, values: &[u64]) -> Result<Vec<SweepResult>, String> {
-        if values.is_empty() { return Err("sweep values cannot be empty".into()); }
-        let mut results = Vec::with_capacity(values.len());
-        for value in values {
-            let mut scenario = self.clone();
-            match field { "batch_size" => scenario.workload.batch_size = *value, "prompt_tokens" => scenario.workload.prompt_tokens = *value, "generation_tokens" => scenario.workload.generation_tokens = *value, _ => return Err(format!("unsupported sweep field: {field}")) }
-            results.push(SweepResult { value: *value, plan: scenario.plan()? });
+        if self.operations.is_empty() { return Err("at least one operation is required".into()); }
+        let mut indegree = vec![0usize; self.operations.len()];
+        let mut outgoing = vec![Vec::new(); self.operations.len()];
+        for (i, op) in self.operations.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            for dep in &op.depends_on {
+                let d = *op_index.get(dep.as_str()).ok_or_else(|| format!("operation {} depends on unknown operation {dep}", op.id))?;
+                if d == i || !seen.insert(d) { return Err(format!("invalid duplicate or self dependency on operation {}", op.id)); }
+                indegree[i] += 1;
+                outgoing[d].push(i);
+            }
         }
-        Ok(results)
+        let mut order = Vec::with_capacity(self.operations.len());
+        let mut ready = BTreeSet::new();
+        for (i, degree) in indegree.iter().enumerate() { if *degree == 0 { ready.insert((self.operations[i].id.as_str(), i)); } }
+        while let Some(&(name, i)) = ready.iter().next() {
+            ready.remove(&(name, i)); order.push(i);
+            for &next in &outgoing[i] { indegree[next] -= 1; if indegree[next] == 0 { ready.insert((self.operations[next].id.as_str(), next)); } }
+        }
+        if order.len() != self.operations.len() { return Err("operation dependencies contain a cycle".into()); }
+        let positions = order.iter().enumerate().map(|(pos, &i)| (self.operations[i].id.as_str(), pos)).collect::<BTreeMap<_, _>>();
+        let mut tensor_index = BTreeMap::new();
+        for (i, tensor) in self.tensors.iter().enumerate() {
+            if tensor.id.is_empty() || tensor_index.insert(tensor.id.as_str(), i).is_some() { return Err("tensor IDs must be nonempty and unique".into()); }
+            if tensor.bytes == 0 || tensor.alignment == 0 || !tensor.alignment.is_power_of_two() { return Err(format!("tensor {} requires positive size and power-of-two alignment", tensor.id)); }
+            if !positions.contains_key(tensor.produced_by.as_str()) { return Err(format!("tensor {} has unknown producer {}", tensor.id, tensor.produced_by)); }
+            for user in &tensor.consumed_by { if !positions.contains_key(user.as_str()) { return Err(format!("tensor {} has unknown consumer {user}", tensor.id)); } }
+        }
+        let mut intervals = Vec::with_capacity(self.tensors.len());
+        for tensor in &self.tensors {
+            let start = positions[tensor.produced_by.as_str()];
+            let mut end = tensor.consumed_by.iter().map(|id| positions[id.as_str()]).max().unwrap_or(start);
+            if tensor.persistent { end = self.operations.len(); }
+            if tensor.consumed_by.iter().any(|id| positions[id.as_str()] < start) { return Err(format!("tensor {} is consumed before it is produced", tensor.id)); }
+            intervals.push(LiveInterval { tensor: tensor.id.clone(), start, end });
+        }
+        intervals.sort_by(|a, b| (a.start, a.tensor.as_str()).cmp(&(b.start, b.tensor.as_str())));
+        let mut placements: Vec<BufferPlacement> = Vec::new();
+        let mut causes = Vec::new();
+        let mut maximum = 0u64;
+        for interval in &intervals {
+            let tensor = &self.tensors[tensor_index[interval.tensor.as_str()]];
+            let aliases = tensor.may_alias.iter().find(|candidate| {
+                if let Some(other) = placements.iter().find(|p| p.tensor == **candidate) {
+                    let other_tensor = &self.tensors[tensor_index[other.tensor.as_str()]];
+                    other.bytes >= tensor.bytes && other.offset % tensor.alignment == 0 && other.start <= interval.start && interval.end <= other.end && other_tensor.may_alias.iter().any(|a| a == &tensor.id)
+                } else { false }
+            }).cloned();
+            let (offset, reused_alias) = if let Some(alias) = aliases {
+                (placements.iter().find(|p| p.tensor == alias).expect("validated alias placement").offset, Some(alias))
+            } else {
+                let mut candidates = vec![0u64];
+                for p in &placements { candidates.push(p.offset.checked_add(p.bytes).ok_or("placement address overflow")?); }
+                candidates.sort_unstable(); candidates.dedup();
+                let mut selected = None;
+                for candidate in candidates {
+                    let aligned = align_up(candidate, tensor.alignment).ok_or_else(|| format!("offset overflow for tensor {}", tensor.id))?;
+                    let finish = aligned.checked_add(tensor.bytes).ok_or_else(|| format!("allocation overflow for tensor {}", tensor.id))?;
+                    let conflict = placements.iter().any(|p| aligned < p.offset.saturating_add(p.bytes) && p.offset < finish && interval.start <= p.end && p.start <= interval.end && interval.start != p.end);
+                    if !conflict { selected = Some(aligned); break; }
+                }
+                let selected = selected.ok_or_else(|| format!("unable to place tensor {}", tensor.id))?;
+                (selected, None)
+            };
+            let finish = offset.checked_add(tensor.bytes).ok_or_else(|| format!("allocation overflow for tensor {}", tensor.id))?;
+            maximum = maximum.max(finish);
+            if finish > self.capacity_bytes { causes.push(format!("tensor {} ends at byte {}, beyond capacity {}", tensor.id, finish, self.capacity_bytes)); }
+            placements.push(BufferPlacement { tensor: tensor.id.clone(), offset, bytes: tensor.bytes, alignment: tensor.alignment, start: interval.start, end: interval.end, aliases: reused_alias });
+        }
+        let mut peak = 0u64;
+        for point in 0..self.operations.len() {
+            let mut live = 0u64;
+            for p in &placements { if p.start <= point && point <= p.end && p.end != point { live = live.saturating_add(p.bytes); } }
+            peak = peak.max(live);
+        }
+        let address_space = placements.iter().filter(|p| p.aliases.is_none()).map(|p| p.offset.saturating_add(p.bytes)).max().unwrap_or(0);
+        let fragmentation = address_space.saturating_sub(peak);
+        Ok(Plan { schema_version: 1, feasible: causes.is_empty(), capacity_bytes: self.capacity_bytes, peak_allocation_bytes: peak, fragmentation_bytes: fragmentation, intervals, placements, infeasibility_causes: causes })
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SweepResult { pub value: u64, pub plan: Plan }
+fn align_up(value: u64, alignment: u64) -> Option<u64> { value.checked_add(alignment - 1).map(|v| v & !(alignment - 1)) }
 
-pub fn parse_sweep_values(input: &str) -> Result<Vec<u64>, String> {
-    if input.contains(':') {
-        let parts = input.split(':').collect::<Vec<_>>();
-        if parts.len() != 3 { return Err("range must be start:step:end".into()); }
-        let start: u64 = parts[0].parse().map_err(|_| "invalid range start")?;
-        let step: u64 = parts[1].parse().map_err(|_| "invalid range step")?;
-        let end: u64 = parts[2].parse().map_err(|_| "invalid range end")?;
-        if step == 0 || start > end { return Err("range requires positive step and start <= end".into()); }
-        let mut values = Vec::new(); let mut current = start;
-        while current <= end { values.push(current); match current.checked_add(step) { Some(next) => current = next, None => break } }
-        Ok(values)
-    } else {
-        input.split(',').map(|part| part.parse::<u64>().map_err(|_| "invalid sweep value".to_string())).collect()
-    }
-}
-
-pub fn output_sweep(field: &str, results: &[SweepResult]) -> Result<serde_json::Value, String> {
-    let mut out = BTreeMap::new();
-    out.insert("schema_version", serde_json::json!(1));
-    out.insert("sweep_field", serde_json::json!(field));
-    out.insert("results", serde_json::to_value(results).map_err(|e| e.to_string())?);
-    serde_json::to_value(out).map_err(|e| e.to_string())
+pub fn sweep(workload: &Workload, capacities: &[u64]) -> Result<Vec<Plan>, String> {
+    if capacities.is_empty() { return Err("capacity sweep cannot be empty".into()); }
+    capacities.iter().map(|capacity| { let mut copy = workload.clone(); copy.capacity_bytes = *capacity; copy.plan() }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sample() -> Scenario { Scenario { model: Model { parameters: 1_000_000, layers: 2, hidden_size: 128, kv_heads: 4, head_dim: 32 }, precision: Precision::Fp16, devices: vec![Device { name: "a".into(), memory_mib: 64 }, Device { name: "b".into(), memory_mib: 64 }], workload: Workload { batch_size: 1, prompt_tokens: 16, generation_tokens: 16, activation_factor: 2, utilization: 0.9 } } }
-    #[test] fn accounting_and_boundary_are_consistent() { let mut s = sample(); let p = s.plan().unwrap(); assert_eq!(p.model_bytes, 2_000_000); assert_eq!(p.devices[0].model_bytes, 1_000_000); assert!(p.feasible); assert_eq!(p.devices[0].total_bytes, p.devices[1].total_bytes); s.devices.iter_mut().for_each(|d| d.memory_mib = 1); let p = s.plan().unwrap(); assert!(!p.feasible); assert_eq!(p.diagnostic.unwrap().device, "a"); }
-    #[test] fn sweeps_are_ordered_and_repeatable() { let s = sample(); let values = parse_sweep_values("1:2:5").unwrap(); assert_eq!(values, vec![1,3,5]); let a = serde_json::to_string(&s.sweep("batch_size", &values).unwrap()).unwrap(); let b = serde_json::to_string(&s.sweep("batch_size", &values).unwrap()).unwrap(); assert_eq!(a,b); }
+    fn sample(capacity_bytes: u64) -> Workload {
+        Workload { capacity_bytes, operations: vec![Operation { id: "a".into(), depends_on: vec![] }, Operation { id: "b".into(), depends_on: vec!["a".into()] }, Operation { id: "c".into(), depends_on: vec!["b".into()] }], tensors: vec![Tensor { id: "x".into(), bytes: 100, alignment: 64, produced_by: "a".into(), consumed_by: vec!["b".into()], persistent: false, may_alias: vec![] }, Tensor { id: "y".into(), bytes: 200, alignment: 128, produced_by: "b".into(), consumed_by: vec!["c".into()], persistent: false, may_alias: vec![] }] }
+    }
+    #[test]
+    fn reuses_storage_after_lifetime_and_honors_alignment() { let plan = sample(1024).plan().unwrap(); assert!(plan.feasible); assert_eq!(plan.placements[0].offset, 0); assert_eq!(plan.placements[1].offset, 0); assert_eq!(plan.placements[1].offset % 128, 0); assert_eq!(plan.peak_allocation_bytes, 200); }
+    #[test]
+    fn rejects_capacity_and_output_is_deterministic() { let workload = sample(150); let a = workload.plan().unwrap(); let b = workload.plan().unwrap(); assert!(!a.feasible); assert!(!a.infeasibility_causes.is_empty()); assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap()); }
+    #[test]
+    fn rejects_dependency_cycles() { let mut workload = sample(1024); workload.operations[0].depends_on.push("c".into()); assert!(workload.plan().unwrap_err().contains("cycle")); }
 }

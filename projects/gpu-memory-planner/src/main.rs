@@ -1,21 +1,22 @@
-use gpu_memory_planner::{output_sweep, parse_sweep_values, Scenario};
-use std::{env, fs, io::{self, Read}};
+use gpu_memory_planner::{sweep, Workload};
+use std::io::{self, BufRead};
 
 fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1);
-    let mut input = None;
-    let mut sweep: Option<(String, String)> = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--input" => input = Some(args.next().ok_or("--input requires a path")?),
-            "--sweep" => { let field = args.next().ok_or("--sweep requires a field")?; let values = args.next().ok_or("--sweep requires values")?; sweep = Some((field, values)); },
-            _ => return Err(format!("unknown argument: {arg}")),
-        }
+    let stdin = io::stdin();
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    for (line_number, line) in stdin.lock().lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() { continue; }
+        let request: serde_json::Value = serde_json::from_str(&line).map_err(|error| format!("line {}: {error}", line_number + 1))?;
+        let workload: Workload = serde_json::from_value(request.get("workload").cloned().unwrap_or(request.clone())).map_err(|error| format!("line {}: {error}", line_number + 1))?;
+        let result = if let Some(values) = request.get("capacity_sweep") {
+            let values: Vec<u64> = serde_json::from_value(values.clone()).map_err(|error| format!("line {} capacity_sweep: {error}", line_number + 1))?;
+            serde_json::json!({"schema_version": 1, "capacity_sweep": values, "plans": sweep(&workload, &values)?})
+        } else { serde_json::to_value(workload.plan()?).map_err(|error| error.to_string())? };
+        serde_json::to_writer(&mut stdout, &result).map_err(|error| error.to_string())?;
+        use std::io::Write;
+        writeln!(stdout).map_err(|error| error.to_string())?;
     }
-    let source = if let Some(path) = input { fs::read_to_string(path).map_err(|e| e.to_string())? } else { let mut text = String::new(); io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?; text };
-    let scenario: Scenario = serde_json::from_str(&source).map_err(|e| e.to_string())?;
-    let result = if let Some((field, values)) = sweep { let values = parse_sweep_values(&values)?; output_sweep(&field, &scenario.sweep(&field, &values)?)? } else { serde_json::to_value(scenario.plan()?).map_err(|e| e.to_string())? };
-    println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
     Ok(())
 }
 

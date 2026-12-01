@@ -1,19 +1,11 @@
 # GPU memory planner
 
-The planner estimates weight, activation, and KV-cache memory for a tensor-parallel group of heterogeneous accelerators. Inputs and output are JSON. Memory values in reports are bytes, and device capacity is specified in MiB.
+This crate derives tensor live intervals from a dependency DAG, then assigns aligned byte ranges using deterministic first-fit placement. Inputs are one JSON object per line. Each input can contain a workload directly or under `workload`. Set `capacity_sweep` to an ordered array of capacities to evaluate the same graph at several device sizes.
 
-Weights use the configured precision, with int4 rounded up to whole bytes. The weight tensor is divided into equal shards, rounding the last shard up. Activations use `batch_size × prompt_tokens × hidden_size × layers × activation_factor × precision_bytes` and are replicated on each device. KV memory is `2 × layers × kv_heads × head_dim × (prompt_tokens + generation_tokens) × precision_bytes` per sequence, multiplied by batch size and divided across devices. These formulas intentionally expose their assumptions rather than modeling framework-specific allocator overhead. `utilization` defines the fraction of physical device memory available to the workload.
-
-Run a scenario from stdin or a JSON file:
+Workloads contain `capacity_bytes`, `operations` and `tensors`. Operations have unique IDs and optional `depends_on` IDs. Tensors have `id`, positive `bytes`, power-of-two `alignment`, `produced_by`, optional `consumed_by`, optional `persistent` and optional symmetric `may_alias` IDs. Persistent tensors remain live through the schedule. Ready operations are ordered by ID to provide deterministic positions. A tensor's interval includes its producer and final consumer.
 
 ```sh
-cargo run --manifest-path projects/gpu-memory-planner/Cargo.toml -- --input projects/gpu-memory-planner/examples/feasible.json
+cargo run --manifest-path projects/gpu-memory-planner/Cargo.toml < projects/gpu-memory-planner/examples/feasible.jsonl
 ```
 
-Sweep batch size with a comma-separated list or inclusive `start:step:end` range:
-
-```sh
-cargo run --manifest-path projects/gpu-memory-planner/Cargo.toml -- --input projects/gpu-memory-planner/examples/feasible.json --sweep batch_size 1:1:8
-```
-
-Output has `schema_version: 1`, per-device accounting, KV sequence capacity, and a diagnostic for the device with greatest overflow. Sweeps preserve supplied value order for reproducible output.
+Output includes deterministic intervals, per-tensor offsets, peak simultaneously live bytes, address-space fragmentation and capacity failures. Aliasing is accepted only when both tensors permit it and the target interval contains the alias interval.
