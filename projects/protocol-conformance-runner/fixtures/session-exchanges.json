@@ -1,0 +1,4 @@
+[
+  {"request":{"method":"POST","path":"/sessions","body":{}},"response":{"status":201,"headers":{"content-type":"application/json"},"body":{"id":"s-1"}}},
+  {"request":{"method":"GET","path":"/sessions","body":{}},"response":{"status":200,"headers":{},"body":["ready"]}}
+]

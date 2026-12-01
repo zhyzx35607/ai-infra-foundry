@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "session lifecycle",
+  "max_steps": 2,
+  "steps": [
+    {"id":"create","request":{"method":"POST","path":"/sessions","body":{}},"expect":{"status":{"op":"equals","value":201}},"extract":{"id":"/id"},"next":"read","deadline_ms":1000},
+    {"id":"read","request":{"method":"GET","path":"/sessions","body":{}},"expect":{"status":{"op":"equals","value":200},"body":{"op":"contains","value":"ready"}},"deadline_ms":1000}
+  ]
+}
