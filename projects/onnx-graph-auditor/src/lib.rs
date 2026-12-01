@@ -1,0 +1,602 @@
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub file_bytes: u64,
+    pub nesting: usize,
+    pub tensor_metadata_bytes: usize,
+    pub nodes: usize,
+    pub values: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            file_bytes: 256 * 1024 * 1024,
+            nesting: 64,
+            tensor_metadata_bytes: 16 * 1024 * 1024,
+            nodes: 1_000_000,
+            values: 4_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Diagnostic {
+    pub code: String,
+    pub path: String,
+    pub message: String,
+}
+#[derive(Debug, Serialize, Default)]
+pub struct Summary {
+    pub nodes: usize,
+    pub operators: HashMap<String, usize>,
+    pub parameters: u64,
+    pub external_data: Vec<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub valid: bool,
+    pub summary: Summary,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Default)]
+struct Tensor {
+    name: String,
+    dims: Vec<i64>,
+    data_type: i64,
+    external: Vec<String>,
+    raw_bytes: usize,
+}
+#[derive(Default)]
+struct ValueInfo {
+    name: String,
+    dims: Option<Vec<Option<i64>>>,
+}
+#[derive(Default)]
+struct Node {
+    name: String,
+    op: String,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+}
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<Node>,
+    inputs: Vec<ValueInfo>,
+    outputs: Vec<ValueInfo>,
+    values: Vec<ValueInfo>,
+    initializers: Vec<Tensor>,
+}
+
+struct Wire<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl<'a> Wire<'a> {
+    fn varint(&mut self) -> Result<u64, String> {
+        let mut v = 0u64;
+        for shift in (0..70).step_by(7) {
+            let b = *self.bytes.get(self.pos).ok_or("truncated varint")?;
+            self.pos += 1;
+            if shift == 63 && b > 1 {
+                return Err("varint overflow".into());
+            }
+            v |= ((b & 127) as u64) << shift;
+            if b < 128 {
+                return Ok(v);
+            }
+        }
+        Err("varint overflow".into())
+    }
+    fn field(&mut self) -> Result<(u32, u8), String> {
+        let k = self.varint()?;
+        let n = (k >> 3) as u32;
+        let w = (k & 7) as u8;
+        if n == 0 {
+            return Err("invalid field number".into());
+        }
+        Ok((n, w))
+    }
+    fn bytes(&mut self, limit: usize) -> Result<&'a [u8], String> {
+        let n = self.varint()? as usize;
+        if n > limit {
+            return Err("length exceeds parser limit".into());
+        }
+        let end = self.pos.checked_add(n).ok_or("length overflow")?;
+        let out = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or("truncated length-delimited field")?;
+        self.pos = end;
+        Ok(out)
+    }
+    fn skip(&mut self, w: u8) -> Result<(), String> {
+        match w {
+            0 => {
+                self.varint()?;
+            }
+            1 => self.pos = self.pos.checked_add(8).ok_or("offset overflow")?,
+            2 => {
+                let n = self.varint()? as usize;
+                self.pos = self.pos.checked_add(n).ok_or("offset overflow")?;
+            }
+            5 => self.pos = self.pos.checked_add(4).ok_or("offset overflow")?,
+            _ => return Err("unsupported protobuf wire type".into()),
+        }
+        if self.pos > self.bytes.len() {
+            return Err("truncated protobuf field".into());
+        }
+        Ok(())
+    }
+}
+fn s(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+fn packed_i64(b: &[u8]) -> Result<Vec<i64>, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut v = Vec::new();
+    while w.pos < b.len() {
+        v.push(w.varint()? as i64);
+    }
+    Ok(v)
+}
+
+fn parse_tensor(b: &[u8], lim: &Limits) -> Result<Tensor, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut t = Tensor::default();
+    while w.pos < b.len() {
+        let (f, wire) = w.field()?;
+        match f {
+            1 => {
+                if wire == 2 {
+                    t.dims = packed_i64(w.bytes(lim.tensor_metadata_bytes)?)?
+                } else if wire == 0 {
+                    t.dims.push(w.varint()? as i64)
+                } else {
+                    return Err("bad tensor dims wire type".into());
+                }
+            }
+            2 => t.data_type = w.varint()? as i64,
+            8 => t.name = s(w.bytes(lim.tensor_metadata_bytes)?),
+            9 => t.raw_bytes = w.bytes(lim.tensor_metadata_bytes)?.len(),
+            13 => {
+                let mut x = Wire {
+                    bytes: w.bytes(lim.tensor_metadata_bytes)?,
+                    pos: 0,
+                };
+                let (mut key, mut value) = (String::new(), String::new());
+                while x.pos < x.bytes.len() {
+                    let (ff, ww) = x.field()?;
+                    if ff == 1 {
+                        key = s(x.bytes(lim.tensor_metadata_bytes)?)
+                    } else if ff == 2 {
+                        value = s(x.bytes(lim.tensor_metadata_bytes)?)
+                    } else {
+                        x.skip(ww)?
+                    }
+                }
+                if key == "location" {
+                    t.external.push(value)
+                }
+            }
+            _ => w.skip(wire)?,
+        }
+    }
+    Ok(t)
+}
+fn parse_shape(b: &[u8], lim: &Limits) -> Result<Vec<Option<i64>>, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut d = Vec::new();
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        if f == 1 {
+            let mut x = Wire {
+                bytes: w.bytes(lim.tensor_metadata_bytes)?,
+                pos: 0,
+            };
+            let (mut val, mut symbolic) = (None, false);
+            while x.pos < x.bytes.len() {
+                let (ff, ww2) = x.field()?;
+                if ff == 1 {
+                    val = Some(x.varint()? as i64)
+                } else if ff == 2 {
+                    symbolic = true;
+                    x.bytes(lim.tensor_metadata_bytes)?;
+                } else {
+                    x.skip(ww2)?
+                }
+            }
+            d.push(if symbolic { None } else { val });
+        } else {
+            w.skip(ww)?
+        }
+    }
+    Ok(d)
+}
+fn parse_type(b: &[u8], lim: &Limits) -> Result<Option<Vec<Option<i64>>>, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut dims = None;
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        if f == 1 {
+            let mut t = Wire {
+                bytes: w.bytes(lim.tensor_metadata_bytes)?,
+                pos: 0,
+            };
+            while t.pos < t.bytes.len() {
+                let (ff, tw) = t.field()?;
+                if ff == 2 {
+                    dims = Some(parse_shape(t.bytes(lim.tensor_metadata_bytes)?, lim)?)
+                } else {
+                    t.skip(tw)?
+                }
+            }
+        } else {
+            w.skip(ww)?
+        }
+    }
+    Ok(dims)
+}
+fn parse_value(b: &[u8], lim: &Limits) -> Result<ValueInfo, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut v = ValueInfo::default();
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        if f == 1 {
+            v.name = s(w.bytes(lim.tensor_metadata_bytes)?)
+        } else if f == 2 {
+            v.dims = parse_type(w.bytes(lim.tensor_metadata_bytes)?, lim)?
+        } else {
+            w.skip(ww)?
+        }
+    }
+    Ok(v)
+}
+fn parse_node(b: &[u8], lim: &Limits) -> Result<Node, String> {
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut n = Node::default();
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        match f {
+            1 => n.inputs.push(s(w.bytes(lim.tensor_metadata_bytes)?)),
+            2 => n.outputs.push(s(w.bytes(lim.tensor_metadata_bytes)?)),
+            3 => n.name = s(w.bytes(lim.tensor_metadata_bytes)?),
+            4 => n.op = s(w.bytes(lim.tensor_metadata_bytes)?),
+            _ => w.skip(ww)?,
+        }
+    }
+    Ok(n)
+}
+fn parse_graph(b: &[u8], lim: &Limits, depth: usize) -> Result<Graph, String> {
+    if depth > lim.nesting {
+        return Err("nesting limit exceeded".into());
+    }
+    let mut w = Wire { bytes: b, pos: 0 };
+    let mut g = Graph::default();
+    while w.pos < b.len() {
+        let (f, ww) = w.field()?;
+        match f {
+            1 => g
+                .nodes
+                .push(parse_node(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            5 => g
+                .initializers
+                .push(parse_tensor(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            11 => g
+                .inputs
+                .push(parse_value(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            12 => g
+                .outputs
+                .push(parse_value(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            13 => g
+                .values
+                .push(parse_value(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            _ => w.skip(ww)?,
+        }
+        if g.nodes.len() > lim.nodes {
+            return Err("node limit exceeded".into());
+        }
+        if g.inputs.len() + g.outputs.len() + g.values.len() + g.initializers.len() > lim.values {
+            return Err("value limit exceeded".into());
+        }
+    }
+    Ok(g)
+}
+pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
+    let mut diags = Vec::new();
+    if bytes.len() as u64 > limits.file_bytes {
+        return Report {
+            valid: false,
+            summary: Summary::default(),
+            diagnostics: vec![Diagnostic {
+                code: "E_FILE_LIMIT".into(),
+                path: "model".into(),
+                message: "file size limit exceeded".into(),
+            }],
+        };
+    }
+    let parsed = (|| -> Result<Graph, String> {
+        let mut w = Wire { bytes, pos: 0 };
+        let mut graph = None;
+        while w.pos < bytes.len() {
+            let (f, ww) = w.field()?;
+            if f == 7 {
+                graph = Some(parse_graph(
+                    w.bytes(limits.file_bytes.min(usize::MAX as u64) as usize)?,
+                    limits,
+                    0,
+                )?);
+            } else {
+                w.skip(ww)?
+            }
+        }
+        Ok(graph.unwrap_or_default())
+    })();
+    let g = match parsed {
+        Ok(g) => g,
+        Err(e) => {
+            return Report {
+                valid: false,
+                summary: Summary::default(),
+                diagnostics: vec![Diagnostic {
+                    code: "E_PROTOBUF".into(),
+                    path: "model".into(),
+                    message: e,
+                }],
+            }
+        }
+    };
+    let mut summary = Summary {
+        nodes: g.nodes.len(),
+        ..Summary::default()
+    };
+    let mut produced = HashSet::new();
+    let mut available = HashSet::new();
+    let mut seen_nodes = HashSet::new();
+    let mut topo = HashSet::new();
+    let mut shapes: HashMap<String, Vec<Option<i64>>> = HashMap::new();
+    for (i, t) in g.initializers.iter().enumerate() {
+        let path = format!("graph.initializer[{i}]");
+        if t.name.is_empty() {
+            diags.push(diag("E_NAME_EMPTY", &path, "initializer name is empty"));
+            continue;
+        }
+        if !available.insert(t.name.clone()) {
+            diags.push(diag("E_DUP_VALUE", &path, "duplicate value name"));
+        }
+        produced.insert(t.name.clone());
+        if t.dims.iter().any(|&x| x < 0) {
+            diags.push(diag("E_SHAPE", &path, "initializer dimension is negative"))
+        } else {
+            let count = t
+                .dims
+                .iter()
+                .try_fold(1u64, |a, &d| a.checked_mul(d as u64));
+            if let Some(c) = count {
+                summary.parameters = summary.parameters.saturating_add(c)
+            } else {
+                diags.push(diag(
+                    "E_SHAPE",
+                    &path,
+                    "initializer element count overflows",
+                ))
+            }
+        }
+        if t.raw_bytes > limits.tensor_metadata_bytes {
+            diags.push(diag(
+                "E_TENSOR_LIMIT",
+                &path,
+                "tensor metadata limit exceeded",
+            ))
+        }
+        for loc in &t.external {
+            summary.external_data.push(format!("{}:{}", t.name, loc));
+        }
+        shapes.insert(t.name.clone(), t.dims.iter().map(|&d| Some(d)).collect());
+    }
+    for (i, v) in g
+        .inputs
+        .iter()
+        .chain(g.outputs.iter())
+        .chain(g.values.iter())
+        .enumerate()
+    {
+        if v.name.is_empty() {
+            continue;
+        }
+        if let Some(d) = &v.dims {
+            if let Some(prev) = shapes.get(&v.name) {
+                if prev.len() != d.len()
+                    || prev
+                        .iter()
+                        .zip(d)
+                        .any(|(a, b)| a.is_some() && b.is_some() && a != b)
+                {
+                    diags.push(diag(
+                        "E_SHAPE_MISMATCH",
+                        &format!("graph.value[{i}]"),
+                        "inconsistent tensor shape metadata",
+                    ));
+                }
+            } else {
+                shapes.insert(v.name.clone(), d.clone());
+            }
+        }
+    }
+    for (i, v) in g.inputs.iter().enumerate() {
+        if v.name.is_empty() {
+            diags.push(diag(
+                "E_NAME_EMPTY",
+                &format!("graph.input[{i}]"),
+                "input name is empty",
+            ))
+        } else if !available.insert(v.name.clone()) {
+            diags.push(diag(
+                "E_DUP_VALUE",
+                &format!("graph.input[{i}]"),
+                "duplicate value name",
+            ))
+        }
+    }
+    for (i, n) in g.nodes.iter().enumerate() {
+        for output in &n.outputs {
+            if !output.is_empty() && !produced.insert(output.clone()) {
+                diags.push(diag(
+                    "E_DUP_VALUE",
+                    &format!("graph.node[{i}]({})", n.name),
+                    &format!("duplicate producer for value {output:?}"),
+                ));
+            }
+        }
+    }
+    for (i, n) in g.nodes.iter().enumerate() {
+        let path = if n.name.is_empty() {
+            format!("graph.node[{i}]({})", n.op)
+        } else {
+            format!("graph.node[{i}]({})", n.name)
+        };
+        *summary.operators.entry(n.op.clone()).or_default() += 1;
+        if !n.name.is_empty() && !seen_nodes.insert(n.name.clone()) {
+            diags.push(diag("E_DUP_NODE", &path, "duplicate node name"))
+        }
+        if n.op.is_empty() {
+            diags.push(diag("E_OP", &path, "operator type is empty"))
+        }
+        for input in &n.inputs {
+            if input.is_empty() {
+                continue;
+            }
+            if !available.contains(input) {
+                diags.push(diag(
+                    if produced.contains(input) {
+                        "E_TOPOLOGY"
+                    } else {
+                        "E_DANGLING"
+                    },
+                    &path,
+                    &format!("input value {input:?} is unavailable"),
+                ))
+            }
+        }
+        for out in &n.outputs {
+            if !out.is_empty() {
+                available.insert(out.clone());
+                topo.insert(out.clone());
+            }
+        }
+    }
+    for (i, v) in g.outputs.iter().enumerate() {
+        if !available.contains(&v.name) {
+            diags.push(diag(
+                "E_DANGLING",
+                &format!("graph.output[{i}]"),
+                "graph output has no producer or input",
+            ))
+        }
+    }
+    let init_names: HashSet<_> = g.initializers.iter().map(|t| t.name.as_str()).collect();
+    let used: HashSet<_> = g
+        .nodes
+        .iter()
+        .flat_map(|n| n.inputs.iter().map(String::as_str))
+        .collect();
+    for (i, t) in g.initializers.iter().enumerate() {
+        if !used.contains(t.name.as_str()) {
+            diags.push(diag(
+                "W_UNUSED_INITIALIZER",
+                &format!("graph.initializer[{i}]"),
+                "initializer is not used by any node",
+            ))
+        }
+    }
+    let _ = (topo, init_names);
+    summary.external_data.sort();
+    Report {
+        valid: !diags.iter().any(|d| d.code.starts_with('E')),
+        summary,
+        diagnostics: diags,
+    }
+}
+fn diag(code: &str, path: &str, message: &str) -> Diagnostic {
+    Diagnostic {
+        code: code.into(),
+        path: path.into(),
+        message: message.into(),
+    }
+}
+pub fn audit_file(path: impl AsRef<Path>, limits: &Limits) -> io::Result<Report> {
+    let f = File::open(path)?;
+    let size = f.metadata()?.len();
+    if size > limits.file_bytes {
+        return Ok(Report {
+            valid: false,
+            summary: Summary::default(),
+            diagnostics: vec![diag("E_FILE_LIMIT", "model", "file size limit exceeded")],
+        });
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    f.take(limits.file_bytes + 1).read_to_end(&mut bytes)?;
+    Ok(audit_bytes(&bytes, limits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn field(number: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push((number << 3) | 2);
+        out.push(payload.len() as u8);
+        out.extend_from_slice(payload);
+    }
+    fn node(input: &str, output: &str, name: &str, out: &mut Vec<u8>) {
+        let mut n = Vec::new();
+        field(1, input.as_bytes(), &mut n);
+        field(2, output.as_bytes(), &mut n);
+        field(3, name.as_bytes(), &mut n);
+        field(4, b"Identity", &mut n);
+        field(1, &n, out);
+    }
+    fn model(out_of_order: bool) -> Vec<u8> {
+        let mut graph = Vec::new();
+        let mut input = Vec::new();
+        field(1, b"x", &mut input);
+        field(11, &input, &mut graph);
+        if out_of_order {
+            node("later", "early", "first", &mut graph);
+            node("x", "later", "second", &mut graph);
+        } else {
+            node("x", "later", "first", &mut graph);
+            node("later", "early", "second", &mut graph);
+        }
+        let mut model = Vec::new();
+        field(7, &graph, &mut model);
+        model
+    }
+    #[test]
+    fn audits_valid_and_out_of_order_graphs_deterministically() {
+        let valid = audit_bytes(&model(false), &Limits::default());
+        assert!(valid.valid);
+        let bad = model(true);
+        let first = audit_bytes(&bad, &Limits::default());
+        let second = audit_bytes(&bad, &Limits::default());
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        assert!(first.diagnostics.iter().any(|d| d.code == "E_TOPOLOGY"));
+    }
+    #[test]
+    fn enforces_file_bound_before_parsing() {
+        let limits = Limits {
+            file_bytes: 1,
+            ..Limits::default()
+        };
+        let report = audit_bytes(&model(false), &limits);
+        assert_eq!(report.diagnostics[0].code, "E_FILE_LIMIT");
+    }
+}
