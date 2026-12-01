@@ -1,0 +1,11 @@
+[package]
+name = "http-admission-control"
+version = "0.1.0"
+edition = "2021"
+description = "Latency-aware concurrency admission control for overloaded HTTP services"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "io-util"] }
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
