@@ -1,143 +1,350 @@
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+const SCHEMA_VERSION: u32 = 1;
+const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUESTS: usize = 100_000;
+const MAX_DEVICES: usize = 1_024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum DType { #[default] Fp16, Bf16, Fp32 }
-impl DType { fn bytes(self) -> u64 { match self { Self::Fp16 | Self::Bf16 => 2, Self::Fp32 => 4 } } }
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Quantization { #[default] None, Int8, Int4 }
-impl Quantization {
-    fn bits(self, dtype: DType) -> u64 { match self { Self::None => dtype.bytes() * 8, Self::Int8 => 8, Self::Int4 => 4 } }
-    fn quantized(self) -> bool { self != Self::None }
+pub enum Precision {
+    Fp16,
+    Bf16,
+    Fp32,
+    Int8,
+    Int4,
 }
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Model { pub layers: u64, pub query_heads: u64, pub kv_heads: u64, pub head_dim: u64 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Parallelism { #[serde(default = "one")] pub tensor_parallel: u64, #[serde(default = "one")] pub pipeline_parallel: u64 }
-fn one() -> u64 { 1 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Config {
-    pub model: Model,
-    #[serde(default)] pub dtype: DType,
-    #[serde(default)] pub quantization: Quantization,
-    #[serde(default = "default_page")] pub page_tokens: u64,
-    #[serde(default)] pub scale_bytes_per_group: u64,
-    #[serde(default = "default_group")] pub quant_group_elements: u64,
-    #[serde(default)] pub metadata_bytes_per_page: u64,
-    #[serde(default)] pub parallelism: Parallelism,
-    pub memory_budget_bytes: u64,
-    #[serde(default)] pub reserved_memory_bytes: u64,
-    #[serde(default)] pub fragmentation_fraction: Fraction,
-    #[serde(default = "default_seq")] pub sequence_tokens: u64,
-}
-fn default_page() -> u64 { 16 }
-fn default_group() -> u64 { 128 }
-fn default_seq() -> u64 { 2048 }
-impl Default for Parallelism { fn default() -> Self { Self { tensor_parallel: 1, pipeline_parallel: 1 } } }
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Fraction { Decimal(f64), Rational { numerator: u64, denominator: u64 } }
-impl Default for Fraction { fn default() -> Self { Self::Decimal(0.0) } }
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Report {
-    pub local_layers: u64, pub local_kv_heads: u64, pub bytes_per_token: u64,
-    pub page_payload_bytes: u64, pub page_scale_bytes: u64, pub page_metadata_bytes: u64,
-    pub page_bytes: u64, pub page_padding_bytes: u64, pub sequence_pages: u64,
-    pub bytes_per_sequence: u64, pub usable_budget_bytes: u64, pub max_sequences: u64,
-    pub max_tokens: u64, pub allocated_bytes: u64, pub reserved_memory_bytes: u64,
-    pub fragmentation_reserve_bytes: u64, pub feasible: bool, pub diagnostics: Vec<String>,
-}
-#[derive(Debug)] pub enum PlannerError { Invalid(&'static str), Overflow }
-impl fmt::Display for PlannerError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Invalid(s) => write!(f,"invalid configuration: {s}"), Self::Overflow => write!(f,"byte calculation overflow") } } }
-impl std::error::Error for PlannerError {}
-fn mul(a:u64,b:u64)->Result<u64,PlannerError>{a.checked_mul(b).ok_or(PlannerError::Overflow)}
-fn add(a:u64,b:u64)->Result<u64,PlannerError>{a.checked_add(b).ok_or(PlannerError::Overflow)}
-fn div_ceil(a:u64,b:u64)->Result<u64,PlannerError>{add(a,b-1).map(|v|v/b)}
-fn align(a:u64,b:u64)->Result<u64,PlannerError>{mul(div_ceil(a,b)?,b)}
-
-fn fragmentation_reserve(remaining:u64, fraction:Fraction)->Result<u64,PlannerError>{
-    match fraction {
-        Fraction::Rational{numerator,denominator}=>{
-            if denominator==0 || numerator>=denominator { return Err(PlannerError::Invalid("fragmentation fraction must be in [0, 1)")); }
-            // Divide first to keep the intermediate product within u64.
-            let whole=mul(remaining/denominator,numerator)?;
-            let part=mul(remaining%denominator,numerator)?/denominator;
-            add(whole,part)
-        }
-        Fraction::Decimal(value)=>{
-            if !value.is_finite() || !(0.0..1.0).contains(&value) { return Err(PlannerError::Invalid("fragmentation_fraction must be in [0, 1)")); }
-            // Convert common decimal configuration values to their shortest rational
-            // form; reject excessive precision rather than silently losing reserve bytes.
-            let text=value.to_string();
-            let (numerator,denominator)=decimal_ratio(&text)?;
-            if denominator==0 || numerator>=denominator { return Err(PlannerError::Invalid("fragmentation_fraction must be in [0, 1)")); }
-            let whole=mul(remaining/denominator,numerator)?;
-            let part=mul(remaining%denominator,numerator)?/denominator;
-            add(whole,part)
+impl Precision {
+    fn bits(self) -> u64 {
+        match self {
+            Self::Fp16 | Self::Bf16 => 16,
+            Self::Fp32 => 32,
+            Self::Int8 => 8,
+            Self::Int4 => 4,
         }
     }
 }
 
-fn decimal_ratio(text:&str)->Result<(u64,u64),PlannerError>{
-    if text=="0" { return Ok((0,1)); }
-    let mut parts=text.split('.');
-    let whole=parts.next().ok_or(PlannerError::Invalid("invalid fragmentation fraction"))?;
-    let fraction=parts.next().unwrap_or("");
-    if parts.next().is_some() || whole!="0" || fraction.is_empty() || fraction.len()>18 || !fraction.bytes().all(|b|b.is_ascii_digit()) { return Err(PlannerError::Invalid("decimal fragmentation fraction needs at most 18 fractional digits; use numerator/denominator for more precision")); }
-    let denominator=10_u64.checked_pow(u32::try_from(fraction.len()).map_err(|_|PlannerError::Overflow)?).ok_or(PlannerError::Overflow)?;
-    let numerator=fraction.parse::<u64>().map_err(|_|PlannerError::Overflow)?;
-    Ok((numerator,denominator))
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Model {
+    pub layers: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Device {
+    pub id: String,
+    pub capacity_bytes: u64,
+    #[serde(default)]
+    pub reserved_bytes: u64,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Request {
+    pub id: String,
+    pub prompt_tokens: u64,
+    pub generation_tokens: u64,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Input {
+    pub schema_version: u32,
+    pub model: Model,
+    pub precision: Precision,
+    #[serde(default = "default_block")]
+    pub block_tokens: u64,
+    #[serde(default)]
+    pub allocator_overhead_bytes_per_block: u64,
+    pub devices: Vec<Device>,
+    pub requests: Vec<Request>,
+}
+fn default_block() -> u64 {
+    16
 }
 
-/// Estimate the per-rank cache layout and capacity.
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestResult {
+    pub id: String,
+    pub accepted: bool,
+    pub device_id: Option<String>,
+    pub tokens: u64,
+    pub blocks: u64,
+    pub cache_bytes: u64,
+    pub rejection_reason: Option<String>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceResult {
+    pub id: String,
+    pub capacity_bytes: u64,
+    pub reserved_bytes: u64,
+    pub usable_bytes: u64,
+    pub allocated_bytes: u64,
+    pub free_bytes: u64,
+    pub fragmentation_bytes: u64,
+    pub utilization: f64,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub schema_version: u32,
+    pub bytes_per_token: u64,
+    pub block_bytes: u64,
+    pub requests: Vec<RequestResult>,
+    pub devices: Vec<DeviceResult>,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
+#[derive(Debug)]
+pub enum PlannerError {
+    Invalid(String),
+    Overflow,
+}
+impl fmt::Display for PlannerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(s) => write!(f, "invalid input: {s}"),
+            Self::Overflow => write!(f, "memory calculation overflow"),
+        }
+    }
+}
+impl std::error::Error for PlannerError {}
+fn mul(a: u64, b: u64) -> Result<u64, PlannerError> {
+    a.checked_mul(b).ok_or(PlannerError::Overflow)
+}
+fn add(a: u64, b: u64) -> Result<u64, PlannerError> {
+    a.checked_add(b).ok_or(PlannerError::Overflow)
+}
+fn ceil(a: u64, b: u64) -> Result<u64, PlannerError> {
+    if b == 0 {
+        return Err(PlannerError::Invalid("block size must be positive".into()));
+    }
+    Ok(a / b + u64::from(!a.is_multiple_of(b)))
+}
+
+/// Parse and validate a bounded schema-versioned JSON input.
 ///
 /// # Errors
-///
-/// Returns an error for invalid dimensions, divisibility, reserve fractions, or
-/// arithmetic that cannot be represented as `u64` bytes.
-pub fn estimate(c:&Config)->Result<Report,PlannerError>{
-    let m=&c.model; let p=&c.parallelism;
-    if [m.layers,m.query_heads,m.kv_heads,m.head_dim,c.page_tokens,c.memory_budget_bytes,c.sequence_tokens,p.tensor_parallel,p.pipeline_parallel].contains(&0) { return Err(PlannerError::Invalid("dimensions, page size, budgets, and parallel degrees must be positive")); }
-    if !m.query_heads.is_multiple_of(m.kv_heads) { return Err(PlannerError::Invalid("query_heads must be divisible by kv_heads")); }
-    if !m.layers.is_multiple_of(p.pipeline_parallel) || !m.kv_heads.is_multiple_of(p.tensor_parallel) { return Err(PlannerError::Invalid("layers and KV heads must divide evenly across parallel ranks")); }
-    if c.quantization.quantized() && c.quant_group_elements==0 { return Err(PlannerError::Invalid("quant_group_elements must be positive")); }
-    let local_layers=m.layers/p.pipeline_parallel; let local_heads=m.kv_heads/p.tensor_parallel;
-    let per_token=mul(mul(mul(local_layers,local_heads)?,m.head_dim)?,2)?;
-    let bits=c.quantization.bits(c.dtype);
-    let total_elements=mul(2,mul(mul(local_layers,local_heads)?,mul(c.page_tokens,m.head_dim)?)?)?;
-    let payload=div_ceil(mul(total_elements,bits)?,8)?;
-    let groups=if c.quantization.quantized(){div_ceil(total_elements,c.quant_group_elements)?}else{0};
-    let scale=mul(groups,c.scale_bytes_per_group)?;
-    let raw=add(add(payload,scale)?,c.metadata_bytes_per_page)?;
-    let page_bytes=align(raw,256)?;
-    let seq_pages=div_ceil(c.sequence_tokens,c.page_tokens)?;
-    let seq_bytes=mul(seq_pages,page_bytes)?;
-    let remaining=c.memory_budget_bytes.saturating_sub(c.reserved_memory_bytes);
-    let fragmentation=fragmentation_reserve(remaining,c.fragmentation_fraction)?;
-    let usable=remaining.saturating_sub(fragmentation);
-    let maxseq=usable/seq_bytes;
-    let allocated=mul(maxseq,seq_bytes)?;
-    let tokens=mul(maxseq,c.sequence_tokens)?;
-    let mut diagnostics=Vec::new();
-    if c.reserved_memory_bytes>c.memory_budget_bytes { diagnostics.push("reserved memory exceeds the total budget".to_owned()); }
-    if maxseq==0 { diagnostics.push("budget cannot fit one sequence at the configured sequence length".to_owned()); }
-    if !c.sequence_tokens.is_multiple_of(c.page_tokens) { diagnostics.push("last sequence page is partially used; page allocation includes its unused token slots".to_owned()); }
-    if page_bytes>raw { diagnostics.push("page alignment adds internal padding".to_owned()); }
-    Ok(Report{local_layers,local_kv_heads:local_heads,bytes_per_token:per_token,page_payload_bytes:payload,page_scale_bytes:scale,page_metadata_bytes:c.metadata_bytes_per_page,page_bytes,page_padding_bytes:page_bytes-raw,sequence_pages:seq_pages,bytes_per_sequence:seq_bytes,usable_budget_bytes:usable,max_sequences:maxseq,max_tokens:tokens,allocated_bytes:allocated,reserved_memory_bytes:c.reserved_memory_bytes,fragmentation_reserve_bytes:fragmentation,feasible:maxseq>0,diagnostics})
+/// Returns an error when JSON is malformed, oversized, or fails schema validation.
+pub fn parse_input(bytes: &[u8]) -> Result<Input, PlannerError> {
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(PlannerError::Invalid("JSON exceeds 8 MiB limit".into()));
+    }
+    let input: Input =
+        serde_json::from_slice(bytes).map_err(|e| PlannerError::Invalid(format!("JSON: {e}")))?;
+    validate(&input)?;
+    Ok(input)
+}
+fn validate(i: &Input) -> Result<(), PlannerError> {
+    if i.schema_version != SCHEMA_VERSION {
+        return Err(PlannerError::Invalid(format!(
+            "unsupported schema_version {}, expected {SCHEMA_VERSION}",
+            i.schema_version
+        )));
+    }
+    if i.model.layers == 0 || i.model.kv_heads == 0 || i.model.head_dim == 0 || i.block_tokens == 0
+    {
+        return Err(PlannerError::Invalid(
+            "model dimensions and block_tokens must be positive".into(),
+        ));
+    }
+    if i.devices.is_empty() || i.devices.len() > MAX_DEVICES {
+        return Err(PlannerError::Invalid(
+            "devices must contain 1..=1024 entries".into(),
+        ));
+    }
+    if i.requests.len() > MAX_REQUESTS {
+        return Err(PlannerError::Invalid(
+            "requests exceeds 100000 entries".into(),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for d in &i.devices {
+        if d.id.is_empty() || d.id.len() > 128 || !ids.insert(&d.id) {
+            return Err(PlannerError::Invalid(
+                "device IDs must be unique, nonempty, and at most 128 bytes".into(),
+            ));
+        }
+        if d.reserved_bytes > d.capacity_bytes {
+            return Err(PlannerError::Invalid(format!(
+                "device {} reserved bytes exceed capacity",
+                d.id
+            )));
+        }
+    }
+    ids.clear();
+    for r in &i.requests {
+        if r.id.is_empty() || r.id.len() > 128 || !ids.insert(&r.id) {
+            return Err(PlannerError::Invalid(
+                "request IDs must be unique, nonempty, and at most 128 bytes".into(),
+            ));
+        }
+        if add(r.prompt_tokens, r.generation_tokens).is_err() {
+            return Err(PlannerError::Overflow);
+        }
+    }
+    Ok(())
 }
 
-impl FromStr for Quantization { type Err=String; fn from_str(s:&str)->Result<Self,Self::Err>{ match s {"none"=>Ok(Self::None),"int8"=>Ok(Self::Int8),"int4"=>Ok(Self::Int4),_=>Err(format!("unknown quantization {s:?}"))} } }
+/// Estimate cache footprints and deterministically place requests onto devices.
+///
+/// # Errors
+/// Returns an error for invalid inputs or byte calculations that overflow `u64`.
+pub fn plan(i: &Input) -> Result<Report, PlannerError> {
+    validate(i)?;
+    let elements = mul(mul(i.model.layers, i.model.kv_heads)?, i.model.head_dim)?;
+    let token_bits = mul(mul(elements, 2)?, i.precision.bits())?;
+    let bytes_per_token = ceil(token_bits, 8)?;
+    let raw = add(
+        mul(bytes_per_token, i.block_tokens)?,
+        i.allocator_overhead_bytes_per_block,
+    )?;
+    let block_bytes = ceil(raw, 256)?
+        .checked_mul(256)
+        .ok_or(PlannerError::Overflow)?;
+    let mut devices: Vec<DeviceResult> = i
+        .devices
+        .iter()
+        .map(|d| DeviceResult {
+            id: d.id.clone(),
+            capacity_bytes: d.capacity_bytes,
+            reserved_bytes: d.reserved_bytes,
+            usable_bytes: d.capacity_bytes - d.reserved_bytes,
+            allocated_bytes: 0,
+            free_bytes: d.capacity_bytes - d.reserved_bytes,
+            fragmentation_bytes: 0,
+            utilization: 0.0,
+        })
+        .collect();
+    let mut results = Vec::with_capacity(i.requests.len());
+    for r in &i.requests {
+        let tokens = add(r.prompt_tokens, r.generation_tokens)?;
+        let blocks = ceil(tokens, i.block_tokens)?;
+        let bytes = mul(blocks, block_bytes)?;
+        let selected = devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.free_bytes >= bytes)
+            .min_by_key(|(_, d)| (d.free_bytes - bytes, d.id.clone()))
+            .map(|(n, _)| n);
+        if let Some(n) = selected {
+            let d = &mut devices[n];
+            d.free_bytes -= bytes;
+            d.allocated_bytes = add(d.allocated_bytes, bytes)?;
+            results.push(RequestResult {
+                id: r.id.clone(),
+                accepted: true,
+                device_id: Some(d.id.clone()),
+                tokens,
+                blocks,
+                cache_bytes: bytes,
+                rejection_reason: None,
+            });
+        } else {
+            results.push(RequestResult{id:r.id.clone(),accepted:false,device_id:None,tokens,blocks,cache_bytes:bytes,rejection_reason:Some(format!("requires {bytes} bytes across {blocks} blocks, no device has sufficient contiguous free capacity"))});
+        }
+    }
+    for d in &mut devices {
+        d.fragmentation_bytes = d.free_bytes % block_bytes;
+        d.utilization = if d.usable_bytes == 0 {
+            0.0
+        } else {
+            ratio(d.allocated_bytes, d.usable_bytes)
+        };
+    }
+    let accepted = results.iter().filter(|r| r.accepted).count();
+    Ok(Report {
+        schema_version: SCHEMA_VERSION,
+        bytes_per_token,
+        block_bytes,
+        requests: results,
+        devices,
+        accepted,
+        rejected: i.requests.len() - accepted,
+    })
+}
 
-#[cfg(test)] mod tests {
-use super::*;
-fn config()->Config { Config{model:Model{layers:32,query_heads:32,kv_heads:8,head_dim:128},dtype:DType::Fp16,quantization:Quantization::None,page_tokens:16,scale_bytes_per_group:0,quant_group_elements:128,metadata_bytes_per_page:0,parallelism:Parallelism::default(),memory_budget_bytes:1<<30,reserved_memory_bytes:0,fragmentation_fraction:Fraction::Decimal(0.),sequence_tokens:2048} }
-#[test] fn grouped_query_parallel_and_page_arithmetic(){let mut c=config();c.parallelism.tensor_parallel=2;c.parallelism.pipeline_parallel=4;let r=estimate(&c).unwrap();assert_eq!(r.local_layers,8);assert_eq!(r.local_kv_heads,4);assert_eq!(r.page_payload_bytes,2*8*4*16*128*2);assert_eq!(r.page_padding_bytes,0);}
-#[test] fn quantization_metadata_capacity_and_overflow(){let mut c=config();c.quantization=Quantization::Int4;c.scale_bytes_per_group=4;c.metadata_bytes_per_page=8;c.reserved_memory_bytes=1024;c.fragmentation_fraction=Fraction::Rational{numerator:1,denominator:10};let r=estimate(&c).unwrap();assert!(r.page_scale_bytes>0&&r.max_sequences>0);c.model.layers=u64::MAX;assert!(matches!(estimate(&c),Err(PlannerError::Overflow)));}
-#[test] fn invalid_shapes_are_rejected(){let mut c=config();c.model.query_heads=31;assert!(estimate(&c).is_err());}
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    {
+        numerator as f64 / denominator as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Input {
+        Input {
+            schema_version: 1,
+            model: Model {
+                layers: 2,
+                kv_heads: 2,
+                head_dim: 8,
+            },
+            precision: Precision::Fp16,
+            block_tokens: 4,
+            allocator_overhead_bytes_per_block: 0,
+            devices: vec![
+                Device {
+                    id: "gpu0".into(),
+                    capacity_bytes: 2048,
+                    reserved_bytes: 0,
+                },
+                Device {
+                    id: "gpu1".into(),
+                    capacity_bytes: 1024,
+                    reserved_bytes: 0,
+                },
+            ],
+            requests: vec![
+                Request {
+                    id: "a".into(),
+                    prompt_tokens: 5,
+                    generation_tokens: 2,
+                },
+                Request {
+                    id: "b".into(),
+                    prompt_tokens: 3,
+                    generation_tokens: 1,
+                },
+            ],
+        }
+    }
+    #[test]
+    fn heterogeneous_batch_places_deterministically_and_accounts_rounding() {
+        let i = sample();
+        let a = serde_json::to_value(plan(&i).unwrap()).unwrap();
+        let b = serde_json::to_value(plan(&i).unwrap()).unwrap();
+        assert_eq!(a, b);
+        let r = plan(&i).unwrap();
+        assert_eq!(r.bytes_per_token, 128);
+        assert_eq!(r.block_bytes, 512);
+        assert!(r.requests.iter().all(|x| x.accepted));
+        assert!(r
+            .devices
+            .iter()
+            .all(|d| d.allocated_bytes + d.reserved_bytes <= d.capacity_bytes));
+    }
+    #[test]
+    fn rejects_overcommit_with_reason_and_bounds_parse() {
+        let mut i = sample();
+        i.requests.push(Request {
+            id: "huge".into(),
+            prompt_tokens: 1000,
+            generation_tokens: 1000,
+        });
+        let r = plan(&i).unwrap();
+        let x = r.requests.last().unwrap();
+        assert!(!x.accepted);
+        assert!(x.rejection_reason.as_ref().unwrap().contains("requires"));
+        assert!(parse_input(&vec![b' '; MAX_JSON_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn schema_and_duplicate_ids_are_validated() {
+        let mut i = sample();
+        i.schema_version = 2;
+        assert!(plan(&i).is_err());
+        i.schema_version = 1;
+        i.requests[1].id = "a".into();
+        assert!(plan(&i).is_err());
+    }
 }

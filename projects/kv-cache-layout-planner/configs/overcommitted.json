@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "model": { "layers": 80, "kv_heads": 8, "head_dim": 128 },
+  "precision": "bf16",
+  "block_tokens": 16,
+  "allocator_overhead_bytes_per_block": 128,
+  "devices": [
+    { "id": "gpu0", "capacity_bytes": 1073741824, "reserved_bytes": 268435456 }
+  ],
+  "requests": [
+    { "id": "fits", "prompt_tokens": 1024, "generation_tokens": 256 },
+    { "id": "too-large", "prompt_tokens": 65536, "generation_tokens": 65536 }
+  ]
+}

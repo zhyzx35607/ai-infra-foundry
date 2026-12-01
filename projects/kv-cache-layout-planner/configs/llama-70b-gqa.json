@@ -1,9 +1,18 @@
 {
-  "model": {"layers": 80, "query_heads": 64, "kv_heads": 8, "head_dim": 128},
-  "dtype": "bf16", "quantization": "int4", "page_tokens": 32,
-  "scale_bytes_per_group": 4, "quant_group_elements": 128,
-  "metadata_bytes_per_page": 16,
-  "parallelism": {"tensor_parallel": 4, "pipeline_parallel": 4},
-  "memory_budget_bytes": 51539607552, "reserved_memory_bytes": 4294967296,
-  "fragmentation_fraction": {"numerator": 2, "denominator": 25}, "sequence_tokens": 8192
+  "schema_version": 1,
+  "model": { "layers": 80, "kv_heads": 8, "head_dim": 128 },
+  "precision": "int4",
+  "block_tokens": 32,
+  "allocator_overhead_bytes_per_block": 256,
+  "devices": [
+    { "id": "gpu0", "capacity_bytes": 51539607552, "reserved_bytes": 4294967296 },
+    { "id": "gpu1", "capacity_bytes": 51539607552, "reserved_bytes": 4294967296 },
+    { "id": "gpu2", "capacity_bytes": 51539607552, "reserved_bytes": 4294967296 },
+    { "id": "gpu3", "capacity_bytes": 51539607552, "reserved_bytes": 4294967296 }
+  ],
+  "requests": [
+    { "id": "gqa-long-a", "prompt_tokens": 6144, "generation_tokens": 2048 },
+    { "id": "gqa-long-b", "prompt_tokens": 4096, "generation_tokens": 1024 },
+    { "id": "gqa-short-a", "prompt_tokens": 256, "generation_tokens": 128 }
+  ]
 }

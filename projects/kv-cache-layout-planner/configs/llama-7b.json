@@ -1,9 +1,17 @@
 {
-  "model": {"layers": 32, "query_heads": 32, "kv_heads": 32, "head_dim": 128},
-  "dtype": "fp16", "quantization": "none", "page_tokens": 16,
-  "scale_bytes_per_group": 4, "quant_group_elements": 128,
-  "metadata_bytes_per_page": 0,
-  "parallelism": {"tensor_parallel": 1, "pipeline_parallel": 1},
-  "memory_budget_bytes": 17179869184, "reserved_memory_bytes": 2147483648,
-  "fragmentation_fraction": {"numerator": 1, "denominator": 20}, "sequence_tokens": 4096
+  "schema_version": 1,
+  "model": { "layers": 32, "kv_heads": 32, "head_dim": 128 },
+  "precision": "fp16",
+  "block_tokens": 16,
+  "allocator_overhead_bytes_per_block": 128,
+  "devices": [
+    { "id": "gpu0", "capacity_bytes": 17179869184, "reserved_bytes": 2147483648 },
+    { "id": "gpu1", "capacity_bytes": 17179869184, "reserved_bytes": 2147483648 }
+  ],
+  "requests": [
+    { "id": "interactive-001", "prompt_tokens": 512, "generation_tokens": 128 },
+    { "id": "interactive-002", "prompt_tokens": 2048, "generation_tokens": 256 },
+    { "id": "batch-001", "prompt_tokens": 4096, "generation_tokens": 1024 },
+    { "id": "batch-002", "prompt_tokens": 1024, "generation_tokens": 2048 }
+  ]
 }
