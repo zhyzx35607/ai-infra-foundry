@@ -21,6 +21,13 @@ pub enum RangeMethod {
     Percentile,
     Histogram,
 }
+
+/// Integer quantizer mapping. Symmetric plans use a zero-centered range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Symmetric,
+    Asymmetric,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Granularity {
     Tensor,
@@ -179,6 +186,17 @@ impl Calibrator {
         signed: bool,
         granularity: Granularity,
     ) -> Result<QuantizationPlan, Error> {
+        self.plan_scheme(method, bits, signed, granularity, Scheme::Asymmetric)
+    }
+
+    pub fn plan_scheme(
+        &self,
+        method: RangeMethod,
+        bits: u8,
+        signed: bool,
+        granularity: Granularity,
+        scheme: Scheme,
+    ) -> Result<QuantizationPlan, Error> {
         if !(2..=16).contains(&bits) {
             return Err(Error::InvalidBits(bits));
         }
@@ -226,7 +244,7 @@ impl Calibrator {
                 .iter()
                 .map(|s| s.max)
                 .fold(f64::NEG_INFINITY, f64::max);
-            let (low, high) = match method {
+            let (mut low, mut high) = match method {
                 RangeMethod::MinMax => (lo, hi),
                 RangeMethod::Percentile => {
                     let tail = ((100.0 - self.cfg.percentile) / 200.0).max(0.0);
@@ -271,14 +289,23 @@ impl Calibrator {
                     )
                 }
             };
-            let (qmin, qmax) = if signed {
+            if scheme == Scheme::Symmetric {
+                let magnitude = low.abs().max(high.abs());
+                low = -magnitude;
+                high = magnitude;
+            }
+            let (qmin, qmax) = if signed && scheme == Scheme::Symmetric {
+                (-(1i64 << (bits - 1)) + 1, (1i64 << (bits - 1)) - 1)
+            } else if signed {
                 (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
             } else {
                 (0, (1i64 << bits) - 1)
             };
             let span = (high - low).max(f64::EPSILON);
             let scale = span / (qmax - qmin) as f64;
-            let zp = ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64;
+            let zp = if scheme == Scheme::Symmetric { 0 } else {
+                ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64
+            };
             let mut sat = 0u64;
             let (mut err, mut maxerr, mut n) = (0.0_f64, 0.0_f64, 0u64);
             for s in &active {

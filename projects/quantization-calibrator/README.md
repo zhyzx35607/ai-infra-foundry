@@ -1,19 +1,19 @@
 # Quantization calibrator
 
-Self-contained Rust streaming activation calibration and quantization planner. It supports bounded per-channel reservoir samples, per-tensor or per-channel planning, min/max, percentile and histogram range selection, signed/unsigned integer formats from 2 to 16 bits, explicit non-finite handling, saturation and deterministic sampled reconstruction error summaries.
+Standalone Rust planner for bounded activation traces. It compares symmetric and asymmetric integer quantizers, min/max, percentile-clipped, and histogram ranges, and per-tensor or per-channel calibration. Output includes measured reconstruction MAE and maximum error on a deterministic bounded reservoir, saturation, storage reduction versus f32, a bit-width latency proxy, budget violations, and rationale.
 
-The stream is channel-interleaved: element `i` belongs to channel `i % channels`. Each channel retains at most `--capacity` values. The additional fixed histogram storage is `channels * bins * 8` bytes. A fixed seed makes reservoir choices and generated activations repeatable.
-
-```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo run --locked --release -- --values 100000 --channels 8 --capacity 4096 --seed 7 --method histogram
-```
-
-The benchmark smoke command reports deterministic planning metrics and throughput plus the retained sample-memory bound:
+Run the suite and strict lint with:
 
 ```sh
-cargo run --locked --release -- --values 1000000 --channels 16 --capacity 1024 --seed 7 --method percentile --bench
+cargo test --manifest-path projects/quantization-calibrator/Cargo.toml
+cargo clippy --manifest-path projects/quantization-calibrator/Cargo.toml --all-targets -- -D warnings
+cargo run --manifest-path projects/quantization-calibrator/Cargo.toml -- --generate 100000 --seed 7 --bits 4,8,16
 ```
 
-Sample memory must be no greater than `channels * capacity * 8` bytes; benchmark throughput is printed as values/second. `--bench` is accepted as a reporting marker; every CLI invocation emits the same metrics, including sample retention and timing-independent plan output.
+Input schema version 1 is a JSON object with `schema_version`, `channels`, and a flat interleaved `observations` array. Example:
+
+```json
+{"schema_version":1,"channels":2,"observations":[-1.0,0.2,0.5,1.1]}
+```
+
+Use `--input trace.json` to read one. Inputs are limited to 8 MiB, 2,000,000 observations, and 4096 channels. Generated traces use `--generate N`, `--channels N`, and `--seed N`; `--error-budget F` marks each result that exceeds the requested MAE. Output is a versioned JSON comparison document. No model-serving runtime is needed.

@@ -1,8 +1,8 @@
 [package]
 name = "quantization-calibrator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Bounded-memory streaming activation calibration and quantization planning"
+description = "Bounded-memory activation-trace quantization calibration planner"
 license = "MIT"
 
 [lib]
