@@ -17,6 +17,7 @@ impl Drop for Gateway {
 #[tokio::test]
 async fn forwards_and_caches_real_http_upstream_response() {
     let upstream = StdListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let hits = {
         use axum::{routing::post, Json, Router};
