@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asyncio-leak-auditor"
+version = "0.1.0"
+description = "Bounded JSONL analyzer for asyncio task lifecycle traces"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+asyncio-leak-auditor = "asyncio_leak_auditor.cli:main"
+
+[tool.setuptools]
+packages = ["asyncio_leak_auditor"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
