@@ -1,0 +1,14 @@
+[package]
+name = "bounded-queue-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded MPMC queue algorithms and reproducible contention benchmarks"
+license = "MIT"
+
+[lib]
+name = "bounded_queue_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "queue-lab"
+path = "src/main.rs"
