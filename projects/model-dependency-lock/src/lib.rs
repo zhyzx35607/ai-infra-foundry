@@ -228,6 +228,8 @@ pub fn verify(lock_path: &Path, registries: &[Registry]) -> Result<Lockfile, Err
         if !ids.insert(a.identity.clone()) {
             return Err(Error::Invalid(format!("duplicate identity {}", a.identity)));
         }
+    }
+    for a in &lock.artifacts {
         let found = registries.iter().flat_map(|r| &r.artifacts).any(|x| {
             x.identity == a.identity
                 && x.kind == a.kind
