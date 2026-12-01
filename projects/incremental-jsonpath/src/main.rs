@@ -1,8 +1,9 @@
-use incremental_jsonpath::{evaluate_text, parse, Limits};
+use incremental_jsonpath::{evaluate_text, materializing_reference, parse, Limits};
 use std::{
     env, fs,
     io::{self, Read},
     process,
+    time::Instant,
 };
 fn main() {
     if let Err(e) = run() {
@@ -10,7 +11,7 @@ fn main() {
             "{}",
             serde_json::json!({"error":{"code":"CLI","message":e}})
         );
-        process::exit(2);
+        process::exit(2)
     }
 }
 fn run() -> Result<(), String> {
@@ -61,12 +62,12 @@ fn run() -> Result<(), String> {
                 println!(
                     "{}",
                     serde_json::json!({"value":m.value,"start":m.start,"end":m.end})
-                );
+                )
             } else {
                 println!(
                     "{}",
                     serde_json::to_string(&m.value).map_err(|e| e.to_string())?
-                );
+                )
             }
         }
     }
@@ -81,13 +82,20 @@ fn benchmark(n: usize) -> Result<(), String> {
             .join(",")
     );
     let ast = parse("$.items[*]").map_err(|e| e.to_string())?;
-    let limits = Limits::default();
-    let start = std::time::Instant::now();
+    let limits = Limits {
+        max_matches: n.max(1),
+        max_input_bytes: input.len().max(1),
+        ..Limits::default()
+    };
+    let start = Instant::now();
     let streamed = evaluate_text(&input, &ast, &limits).map_err(|e| e.to_string())?;
-    let elapsed = start.elapsed().as_micros();
+    let stream_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let materialized = materializing_reference(&input, &ast, &limits).map_err(|e| e.to_string())?;
+    let materialized_us = start.elapsed().as_micros();
     println!(
         "{}",
-        serde_json::json!({"count":n,"input_bytes":input.len(),"matches":streamed.len(),"elapsed_micros":elapsed})
+        serde_json::json!({"count":n,"input_bytes":input.len(),"matches":streamed.len(),"streaming_micros":stream_us,"materializing_reference_micros":materialized_us,"results_equal":streamed.iter().map(|m|&m.value).eq(materialized.iter())})
     );
     Ok(())
 }
