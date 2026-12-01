@@ -1,4 +1,4 @@
-use gpu_kernel_autotune::{search, Device, PlanInput, Search, SyntheticCost, Workload};
+use gpu_kernel_autotune::{search, Device, KernelResources, PlanInput, Search, Workload};
 use std::time::Instant;
 
 fn main() {
@@ -14,10 +14,15 @@ fn main() {
         state
     };
     let input = PlanInput {
+        schema_version: 1,
         workload: Workload {
             name: "seeded-vector".into(),
             elements: 1 + next() % 1_000_000,
             bytes_per_element: 4,
+        },
+        resources: KernelResources {
+            registers_per_thread: 32,
+            static_shared_memory: 0,
         },
         device: Device {
             name: "portable-sim".into(),
@@ -35,10 +40,11 @@ fn main() {
             block_sizes: vec![32, 64, 128, 256, 512, 1024, 2048],
             shared_memory: vec![0, 1024, 8192, 65536],
         },
+        timings: vec![],
         seed,
     };
     let start = Instant::now();
-    let plan = search(&input, &SyntheticCost);
+    let plan = search(&input).expect("valid synthetic input");
     let elapsed = start.elapsed();
     println!("seed={} elements={} examined={} feasible={} rejected={} reduction={:.1}% elapsed_us={} candidates_per_second={:.0}", seed, input.workload.elements, plan.examined, plan.candidates.len(), plan.rejected.len(), (plan.rejected.len() as f64 / plan.examined as f64) * 100.0, elapsed.as_micros(), plan.examined as f64 / elapsed.as_secs_f64());
 }

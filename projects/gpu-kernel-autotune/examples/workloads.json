@@ -1,1 +1,20 @@
-{"workload":{"name":"vector-add","elements":1048576,"bytes_per_element":12},"device":{"name":"portable-sim","max_threads_per_block":1024,"max_block_dim":[1024,1024,64],"max_grid_dim":[2147483647,65535,65535],"shared_memory_per_block":49152,"registers_per_sm":65536,"shared_memory_per_sm":98304,"max_threads_per_sm":2048,"max_blocks_per_sm":16,"multiprocessors":80},"search":{"block_sizes":[32,64,128,256,512,1024,2048],"shared_memory":[0,1024,8192,65536]},"seed":42}
+{
+  "schema_version": 1,
+  "workload": { "name": "vector-add", "elements": 1048576, "bytes_per_element": 12 },
+  "device": {
+    "name": "portable-sim",
+    "max_threads_per_block": 1024,
+    "max_block_dim": [1024, 1024, 64],
+    "max_grid_dim": [2147483647, 65535, 65535],
+    "shared_memory_per_block": 49152,
+    "registers_per_sm": 65536,
+    "shared_memory_per_sm": 98304,
+    "max_threads_per_sm": 2048,
+    "max_blocks_per_sm": 16,
+    "multiprocessors": 80
+  },
+  "resources": { "registers_per_thread": 32, "static_shared_memory": 0 },
+  "search": { "block_sizes": [32, 64, 128, 256, 512, 1024, 2048], "shared_memory": [0, 1024, 8192, 65536] },
+  "timings": [],
+  "seed": 42
+}
