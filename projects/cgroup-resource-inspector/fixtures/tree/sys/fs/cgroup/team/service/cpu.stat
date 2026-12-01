@@ -1,0 +1,4 @@
+usage_usec 900
+nr_periods 12
+nr_throttled 4
+throttled_usec 70
