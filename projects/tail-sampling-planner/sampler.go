@@ -148,6 +148,21 @@ func (e *Engine) Decide(id string) Decision {
 	}
 	return e.finish(id, out, reason)
 }
+
+// Finalize decides every buffered trace in trace-ID order. This is useful for
+// finite replays where no later span will advance residence-time expiry.
+func (e *Engine) Finalize() []Decision {
+	ids := make([]string, 0, len(e.traces))
+	for id := range e.traces {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]Decision, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, e.Decide(id))
+	}
+	return out
+}
 func sample(id string, seed uint64) float64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(id))

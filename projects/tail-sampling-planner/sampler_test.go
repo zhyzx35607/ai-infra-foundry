@@ -42,3 +42,26 @@ func TestPolicyCapacityAndExpiry(t *testing.T) {
 	}
 	t.Fatal("expected capacity eviction")
 }
+
+func TestFinalizeDecidesBufferedTracesInStableOrder(t *testing.T) {
+	e, err := New(Limits{MaxTraces: 4, MaxSpans: 4, MaxBytes: 10000, Residence: time.Hour}, Policy{KeepErrors: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1, 0)
+	for _, id := range []string{"z", "a"} {
+		if err := e.Add(Span{TraceID: id, At: now, Error: id == "z"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := e.Finalize()
+	if len(got) != 2 || got[0].TraceID != "a" || got[1].TraceID != "z" {
+		t.Fatalf("finalized decisions: %+v", got)
+	}
+	if got[0].Outcome != "dropped" || got[1].Reason != "error" {
+		t.Fatalf("policy decisions: %+v", got)
+	}
+	if traces, bytes := e.Stats(); traces != 0 || bytes != 0 {
+		t.Fatalf("buffer after finalize: traces=%d bytes=%d", traces, bytes)
+	}
+}

@@ -36,26 +36,26 @@ func main() {
 		}
 		fatal(sc.Err())
 	}
-	// Resolve buffered traces in trace-ID order so decision output is reproducible.
-	ids := map[string]bool{}
-	for _, d := range e.Decisions() {
-		ids[d.TraceID] = true
-	}
-	_ = ids
-	// Input IDs are collected directly in replay mode for stable finalization.
-	if *file == "" {
-		for i := 0; i < 200; i++ {
-			e.Decide(fmt.Sprintf("trace-%04d", i))
-		}
-	} else {
-		fmt.Fprintln(os.Stderr, "JSONL traces expire through residence limits; advance timestamps to trigger completion")
-	}
+	// Finite replays decide remaining traces at EOF in stable trace-ID order.
+	e.Finalize()
 	enc := json.NewEncoder(os.Stdout)
 	for _, d := range e.Decisions() {
 		fatal(enc.Encode(d))
 	}
 	traces, bytes := e.Stats()
-	fmt.Fprintf(os.Stderr, "buffered_traces=%d buffered_bytes=%d decisions=%d\n", traces, bytes, len(e.Decisions()))
+	decisions := e.Decisions()
+	kept, attribution := 0, map[string]int{}
+	for _, d := range decisions {
+		if d.Outcome == "sampled" {
+			kept++
+		}
+		attribution[d.Reason]++
+	}
+	rate := 0.0
+	if len(decisions) > 0 {
+		rate = float64(kept) / float64(len(decisions))
+	}
+	fmt.Fprintf(os.Stderr, "buffered_traces=%d buffered_bytes=%d decisions=%d retained=%d retention_rate=%.6f policy_attribution=%v\n", traces, bytes, len(decisions), kept, rate, attribution)
 }
 func fatal(err error) {
 	if err != nil {
