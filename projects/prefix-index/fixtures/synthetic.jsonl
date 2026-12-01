@@ -1,0 +1,7 @@
+{"op":"insert","tokens":[10,20],"artifact":{"id":"prefix-10-20","kind":"kv-prefix","location":"segments/a","bytes":4096,"generation":1}}
+{"op":"insert","tokens":[10,20,30],"artifact":{"id":"prefix-10-20-30","kind":"kv-prefix","location":"segments/b","bytes":6144,"generation":1}}
+{"op":"request","tokens":[10,20,30,40,50]}
+{"op":"request","tokens":[10,20,99]}
+{"op":"request","tokens":[7,8,9]}
+{"op":"invalidate","tokens":[10,20,30]}
+{"op":"request","tokens":[10,20,30,40]}
