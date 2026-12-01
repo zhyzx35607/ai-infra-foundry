@@ -19,6 +19,14 @@ enum Command {
         input: Option<PathBuf>,
         #[arg(long, default_value_t = 8192)]
         kv_capacity: u32,
+        #[arg(long, default_value_t = 256)]
+        queue_capacity: usize,
+        #[arg(long, default_value_t = 2048)]
+        prefill_token_budget: u32,
+        #[arg(long, default_value_t = 64)]
+        decode_token_budget: u32,
+        #[arg(long, default_value_t = 32)]
+        max_batch_size: usize,
     },
     Generate {
         #[arg(short, long, default_value_t = 32)]
@@ -35,7 +43,14 @@ fn main() -> anyhow::Result<()> {
                 writeln!(out, "{}", serde_json::to_string(&item)?)?;
             }
         }
-        Command::Run { input, kv_capacity } => {
+        Command::Run {
+            input,
+            kv_capacity,
+            queue_capacity,
+            prefill_token_budget,
+            decode_token_budget,
+            max_batch_size,
+        } => {
             let source = if let Some(path) = input {
                 fs::read_to_string(path)?
             } else {
@@ -52,6 +67,10 @@ fn main() -> anyhow::Result<()> {
                 items,
                 Config {
                     kv_capacity,
+                    queue_capacity,
+                    prefill_token_budget,
+                    decode_token_budget,
+                    max_batch_size,
                     ..Config::default()
                 },
             );

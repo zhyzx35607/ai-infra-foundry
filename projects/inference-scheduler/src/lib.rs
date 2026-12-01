@@ -25,6 +25,7 @@ pub enum RejectReason {
     InvalidLength,
     Capacity,
     QueueFull,
+    DeadlineTooShort,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +96,7 @@ struct Active {
     generated: u32,
     admitted_at: u64,
     prefilling: bool,
+    last_scheduled: u64,
 }
 
 pub struct Scheduler {
@@ -103,6 +105,7 @@ pub struct Scheduler {
     reserved: u32,
     active: HashMap<String, Active>,
     order: VecDeque<String>,
+    seen_ids: std::collections::HashSet<String>,
     counters: Counters,
 }
 
@@ -114,6 +117,7 @@ impl Scheduler {
             reserved: 0,
             active: HashMap::new(),
             order: VecDeque::new(),
+            seen_ids: std::collections::HashSet::new(),
             counters: Counters::default(),
         }
     }
@@ -126,7 +130,12 @@ impl Scheduler {
 
     pub fn submit(&mut self, req: Request) -> Decision {
         let id = req.id.clone();
-        let reason = if self.active.contains_key(&id) {
+        let queue_size = self
+            .active
+            .values()
+            .filter(|active| active.prefilling)
+            .count();
+        let reason = if self.seen_ids.contains(&id) {
             Some(RejectReason::DuplicateId)
         } else if req.prompt_tokens == 0 || req.max_new_tokens == 0 {
             Some(RejectReason::InvalidLength)
@@ -140,7 +149,9 @@ impl Scheduler {
                 > self.config.kv_capacity
         {
             Some(RejectReason::Capacity)
-        } else if self.active.len() >= self.config.queue_capacity {
+        } else if req.deadline <= self.now {
+            Some(RejectReason::DeadlineTooShort)
+        } else if queue_size >= self.config.queue_capacity {
             Some(RejectReason::QueueFull)
         } else {
             None
@@ -162,9 +173,11 @@ impl Scheduler {
                 generated: 0,
                 admitted_at: self.now,
                 prefilling: true,
+                last_scheduled: self.now,
                 req,
             },
         );
+        self.seen_ids.insert(id.clone());
         self.order.push_back(id.clone());
         self.counters.admitted += 1;
         Decision::Admitted {
@@ -215,9 +228,9 @@ impl Scheduler {
                 self.active.get(id).map(|a| {
                     (
                         id.clone(),
-                        a.req.priority
+                        i64::from(a.req.priority)
                             + ((self.now - a.admitted_at) / self.config.priority_aging_ticks.max(1))
-                                as i32,
+                                as i64,
                         a.prefilling,
                         a.remaining_prompt,
                     )
@@ -230,7 +243,10 @@ impl Scheduler {
                 continue;
             }
             budget -= tokens;
-            self.active.get_mut(&id).unwrap().prefilling = false;
+            if let Some(active) = self.active.get_mut(&id) {
+                active.prefilling = false;
+                active.last_scheduled = self.now;
+            }
             prefill.push(id);
         }
         let mut decodes: Vec<_> = self
@@ -240,22 +256,28 @@ impl Scheduler {
             .map(|(id, a)| {
                 (
                     id.clone(),
-                    a.req.priority
+                    i64::from(a.req.priority)
                         + ((self.now - a.admitted_at) / self.config.priority_aging_ticks.max(1))
-                            as i32,
+                            as i64,
+                    a.last_scheduled,
                 )
             })
             .collect();
-        decodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        decodes.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         let mut decode_budget = self.config.decode_token_budget;
         let mut complete = Vec::new();
-        for (id, _) in decodes.into_iter().take(self.config.max_batch_size) {
+        for (id, _, _) in decodes.into_iter().take(self.config.max_batch_size) {
             if decode_budget == 0 {
                 break;
             }
             decode_budget -= 1;
             if let Some(a) = self.active.get_mut(&id) {
                 a.generated += 1;
+                a.last_scheduled = self.now;
                 self.counters.generated_tokens += 1;
                 self.counters.queue_delay_ticks += self.now.saturating_sub(a.admitted_at);
                 decode.push(id.clone());
