@@ -68,7 +68,9 @@ impl PrefixCache {
         let mut offset = 0;
         let mut best = None;
         while offset < tokens.len() {
-            let next = *self.nodes[node].children.get(&tokens[offset])?;
+            let Some(&next) = self.nodes[node].children.get(&tokens[offset]) else {
+                break;
+            };
             let edge = &self.nodes[next].edge;
             let common = edge.iter().zip(&tokens[offset..]).take_while(|(a, b)| a == b).count();
             if common != edge.len() {
@@ -84,7 +86,7 @@ impl PrefixCache {
         }
         let (key, length) = best?;
         let entry = self.entries.get_mut(&key)?;
-        entry.refs += 1;
+        entry.refs = entry.refs.saturating_add(1);
         entry.last_used = self.tick;
         Some((length, Lease { key }))
     }
@@ -266,6 +268,16 @@ mod tests {
         assert_eq!(cache.insert(&[9], 5, 1), Admission::Admitted);
         assert_eq!(cache.entry_count(), 3);
         assert_eq!(cache.lookup(&[1, 2, 3, 4]).unwrap().0, 4);
+    }
+
+    #[test]
+    fn lookup_keeps_longest_hit_when_query_branches_away() {
+        let mut cache = PrefixCache::new(8, Policy::Lru);
+        assert_eq!(cache.insert(&[1, 2, 3], 1, 3), Admission::Admitted);
+        assert_eq!(cache.insert(&[1, 2, 8], 1, 3), Admission::Admitted);
+        let (length, lease) = cache.lookup(&[1, 2, 3, 99]).unwrap();
+        assert_eq!(length, 3);
+        assert!(cache.release(lease));
     }
 
     #[test]
