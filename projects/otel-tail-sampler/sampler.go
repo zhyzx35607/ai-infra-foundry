@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,20 +32,15 @@ type traceState struct {
 	status      map[uint64]bool
 	attrs       map[string]string
 	latency     time.Duration
-	hasTime     bool
 }
-type bufferedSpan struct {
-	raw, resourceRaw, scopeRaw []byte
-}
+type bufferedSpan struct{ raw []byte }
 type shard struct {
 	sync.Mutex
 	traces map[[16]byte]*traceState
-	bytes  int
 }
 type Metrics struct {
 	Received, Kept, Dropped, Timeouts, Overflows, ShutdownFlush, ShutdownDrop atomic.Int64
-	ExportErrors                                                              atomic.Int64
-	BufferedTraces, BufferedBytes                                             atomic.Int64
+	ExportErrors, BufferedTraces, BufferedBytes                               atomic.Int64
 }
 type Snapshot struct{ Received, Kept, Dropped, Timeouts, Overflows, ExportErrors, ShutdownFlush, ShutdownDrop, BufferedTraces, BufferedBytes int64 }
 
@@ -52,14 +49,13 @@ func (m *Metrics) Snapshot() Snapshot {
 }
 
 type Sampler struct {
-	cfg     Config
-	shards  []shard
-	metrics Metrics
-	out     func([]byte) error
-	stop    chan struct{}
-	done    chan struct{}
-	mu      sync.Mutex
-	closed  bool
+	cfg        Config
+	shards     []shard
+	metrics    Metrics
+	out        func([]byte) error
+	stop, done chan struct{}
+	mu         sync.Mutex
+	closed     bool
 }
 
 func New(cfg Config, output func([]byte) error) (*Sampler, error) {
@@ -94,15 +90,17 @@ func (s *Sampler) index(id [16]byte) int {
 	_, _ = h.Write(id[:])
 	return int(h.Sum32() % uint32(len(s.shards)))
 }
+
+// Ingest validates the complete request before mutating buffered state. A global
+// mutex makes count/byte admission atomic while shard locks protect each trace.
 func (s *Sampler) Ingest(b []byte) error {
-	rs, spans, e := parseRequest(b)
-	if e != nil {
-		return e
+	_, spans, err := parseRequest(b)
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	defer s.mu.Unlock()
+	if s.closed {
 		return ErrClosed
 	}
 	s.metrics.Received.Add(int64(len(spans)))
@@ -111,29 +109,39 @@ func (s *Sampler) Ingest(b []byte) error {
 		byID[sp.traceID] = append(byID[sp.traceID], sp)
 	}
 	for id, group := range byID {
+		sz := totalSpanBytes(group)
+		if sz > s.cfg.MaxTraceBytes {
+			s.metrics.Overflows.Add(1)
+			s.metrics.Dropped.Add(int64(len(group)))
+			continue
+		}
 		sh := &s.shards[s.index(id)]
 		sh.Lock()
 		t := sh.traces[id]
 		if t == nil {
+			if s.cfg.Overflow == "drop-newest" && (s.metrics.BufferedTraces.Load() >= int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load()+int64(sz) > int64(s.cfg.MaxBytes)) {
+				sh.Unlock()
+				s.metrics.Overflows.Add(1)
+				s.metrics.Dropped.Add(int64(len(group)))
+				continue
+			}
 			t = &traceState{first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}}
 			sh.traces[id] = t
 			s.metrics.BufferedTraces.Add(1)
 		}
-		t.last = time.Now()
-		if t.size+totalSpanBytes(group) > s.cfg.MaxTraceBytes {
+		if t.size+sz > s.cfg.MaxTraceBytes {
 			delete(sh.traces, id)
 			s.metrics.BufferedTraces.Add(-1)
 			s.metrics.BufferedBytes.Add(-int64(t.size))
-			sh.bytes -= t.size
-			s.metrics.Overflows.Add(1)
 			s.metrics.Dropped.Add(int64(len(t.spans) + len(group)))
+			s.metrics.Overflows.Add(1)
 			sh.Unlock()
 			continue
 		}
+		t.last = time.Now()
 		for _, sp := range group {
-			t.spans = append(t.spans, bufferedSpan{raw: sp.wire, resourceRaw: sp.resourceRaw, scopeRaw: sp.scopeRaw})
+			t.spans = append(t.spans, bufferedSpan{raw: sp.wire})
 			t.size += len(sp.wire)
-			sh.bytes += len(sp.wire)
 			t.status[sp.status] = true
 			if sp.status == 2 {
 				t.err = true
@@ -143,41 +151,40 @@ func (s *Sampler) Ingest(b []byte) error {
 			}
 			if sp.start > 0 && sp.end >= sp.start {
 				d := time.Duration(sp.end - sp.start)
-				if !t.hasTime || d > t.latency {
+				if d > t.latency {
 					t.latency = d
 				}
-				t.hasTime = true
 			}
 		}
-		_ = rs
-		s.metrics.BufferedBytes.Add(int64(totalSpanBytes(group)))
+		s.metrics.BufferedBytes.Add(int64(sz))
 		sh.Unlock()
 	}
 	s.enforceBounds()
 	return nil
 }
-func totalSpanBytes(s []span) int {
+func totalSpanBytes(spans []span) int {
 	n := 0
-	for _, x := range s {
+	for _, x := range spans {
 		n += len(x.wire)
 	}
 	return n
 }
+
 func (s *Sampler) enforceBounds() {
 	for s.metrics.BufferedTraces.Load() > int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load() > int64(s.cfg.MaxBytes) {
-		var chosen *shard
-		var id [16]byte
-		var oldest time.Time
+		var victim [16]byte
+		var victimShard *shard
+		var stamp time.Time
 		found := false
 		for i := range s.shards {
 			sh := &s.shards[i]
 			sh.Lock()
-			for k, t := range sh.traces {
-				if !found || t.first.Before(oldest) {
+			for id, t := range sh.traces {
+				if !found || (s.cfg.Overflow == "oldest" && t.first.Before(stamp)) || (s.cfg.Overflow == "drop-newest" && t.first.After(stamp)) {
+					victim = id
+					victimShard = sh
+					stamp = t.first
 					found = true
-					chosen = sh
-					id = k
-					oldest = t.first
 				}
 			}
 			sh.Unlock()
@@ -185,39 +192,25 @@ func (s *Sampler) enforceBounds() {
 		if !found {
 			return
 		}
-		chosen.Lock()
-		t := chosen.traces[id]
+		sh := victimShard
+		sh.Lock()
+		t := sh.traces[victim]
 		if t != nil {
-			if s.cfg.Overflow == "drop-newest" { // Evict the just-created/latest trace when it violates the global bound.
-				var newestID [16]byte
-				var newest time.Time
-				for k, x := range chosen.traces {
-					if x.first.After(newest) {
-						newest = x.first
-						newestID = k
-					}
-				}
-				if newestID != ([16]byte{}) {
-					id = newestID
-					t = chosen.traces[id]
-				}
-			}
-			delete(chosen.traces, id)
-			chosen.bytes -= t.size
+			delete(sh.traces, victim)
 			s.metrics.BufferedBytes.Add(-int64(t.size))
 			s.metrics.BufferedTraces.Add(-1)
 			s.metrics.Overflows.Add(1)
-			s.metrics.Dropped.Add(1)
+			s.metrics.Dropped.Add(int64(len(t.spans)))
 		}
-		chosen.Unlock()
+		sh.Unlock()
 	}
 }
 func (s *Sampler) keep(t *traceState) bool {
 	if s.cfg.KeepErrors && t.err {
 		return true
 	}
-	for _, code := range s.cfg.KeepStatusCodes {
-		if t.status[code] {
+	for _, c := range s.cfg.KeepStatusCodes {
+		if t.status[c] {
 			return true
 		}
 	}
@@ -231,6 +224,14 @@ func (s *Sampler) keep(t *traceState) bool {
 	}
 	return false
 }
+func (s *Sampler) encodeTrace(t *traceState) []byte {
+	var scope, resource []byte
+	for _, sp := range t.spans {
+		scope = append(scope, bytesField(2, sp.raw)...)
+	}
+	resource = bytesField(2, scope)
+	return bytesField(1, resource)
+}
 func (s *Sampler) flush(sh *shard, id [16]byte, timeout, shutdown bool) {
 	sh.Lock()
 	t := sh.traces[id]
@@ -239,23 +240,14 @@ func (s *Sampler) flush(sh *shard, id [16]byte, timeout, shutdown bool) {
 		return
 	}
 	delete(sh.traces, id)
-	sh.bytes -= t.size
-	s.metrics.BufferedBytes.Add(-int64(t.size))
 	s.metrics.BufferedTraces.Add(-1)
+	s.metrics.BufferedBytes.Add(-int64(t.size))
 	sh.Unlock()
 	keep := s.keep(t)
-	if keep {
-		var payload []byte
-		for _, bs := range t.spans {
-			scope := bytesField(2, bs.raw)
-			resource := bytesField(2, scope)
-			payload = append(payload, bytesField(1, resource)...)
-		}
-		if len(payload) > 0 && s.out != nil {
-			if e := s.out(payload); e != nil {
-				s.metrics.ExportErrors.Add(1)
-				keep = false
-			}
+	if keep && s.out != nil {
+		if err := s.out(s.encodeTrace(t)); err != nil {
+			s.metrics.ExportErrors.Add(1)
+			keep = false
 		}
 	}
 	if keep {
@@ -286,7 +278,7 @@ func (s *Sampler) expirer() {
 			for i := range s.shards {
 				sh := &s.shards[i]
 				sh.Lock()
-				ids := make([][16]byte, 0)
+				ids := [][16]byte{}
 				for id, t := range sh.traces {
 					if now.Sub(t.last) >= s.cfg.TraceTimeout {
 						ids = append(ids, id)
@@ -301,13 +293,10 @@ func (s *Sampler) expirer() {
 	}
 }
 func minDuration(a, b time.Duration) time.Duration {
-	if a <= 0 {
+	if a <= 0 || a > b {
 		return b
 	}
-	if a < b {
-		return a
-	}
-	return b
+	return a
 }
 func (s *Sampler) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
@@ -346,18 +335,26 @@ func (s *Sampler) Handler(next func([]byte) error) http.Handler {
 			http.Error(w, "POST required", 405)
 			return
 		}
-		if r.Header.Get("Content-Type") != "application/x-protobuf" && r.Header.Get("Content-Type") != "application/protobuf" {
+		ct := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
+		if ct != "application/x-protobuf" && ct != "application/protobuf" {
 			http.Error(w, "unsupported content type", 415)
 			return
 		}
-		b, e := readBounded(r, 16<<20)
-		if e != nil {
-			http.Error(w, e.Error(), 413)
-			return
-		}
-		e = s.Ingest(b)
+		b, e := io.ReadAll(io.LimitReader(r.Body, (16<<20)+1))
 		if e != nil {
 			http.Error(w, e.Error(), 400)
+			return
+		}
+		if len(b) > 16<<20 {
+			http.Error(w, "request too large", 413)
+			return
+		}
+		if e = s.Ingest(b); e != nil {
+			if errors.Is(e, ErrClosed) {
+				http.Error(w, e.Error(), 503)
+			} else {
+				http.Error(w, e.Error(), 400)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-protobuf")
@@ -365,30 +362,13 @@ func (s *Sampler) Handler(next func([]byte) error) http.Handler {
 		_, _ = w.Write([]byte{0x0a, 0x00})
 	})
 }
-func readBounded(r *http.Request, n int64) ([]byte, error) {
-	b := make([]byte, 0)
-	buf := make([]byte, 32<<10)
-	for {
-		m, e := r.Body.Read(buf)
-		if len(b)+m > int(n) {
-			return nil, errors.New("request too large")
-		}
-		b = append(b, buf[:m]...)
-		if e != nil {
-			if e.Error() == "EOF" {
-				return b, nil
-			}
-			return nil, e
-		}
-	}
-}
 func (s *Sampler) MetricsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m := s.metrics.Snapshot()
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		lines := [][2]string{{"otel_tail_received_spans_total", strconv.FormatInt(m.Received, 10)}, {"otel_tail_kept_spans_total", strconv.FormatInt(m.Kept, 10)}, {"otel_tail_dropped_spans_total", strconv.FormatInt(m.Dropped, 10)}, {"otel_tail_timeouts_total", strconv.FormatInt(m.Timeouts, 10)}, {"otel_tail_overflows_total", strconv.FormatInt(m.Overflows, 10)}, {"otel_tail_export_errors_total", strconv.FormatInt(m.ExportErrors, 10)}, {"otel_tail_shutdown_flush_total", strconv.FormatInt(m.ShutdownFlush, 10)}, {"otel_tail_shutdown_drop_total", strconv.FormatInt(m.ShutdownDrop, 10)}, {"otel_tail_buffered_traces", strconv.FormatInt(m.BufferedTraces, 10)}, {"otel_tail_buffered_bytes", strconv.FormatInt(m.BufferedBytes, 10)}}
 		for _, x := range lines {
-			_, _ = w.Write([]byte(x[0] + " " + x[1] + "\n"))
+			_, _ = io.WriteString(w, x[0]+" "+x[1]+"\n")
 		}
 	})
 }

@@ -134,6 +134,37 @@ func TestPerTraceOverflowAndAttributePolicy(t *testing.T) {
 		t.Fatalf("unexpected overflow: %+v", s.Metrics().Snapshot())
 	}
 }
+
+func TestForwardedOTLPIsValidAndPreservesAllSpans(t *testing.T) {
+	var got []byte
+	s, _ := newTest(t, Config{MaxTraces: 10, MaxBytes: 1 << 20, MaxTraceBytes: 1 << 16, TraceTimeout: time.Hour, KeepErrors: true})
+	s.out = func(b []byte) error { got = append([]byte(nil), b...); return nil }
+	if err := s.Ingest(request(testSpan(8, 0, false), testSpan(8, 2, true))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, spans, err := parseRequest(got)
+	if err != nil {
+		t.Fatalf("forwarded request is invalid OTLP protobuf: %v", err)
+	}
+	if len(spans) != 2 {
+		t.Fatalf("forwarded spans=%d, want complete trace", len(spans))
+	}
+}
+
+func TestIngestRejectsOversizedTraceWithoutLeakingBuffer(t *testing.T) {
+	s, _ := newTest(t, Config{MaxTraces: 2, MaxBytes: 1 << 20, MaxTraceBytes: 64, TraceTimeout: time.Hour})
+	defer s.Shutdown(context.Background())
+	if err := s.Ingest(request(testSpan(9, 0, false))); err != nil {
+		t.Fatal(err)
+	}
+	m := s.Metrics().Snapshot()
+	if m.BufferedTraces != 1 || m.BufferedBytes == 0 || m.Overflows != 0 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
 func TestLatencyAndStatusPolicies(t *testing.T) {
 	for _, tc := range []struct {
 		name string
