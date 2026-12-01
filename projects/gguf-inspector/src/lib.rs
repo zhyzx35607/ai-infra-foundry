@@ -1,0 +1,336 @@
+use serde::Serialize;
+use std::collections::HashSet;
+use std::io::{self, Read, Seek, SeekFrom};
+
+const MAX_STRING: u64 = 64 * 1024 * 1024;
+const MAX_ARRAY_ITEMS: u64 = 10_000_000;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Invalid(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Invalid(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<io::Error> for Error {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub version: u32,
+    pub alignment: u32,
+    pub metadata: Vec<Metadata>,
+    pub tensors: Vec<Tensor>,
+    pub total_storage_bytes: u64,
+}
+#[derive(Debug, Serialize)]
+pub struct Metadata {
+    pub key: String,
+    pub value_type: u32,
+    pub value: serde_json::Value,
+}
+#[derive(Debug, Serialize)]
+pub struct Tensor {
+    pub name: String,
+    pub dimensions: Vec<u64>,
+    pub ggml_type: u32,
+    pub offset: u64,
+    pub absolute_offset: u64,
+    pub storage_bytes: u64,
+}
+
+struct Reader<R> {
+    inner: R,
+    pos: u64,
+    len: u64,
+}
+impl<R: Read + Seek> Reader<R> {
+    fn new(mut inner: R) -> Result<Self> {
+        let len = inner.seek(SeekFrom::End(0))?;
+        inner.seek(SeekFrom::Start(0))?;
+        Ok(Self { inner, pos: 0, len })
+    }
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        let end = self
+            .pos
+            .checked_add(n as u64)
+            .ok_or_else(|| Error::Invalid("file offset overflow".into()))?;
+        if end > self.len {
+            return Err(Error::Invalid(format!(
+                "truncated file at byte {}: need {} bytes, file has {}",
+                self.pos, n, self.len
+            )));
+        }
+        let mut v = vec![0; n];
+        self.inner.read_exact(&mut v)?;
+        self.pos = end;
+        Ok(v)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+    }
+    fn skip(&mut self, n: u64) -> Result<()> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| Error::Invalid("file offset overflow".into()))?;
+        if end > self.len {
+            return Err(Error::Invalid(format!(
+                "truncated file at byte {} while skipping {} bytes",
+                self.pos, n
+            )));
+        }
+        self.inner.seek(SeekFrom::Start(end))?;
+        self.pos = end;
+        Ok(())
+    }
+    fn string(&mut self) -> Result<String> {
+        let n = self.u64()?;
+        if n > MAX_STRING {
+            return Err(Error::Invalid(format!(
+                "string length {n} exceeds limit {MAX_STRING}"
+            )));
+        }
+        String::from_utf8(self.bytes(n as usize)?)
+            .map_err(|_| Error::Invalid("invalid UTF-8 string".into()))
+    }
+    fn value(&mut self, ty: u32, depth: usize) -> Result<serde_json::Value> {
+        if depth > 32 {
+            return Err(Error::Invalid("metadata array nesting exceeds 32".into()));
+        }
+        macro_rules! num {
+            ($t:ty, $n:expr) => {{
+                <$t>::from_le_bytes(self.bytes($n)?.try_into().unwrap())
+            }};
+        }
+        Ok(match ty {
+            0 => num!(u8, 1).into(),
+            1 => num!(i8, 1).into(),
+            2 => num!(u16, 2).into(),
+            3 => num!(i16, 2).into(),
+            4 => num!(u32, 4).into(),
+            5 => num!(i32, 4).into(),
+            6 => {
+                let x = f32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
+                if !x.is_finite() {
+                    return Err(Error::Invalid("non-finite metadata float".into()));
+                }
+                serde_json::Number::from_f64(x as f64).unwrap().into()
+            }
+            7 => match num!(u8, 1) {
+                0 => false.into(),
+                1 => true.into(),
+                _ => return Err(Error::Invalid("boolean metadata must be 0 or 1".into())),
+            },
+            8 => self.string()?.into(),
+            9 => {
+                let elem = self.u32()?;
+                if elem == 9 {
+                    return Err(Error::Invalid(
+                        "nested metadata arrays are not supported by GGUF".into(),
+                    ));
+                }
+                let n = self.u64()?;
+                if n > MAX_ARRAY_ITEMS {
+                    return Err(Error::Invalid(format!(
+                        "array length {n} exceeds limit {MAX_ARRAY_ITEMS}"
+                    )));
+                }
+                let mut a = Vec::with_capacity(n.min(1_000_000) as usize);
+                for _ in 0..n {
+                    a.push(self.value(elem, depth + 1)?);
+                }
+                a.into()
+            }
+            10 => num!(u64, 8).into(),
+            11 => num!(i64, 8).into(),
+            12 => {
+                let x = f64::from_le_bytes(self.bytes(8)?.try_into().unwrap());
+                serde_json::Number::from_f64(x)
+                    .ok_or_else(|| Error::Invalid("non-finite metadata float".into()))?
+                    .into()
+            }
+            _ => return Err(Error::Invalid(format!("unknown metadata value type {ty}"))),
+        })
+    }
+}
+
+fn type_layout(ty: u32) -> Option<(u64, u64)> {
+    Some(match ty {
+        0 => (1, 1),
+        1 => (1, 2),
+        2 => (32, 18),
+        3 => (32, 20),
+        6 => (32, 22),
+        7 => (32, 24),
+        8 => (32, 34),
+        9 => (32, 36),
+        10 => (256, 84),
+        11 => (256, 110),
+        12 => (256, 144),
+        13 => (256, 176),
+        14 => (256, 210),
+        15 => (256, 292),
+        16 => (256, 66),
+        17 => (256, 74),
+        18 => (256, 98),
+        19 => (256, 50),
+        20 => (32, 18),
+        21 => (256, 66),
+        22 => (256, 74),
+        23 => (256, 98),
+        24 => (256, 50),
+        25 => (256, 56),
+        26 => (256, 56),
+        27 => (256, 56),
+        28 => (256, 56),
+        29 => (256, 56),
+        30 => (256, 56),
+        31 => (256, 56),
+        32 => (256, 56),
+        33 => (256, 56),
+        34 => (256, 56),
+        _ => return None,
+    })
+}
+pub fn inspect<R: Read + Seek>(source: R) -> Result<Report> {
+    let mut r = Reader::new(source)?;
+    if r.bytes(4)? != b"GGUF" {
+        return Err(Error::Invalid("invalid GGUF magic".into()));
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        return Err(Error::Invalid(format!(
+            "unsupported GGUF version {version}"
+        )));
+    }
+    let tensor_count = r.u64()?;
+    let metadata_count = r.u64()?;
+    if tensor_count > MAX_ARRAY_ITEMS || metadata_count > MAX_ARRAY_ITEMS {
+        return Err(Error::Invalid("header count exceeds safety limit".into()));
+    }
+    let mut metadata = Vec::with_capacity(metadata_count.min(100_000) as usize);
+    let mut keys = HashSet::new();
+    let mut alignment = 32u32;
+    for _ in 0..metadata_count {
+        let key = r.string()?;
+        if !keys.insert(key.clone()) {
+            return Err(Error::Invalid(format!("duplicate metadata key {key:?}")));
+        }
+        let ty = r.u32()?;
+        let value = r.value(ty, 0)?;
+        if key == "general.alignment" {
+            let a = value.as_u64().ok_or_else(|| {
+                Error::Invalid("general.alignment must be an unsigned integer".into())
+            })?;
+            if a == 0 || a > u32::MAX as u64 || !a.is_power_of_two() {
+                return Err(Error::Invalid(
+                    "general.alignment must be a nonzero power of two".into(),
+                ));
+            }
+            alignment = a as u32;
+        }
+        metadata.push(Metadata {
+            key,
+            value_type: ty,
+            value,
+        });
+    }
+    let mut tensors = Vec::with_capacity(tensor_count.min(100_000) as usize);
+    let mut names = HashSet::new();
+    for _ in 0..tensor_count {
+        let name = r.string()?;
+        if !names.insert(name.clone()) {
+            return Err(Error::Invalid(format!("duplicate tensor name {name:?}")));
+        }
+        let ndim = r.u32()?;
+        if !(1..=4).contains(&ndim) {
+            return Err(Error::Invalid(format!(
+                "tensor {name:?} has invalid dimension count {ndim}"
+            )));
+        }
+        let mut dims = Vec::with_capacity(ndim as usize);
+        let mut elements = 1u64;
+        for _ in 0..ndim {
+            let d = r.u64()?;
+            if d == 0 {
+                return Err(Error::Invalid(format!(
+                    "tensor {name:?} has zero dimension"
+                )));
+            }
+            elements = elements
+                .checked_mul(d)
+                .ok_or_else(|| Error::Invalid(format!("tensor {name:?} element count overflow")))?;
+            dims.push(d);
+        }
+        let ty = r.u32()?;
+        let offset = r.u64()?;
+        let (block, bytes) = type_layout(ty).ok_or_else(|| {
+            Error::Invalid(format!("tensor {name:?} uses unsupported GGML type {ty}"))
+        })?;
+        if elements % block != 0 {
+            return Err(Error::Invalid(format!("tensor {name:?} element count {elements} is not divisible by type {ty} block size {block}")));
+        }
+        let storage = elements / block * bytes;
+        tensors.push(Tensor {
+            name,
+            dimensions: dims,
+            ggml_type: ty,
+            offset,
+            absolute_offset: 0,
+            storage_bytes: storage,
+        });
+    }
+    let data_start = r
+        .pos
+        .checked_add((alignment as u64 - 1))
+        .ok_or_else(|| Error::Invalid("data offset overflow".into()))?
+        & !(alignment as u64 - 1);
+    let mut total = 0u64;
+    for t in &mut tensors {
+        if t.offset % (alignment as u64) != 0 {
+            return Err(Error::Invalid(format!(
+                "tensor {:?} offset {} is not aligned to {alignment}",
+                t.name, t.offset
+            )));
+        }
+        t.absolute_offset = data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| Error::Invalid("tensor absolute offset overflow".into()))?;
+        let end = t
+            .absolute_offset
+            .checked_add(t.storage_bytes)
+            .ok_or_else(|| Error::Invalid("tensor end offset overflow".into()))?;
+        if end > r.len {
+            return Err(Error::Invalid(format!(
+                "tensor {:?} range {}..{} exceeds file size {}",
+                t.name, t.absolute_offset, end, r.len
+            )));
+        }
+        total = total
+            .checked_add(t.storage_bytes)
+            .ok_or_else(|| Error::Invalid("aggregate storage size overflow".into()))?;
+    }
+    Ok(Report {
+        version,
+        alignment,
+        metadata,
+        tensors,
+        total_storage_bytes: total,
+    })
+}
