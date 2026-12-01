@@ -1,0 +1,18 @@
+[package]
+name = "event-time-join-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic bounded event-time window joins with JSONL replay"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "event_time_join_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "event-time-join-engine"
+path = "src/main.rs"
