@@ -1,15 +1,9 @@
 # Model Router
 
-`model-router` is a standalone Go routing engine for inference endpoints. It filters endpoints by context size, output-token limits, input/output modalities, tool/JSON support, request price caps, and latency constraints. Remaining endpoints are ranked using a configurable weighted score over normalized estimated cost and EWMA latency.
+This standalone Rust crate routes requests across a supplied endpoint snapshot. Schema version 1 declares endpoint context and output limits, input/output modalities, tool and JSON support, token prices, latency, and health. Requests declare corresponding capability requirements and optional cost and latency caps.
 
-Endpoint outcomes update latency estimates and consecutive failure counts. A provider circuit opens at the configured failure threshold and becomes eligible again after its cooldown. `Router.Plan` returns the selected provider, scored alternatives, rejection explanations, and a fallback attempt plan whose timeouts fit within the request's overall deadline (or latency budget).
+Eligible endpoints receive a weighted score over normalized estimated cost and latency plus a health penalty. Endpoint names break equal-score ties. Every decision includes candidates with score components and a stable map of endpoint exclusion reasons. Decisions are pure for the same snapshot and request.
 
-Replay a JSON event/request trace with:
+Run tests with `cargo test --manifest-path projects/model-router/Cargo.toml --locked` and strict linting with `cargo clippy --manifest-path projects/model-router/Cargo.toml --all-targets --locked -- -D warnings`.
 
-```sh
-go run ./cmd/model-router -trace testdata/synthetic-trace.json
-```
-
-Durations in trace JSON are integer milliseconds. Each step has `at_ms` and exactly one of `event` or `request`. The report includes every decision, provider rejection/fallback reasons, and aggregate estimated cost and latency. The checked-in trace exercises deterministic cost/latency selection, capability filtering, circuit breaking, observed latency updates, and a deadline-limited fallback plan.
-
-Run validation from this directory with `go test ./...` and `go vet ./...`.
+Generate JSONL endpoint and request records with `cargo run --manifest-path projects/model-router/Cargo.toml -- generate --count 32 > /tmp/router.jsonl`. Replay with `cargo run --manifest-path projects/model-router/Cargo.toml --locked -- replay --input /tmp/router.jsonl`. Without `--input`, replay reads stdin. Each line is a versioned `snapshot` or a `request` record, and the snapshot must precede requests. Output contains one structured decision per request followed by summary metrics.
