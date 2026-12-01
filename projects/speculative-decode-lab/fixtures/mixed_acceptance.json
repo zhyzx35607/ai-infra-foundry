@@ -1,0 +1,13 @@
+{
+  "config": {
+    "draft_length": 4,
+    "acceptance_probability": 0.0,
+    "verifier_batch_ms": 2.0,
+    "verifier_token_ms": 0.8,
+    "draft_token_ms": 0.15,
+    "sampling": "stochastic",
+    "max_tokens": 24,
+    "seed": 2026
+  },
+  "acceptance": [0.92, 0.82, 0.70, 0.55]
+}
