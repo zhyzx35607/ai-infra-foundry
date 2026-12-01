@@ -1,2 +1,12 @@
-projects/inference-scheduler/target/
-projects/schema-diff-engine/target/
+target/
+**/target/
+.cargo-home/
+**/.cargo-home/
+.venv/
+venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+dist/
+*.rlib
+*.rmeta
