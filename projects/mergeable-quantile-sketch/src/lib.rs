@@ -40,7 +40,7 @@ impl Sketch {
     pub fn bin_count(&self) -> usize { self.bins.len() }
     pub fn width(&self) -> u8 { self.width }
     pub fn rank_error_bound(&self) -> f64 {
-        if self.count == 0 { 0.0 } else { 1.0 / (1u64 << self.width) as f64 + 1.0 / self.count as f64 }
+        if self.count == 0 { 0.0 } else { self.bins.values().copied().max().unwrap_or(0) as f64 / self.count as f64 }
     }
 
     pub fn insert(&mut self, value: f64) -> Result<(), String> {
@@ -121,17 +121,15 @@ impl Sketch {
         let capacity = 1usize << self.width;
         while self.bins.len() > capacity {
             let entries: Vec<_> = self.bins.iter().map(|(&v,&w)|(v,w)).collect();
-            let mut compacted = BTreeMap::new();
-            let group = 2;
-            for chunk in entries.chunks(group) {
-                let weight: u64 = chunk.iter().map(|(_,w)|*w).sum();
-                let middle = weight / 2;
-                let mut cumulative=0u64; let mut representative=chunk[0].0;
-                for &(value,w) in chunk { cumulative += w; if cumulative > middle { representative=value; break; } }
-                *compacted.entry(representative).or_insert(0) += weight;
-            }
-            if compacted.len() >= self.bins.len() { break; }
-            self.bins=compacted;
+            let pair = entries.windows(2).enumerate().min_by_key(|(_, pair)| pair[0].1.saturating_add(pair[1].1));
+            let Some((index, _)) = pair else { break; };
+            let left = entries[index];
+            let right = entries[index + 1];
+            let weight = left.1 + right.1;
+            let representative = if left.1 >= right.1 { left.0 } else { right.0 };
+            self.bins.remove(&left.0);
+            self.bins.remove(&right.0);
+            self.bins.insert(representative, weight);
         }
     }
 }
