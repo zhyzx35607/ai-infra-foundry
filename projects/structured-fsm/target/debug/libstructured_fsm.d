@@ -1,0 +1,1 @@
+/data/factory-workspaces/auto-20260529-foundry-structured-fsm/projects/structured-fsm/target/debug/libstructured_fsm.rlib: /data/factory-workspaces/auto-20260529-foundry-structured-fsm/projects/structured-fsm/src/lib.rs
