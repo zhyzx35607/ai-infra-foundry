@@ -55,13 +55,6 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
         ),
         (
             file(
-                r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[2],"data_offsets":[2,4]}}"#,
-                &[0; 4],
-            ),
-            "overlapping_ranges",
-        ),
-        (
-            file(
                 r#"{"w":{"dtype":"UNKNOWN","shape":[1],"data_offsets":[0,1]}}"#,
                 &[0],
             ),
@@ -77,6 +70,12 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
             code
         );
     }
+    let overlap = file(
+        r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[2],"data_offsets":[2,4]}}"#,
+        &[0; 4],
+    );
+    let report = inspect(Cursor::new(overlap), &Limits::default()).unwrap();
+    assert_eq!(report.diagnostics[0].code, "overlapping_ranges");
 }
 
 #[test]
@@ -158,6 +157,33 @@ fn detects_duplicate_names_in_json_before_map_conversion() {
             .code,
         "duplicate_name"
     );
+}
+
+#[test]
+fn bounds_dimensions_and_reports_uncovered_payload_with_ranges() {
+    let dimensional = file(
+        r#"{"w":{"dtype":"U8","shape":[1,1],"data_offsets":[0,1]}}"#,
+        &[0],
+    );
+    let limits = Limits {
+        max_dimensions: 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        inspect(Cursor::new(dimensional), &limits)
+            .unwrap_err()
+            .0
+            .code,
+        "dimension_count_limit"
+    );
+
+    let uncovered = file(
+        r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        &[0, 0],
+    );
+    let report = inspect(Cursor::new(uncovered), &Limits::default()).unwrap();
+    assert_eq!(report.diagnostics[0].code, "uncovered_payload");
+    assert_eq!(report.diagnostics[0].range, Some((0, 1)));
 }
 
 #[test]

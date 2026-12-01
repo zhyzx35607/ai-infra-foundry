@@ -1,5 +1,23 @@
-use safetensors_auditor::{inspect_shards, Limits, ShardReport};
-use std::{env, process::ExitCode};
+use safetensors_auditor::{inspect, inspect_shards, AuditError, Diagnostic, Limits, Report};
+use serde::Serialize;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+#[derive(Serialize)]
+struct FileResult {
+    path: String,
+    report: Option<Report>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    files: Vec<FileResult>,
+    diagnostics: Vec<Diagnostic>,
+}
 
 fn main() -> ExitCode {
     let mut limits = Limits::default();
@@ -19,12 +37,20 @@ fn main() -> ExitCode {
                 Some(v) => limits.max_tensors = v,
                 None => return usage(),
             },
+            "--max-dimensions" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_dimensions = v,
+                None => return usage(),
+            },
+            "--max-metadata-bytes" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_metadata_bytes = v,
+                None => return usage(),
+            },
             "--fail-on" => match args.next() {
                 Some(v) if ["never", "duplicate", "error"].contains(&v.as_str()) => fail_on = v,
                 _ => return usage(),
             },
             "-h" | "--help" => {
-                println!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--fail-on never|duplicate|error] FILE...");
+                println!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
                 return ExitCode::SUCCESS;
             }
             _ if arg.starts_with('-') => return usage(),
@@ -34,61 +60,148 @@ fn main() -> ExitCode {
     if paths.is_empty() {
         return usage();
     }
-    match inspect_shards(&paths, &limits) {
-        Ok(report) => {
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                print_human(&report);
-            }
-            let has_duplicates = !report.diagnostics.is_empty();
-            if has_duplicates && fail_on != "never" {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
+    let expanded = match expand_paths(&paths) {
+        Ok(paths) => paths,
         Err(error) => {
-            if json {
-                println!(
-                    "{{\"diagnostics\":[{}]}}",
-                    serde_json::to_string(&error.0).unwrap()
-                );
-            } else {
-                eprintln!("{}", error);
-            }
-            ExitCode::FAILURE
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
         }
+    };
+    let shard_result = inspect_shards(&expanded, &limits);
+    let mut summary = Summary {
+        files: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    match shard_result {
+        Ok(shards) => {
+            summary.diagnostics = shards.diagnostics;
+            for shard in shards.shards {
+                let mut diagnostics = shard
+                    .report
+                    .diagnostics
+                    .iter()
+                    .map(|d| Diagnostic {
+                        code: d.code,
+                        message: d.message.clone(),
+                        offset: d.offset,
+                        range: d.range,
+                    })
+                    .collect::<Vec<_>>();
+                summary.files.push(FileResult {
+                    path: shard.path,
+                    report: Some(shard.report),
+                    diagnostics: std::mem::take(&mut diagnostics),
+                });
+            }
+        }
+        Err(_) => {
+            for path in expanded {
+                match fs::File::open(&path)
+                    .map_err(AuditError::from)
+                    .and_then(|file| inspect(file, &limits))
+                {
+                    Ok(report) => {
+                        let diagnostics = report
+                            .diagnostics
+                            .iter()
+                            .map(|d| Diagnostic {
+                                code: d.code,
+                                message: d.message.clone(),
+                                offset: d.offset,
+                                range: d.range,
+                            })
+                            .collect();
+                        summary.files.push(FileResult {
+                            path: path.display().to_string(),
+                            report: Some(report),
+                            diagnostics,
+                        });
+                    }
+                    Err(error) => summary.files.push(FileResult {
+                        path: path.display().to_string(),
+                        report: None,
+                        diagnostics: vec![error.0],
+                    }),
+                }
+            }
+        }
+    }
+    let has_integrity_failures = summary
+        .files
+        .iter()
+        .any(|file| !file.diagnostics.is_empty())
+        || !summary.diagnostics.is_empty();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    } else {
+        print_summary(&summary);
+    }
+    let should_fail = match fail_on.as_str() {
+        "never" => false,
+        "duplicate" => !summary.diagnostics.is_empty(),
+        _ => has_integrity_failures,
+    };
+    if should_fail {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
-fn print_human(report: &ShardReport) {
-    for shard in &report.shards {
-        println!(
-            "{}: {} tensors, {} bytes (header {})",
-            shard.path,
-            shard.report.tensors.len(),
-            shard.report.file_size,
-            shard.report.header_bytes
-        );
-        for tensor in &shard.report.tensors {
+fn expand_paths(paths: &[String]) -> std::io::Result<Vec<PathBuf>> {
+    fn visit(path: &Path, output: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        if path.is_dir() {
+            let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                visit(&entry.path(), output)?;
+            }
+        } else if path.extension().is_some_and(|ext| ext == "safetensors") {
+            output.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+    let mut output = Vec::new();
+    for path in paths {
+        visit(Path::new(path), &mut output)?;
+    }
+    output.sort();
+    output.dedup();
+    Ok(output)
+}
+
+fn print_summary(summary: &Summary) {
+    for file in &summary.files {
+        if let Some(report) = &file.report {
             println!(
-                "  {} {} {:?} bytes={} range={}..{}",
-                tensor.name,
-                tensor.dtype,
-                tensor.shape,
-                tensor.byte_length,
-                tensor.start,
-                tensor.end
+                "{}: {} tensors, {} bytes (header {})",
+                file.path,
+                report.tensors.len(),
+                report.file_size,
+                report.header_bytes
             );
+            for tensor in &report.tensors {
+                println!(
+                    "  {} {} {:?} bytes={} range={}..{}",
+                    tensor.name,
+                    tensor.dtype,
+                    tensor.shape,
+                    tensor.byte_length,
+                    tensor.start,
+                    tensor.end
+                );
+            }
+        }
+        for diagnostic in &file.diagnostics {
+            println!("{}: {}", diagnostic.code, diagnostic.message);
         }
     }
-    for diagnostic in &report.diagnostics {
+    for diagnostic in &summary.diagnostics {
         println!("{}: {}", diagnostic.code, diagnostic.message);
     }
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--fail-on never|duplicate|error] FILE...");
+    eprintln!("usage: safetensors-auditor [--json] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
     ExitCode::from(2)
 }

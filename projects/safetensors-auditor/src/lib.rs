@@ -69,6 +69,7 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
 pub struct Limits {
     pub max_header_bytes: u64,
     pub max_tensors: usize,
+    pub max_dimensions: usize,
     pub max_metadata_bytes: usize,
     pub max_name_bytes: usize,
     /// Maximum bytes read for one checksum chunk.
@@ -82,6 +83,7 @@ impl Default for Limits {
         Self {
             max_header_bytes: 100 * 1024 * 1024,
             max_tensors: 100_000,
+            max_dimensions: 64,
             max_metadata_bytes: 16 * 1024 * 1024,
             max_name_bytes: 16 * 1024,
             checksum_chunk_bytes: 64 * 1024,
@@ -94,6 +96,10 @@ impl Default for Limits {
 pub struct Diagnostic {
     pub code: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -110,6 +116,8 @@ impl From<io::Error> for AuditError {
         Self(Diagnostic {
             code: "io_error",
             message: e.to_string(),
+            offset: None,
+            range: None,
         })
     }
 }
@@ -151,6 +159,17 @@ fn fail(code: &'static str, message: impl Into<String>) -> AuditError {
     AuditError(Diagnostic {
         code,
         message: message.into(),
+        offset: None,
+        range: None,
+    })
+}
+
+fn fail_range(code: &'static str, message: impl Into<String>, start: u64, end: u64) -> AuditError {
+    AuditError(Diagnostic {
+        code,
+        message: message.into(),
+        offset: Some(start),
+        range: Some((start, end)),
     })
 }
 
@@ -251,6 +270,16 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         }
     }
     let mut tensors = Vec::with_capacity(object.len().min(limits.max_tensors));
+    if object
+        .len()
+        .saturating_sub(usize::from(object.contains_key("__metadata__")))
+        > limits.max_tensors
+    {
+        return Err(fail(
+            "tensor_count_limit",
+            format!("tensor count exceeds limit {}", limits.max_tensors),
+        ));
+    }
     let mut names = HashSet::new();
     for (name, value) in object {
         if name == "__metadata__" {
@@ -303,6 +332,16 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
                 )
             })?;
         let mut dims = Vec::with_capacity(shape.len());
+        if shape.len() > limits.max_dimensions {
+            return Err(fail(
+                "dimension_count_limit",
+                format!(
+                    "tensor {name:?} has {} dimensions, limit is {}",
+                    shape.len(),
+                    limits.max_dimensions
+                ),
+            ));
+        }
         let mut elements = 1u64;
         for dim in shape {
             let d = dim.as_u64().ok_or_else(|| {
@@ -347,20 +386,20 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
                 format!("tensor {name:?} end precedes start"),
             ));
         }
-        if end > payload_len {
-            return Err(fail(
-                "out_of_file_range",
-                format!(
-                    "tensor {name:?} range {start}..{end} exceeds payload length {payload_len}"
-                ),
-            ));
-        }
         let expected = dtype_size(dtype, elements).ok_or_else(|| {
             fail(
                 "unsupported_dtype",
                 format!("tensor {name:?} uses unsupported dtype {dtype:?}"),
             )
         })?;
+        if end > payload_len {
+            return Err(fail_range(
+                "out_of_file_range",
+                format!("tensor {name:?} range {start}..{end} exceeds available payload length {payload_len} (truncated payload)"),
+                start,
+                end,
+            ));
+        }
         if end - start != expected {
             return Err(fail(
                 "shape_dtype_mismatch",
@@ -380,35 +419,46 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             checksum_fnv1a64: None,
         });
     }
-    tensors.sort_by_key(|t| (t.start, t.end));
+    tensors.sort_by_key(|t| (t.start, t.end, t.name.clone()));
+    let mut diagnostics = Vec::new();
+    let mut covered_until = 0u64;
     for pair in tensors.windows(2) {
         if pair[1].start < pair[0].end {
-            return Err(fail(
-                "overlapping_ranges",
-                format!(
+            diagnostics.push(Diagnostic {
+                code: "overlapping_ranges",
+                message: format!(
                     "tensor ranges {:?} and {:?} overlap",
                     pair[0].name, pair[1].name
                 ),
-            ));
-        }
-        if pair[1].start != pair[0].end {
-            return Err(fail(
-                "invalid_offsets",
-                format!(
-                    "gap between tensor ranges {:?} and {:?}",
-                    pair[0].name, pair[1].name
-                ),
-            ));
+                offset: Some(pair[1].start),
+                range: Some((pair[1].start, pair[0].end.min(pair[1].end))),
+            });
         }
     }
-    if (tensors.is_empty() && payload_len != 0)
-        || tensors.first().is_some_and(|t| t.start != 0)
-        || tensors.last().is_some_and(|t| t.end != payload_len)
-    {
-        return Err(fail(
-            "invalid_offsets",
-            "tensor ranges do not cover the complete payload",
-        ));
+    for tensor in &tensors {
+        if tensor.start > covered_until {
+            diagnostics.push(Diagnostic {
+                code: "uncovered_payload",
+                message: format!(
+                    "uncovered payload bytes {}..{} before tensor {:?}",
+                    covered_until, tensor.start, tensor.name
+                ),
+                offset: Some(covered_until),
+                range: Some((covered_until, tensor.start)),
+            });
+        }
+        covered_until = covered_until.max(tensor.end);
+    }
+    if covered_until < payload_len {
+        diagnostics.push(Diagnostic {
+            code: "unexpected_trailing_bytes",
+            message: format!(
+                "payload bytes {}..{} are not covered by tensors",
+                covered_until, payload_len
+            ),
+            offset: Some(covered_until),
+            range: Some((covered_until, payload_len)),
+        });
     }
     if limits.checksums {
         let mut chunk = vec![0u8; limits.checksum_chunk_bytes];
@@ -432,7 +482,7 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         header_bytes,
         metadata,
         tensors,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 
@@ -452,9 +502,10 @@ where
     let mut shards = Vec::with_capacity(ordered.len());
     for path in ordered {
         let file = std::fs::File::open(&path).map_err(AuditError::from)?;
+        let report = inspect(file, limits)?;
         shards.push(ShardInventory {
             path: path.display().to_string(),
-            report: inspect(file, limits)?,
+            report,
         });
     }
     let mut first: BTreeMap<String, (String, String, Vec<u64>)> = BTreeMap::new();
@@ -475,6 +526,8 @@ where
                             tensor.name, origin, shard.path
                         )
                     },
+                    offset: None,
+                    range: None,
                 });
             } else {
                 first.insert(
