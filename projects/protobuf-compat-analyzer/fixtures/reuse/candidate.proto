@@ -1,0 +1,2 @@
+syntax = "proto3";
+message Item { int32 quantity = 1; }

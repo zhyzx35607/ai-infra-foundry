@@ -1,0 +1,2 @@
+syntax = "proto3";
+enum State { UNKNOWN = 0; READY = 1; }

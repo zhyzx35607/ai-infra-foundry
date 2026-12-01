@@ -1,0 +1,9 @@
+[package]
+name = "protobuf-compat-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Protobuf schema compatibility analyzer"
+
+[[bin]]
+name = "protobuf-compat-analyzer"
+path = "src/main.rs"
