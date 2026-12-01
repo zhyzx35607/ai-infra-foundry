@@ -1,0 +1,1 @@
+{"version":"1","schema":{"fields":{"id":{"type":"integer"},"profile":{"type":"record","fields":{"name":{"type":"string","optional":true}}}}}}
