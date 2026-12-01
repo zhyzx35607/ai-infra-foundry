@@ -118,12 +118,22 @@ impl Ord for Ready {
         let left = if self.policy == Policy::Fifo {
             (0, self.arrival, 0, self.index)
         } else {
-            (1, self.arrival, self.length as u64, self.index)
+            (
+                1,
+                (self.length as u64).next_power_of_two(),
+                self.arrival,
+                self.index,
+            )
         };
         let right = if other.policy == Policy::Fifo {
             (0, other.arrival, 0, other.index)
         } else {
-            (1, other.arrival, other.length as u64, other.index)
+            (
+                1,
+                (other.length as u64).next_power_of_two(),
+                other.arrival,
+                other.index,
+            )
         };
         right.cmp(&left)
     }
@@ -165,8 +175,8 @@ pub fn simulate(requests: &[Request], config: &Config) -> Result<Report, TraceEr
             now = requests[pending[next]].arrival;
             continue;
         }
-        let first = ready.peek().expect("ready").index;
-        let wait_until = requests[first].arrival.saturating_add(config.max_wait);
+        let oldest_arrival = ready.iter().map(|item| item.arrival).min().unwrap_or(now);
+        let wait_until = oldest_arrival.saturating_add(config.max_wait);
         if next < pending.len() && now < wait_until && ready.len() < config.max_items {
             let earliest = requests[pending[next]].arrival;
             if earliest <= wait_until {
@@ -227,15 +237,7 @@ pub fn simulate(requests: &[Request], config: &Config) -> Result<Report, TraceEr
     let padding: u64 = batches.iter().map(|b| b.padding_tokens).sum();
     let slots: u64 = batches
         .iter()
-        .map(|b| {
-            b.request_ids.len() as u64
-                * requests
-                    .iter()
-                    .filter(|r| b.request_ids.contains(&r.id))
-                    .map(|r| r.sequence_length as u64)
-                    .max()
-                    .unwrap_or(0)
-        })
+        .map(|b| b.padding_tokens + b.token_work)
         .sum();
     Ok(Report {
         requests: requests.len(),
