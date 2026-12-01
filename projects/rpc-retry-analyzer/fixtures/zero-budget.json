@@ -1,0 +1,1 @@
+{"version":"v1","name":"zero-budget","deadline_ns":100,"attempt_timeout_ns":30,"retry_budget":0,"backoff":{"initial_ns":10,"multiplier":2,"max_ns":40,"jitter_fraction":0}}
