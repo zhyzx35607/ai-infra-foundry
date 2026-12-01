@@ -59,6 +59,7 @@ pub enum State {
 pub struct Metrics {
     pub arrived: u64,
     pub admitted: u64,
+    pub active: u64,
     pub rejected: u64,
     pub completed: u64,
     pub cancelled: u64,
@@ -81,6 +82,7 @@ struct Active {
     remaining: u32,
     queued_at: u64,
     admitted_at: u64,
+    arrival: u64,
     last_service: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +111,7 @@ pub struct Scheduler {
     max_batch: u32,
     arrived: u64,
     batches: Vec<Batch>,
+    states: HashMap<String, State>,
 }
 impl Scheduler {
     pub fn new(config: Config) -> Self {
@@ -131,13 +134,17 @@ impl Scheduler {
             max_batch: 0,
             arrived: 0,
             batches: Vec::new(),
+            states: HashMap::new(),
         }
     }
     pub fn now(&self) -> u64 {
         self.now
     }
     pub fn state(&self, id: &str) -> Option<State> {
-        self.active.get(id).map(|a| a.state)
+        self.active
+            .get(id)
+            .map(|a| a.state)
+            .or_else(|| self.states.get(id).copied())
     }
     pub fn batches(&self) -> &[Batch] {
         &self.batches
@@ -150,14 +157,18 @@ impl Scheduler {
             || self.config.max_batch_tokens == 0;
         if self.seen.contains(&id) || invalid || self.queued.len() >= self.config.max_queue {
             self.rejected += 1;
+            if !self.seen.contains(&id) {
+                self.states.insert(id.clone(), State::Rejected);
+            }
             return false;
         }
         self.seen.insert(id.clone());
         self.queued.push(id.clone());
         self.active.insert(
-            id,
+            id.clone(),
             Active {
                 remaining: request.prompt_tokens,
+                arrival: request.arrival,
                 request,
                 state: State::Queued,
                 queued_at: self.now,
@@ -165,12 +176,14 @@ impl Scheduler {
                 last_service: self.now,
             },
         );
+        self.states.insert(id, State::Queued);
         true
     }
     pub fn cancel(&mut self, id: &str) -> bool {
         if let Some(a) = self.active.get_mut(id) {
             if matches!(a.state, State::Queued | State::Prefill | State::Decode) {
                 a.state = State::Cancelled;
+                self.states.insert(id.to_owned(), State::Cancelled);
                 self.queued.retain(|q| q != id);
                 self.cancelled += 1;
                 return true;
@@ -202,7 +215,7 @@ impl Scheduler {
         for id in candidates.into_iter().take(slots) {
             if let Some(a) = self.active.get_mut(&id) {
                 a.state = State::Prefill;
-                self.queue_delay += self.now.saturating_sub(a.queued_at);
+                self.queue_delay += self.now.saturating_sub(a.arrival);
                 self.queue_samples += 1;
                 self.queued.retain(|q| q != &id);
             }
@@ -233,6 +246,7 @@ impl Scheduler {
             };
             if a.request.deadline.is_some_and(|d| d <= self.now) {
                 a.state = State::Cancelled;
+                self.states.insert(id.clone(), State::Cancelled);
                 self.cancelled += 1;
                 continue;
             }
@@ -258,9 +272,11 @@ impl Scheduler {
                     self.completed += 1;
                     self.generated += a.request.decode_tokens as u64;
                     self.latency
-                        .push(self.now.saturating_add(1).saturating_sub(a.admitted_at));
+                        .push(self.now.saturating_add(1).saturating_sub(a.arrival));
+                    self.states.insert(id.clone(), State::Completed);
                 }
             }
+            self.states.insert(id.clone(), a.state);
         }
         let used = self.config.max_batch_tokens - budget;
         if used > 0 {
@@ -288,6 +304,7 @@ impl Scheduler {
                 if let Some(a) = self.active.get_mut(&id) {
                     a.state = State::Queued;
                     a.queued_at = self.now;
+                    self.states.insert(id.clone(), State::Queued);
                 }
                 if !self.queued.contains(&id) {
                     self.queued.push(id);
@@ -317,6 +334,11 @@ impl Scheduler {
         Metrics {
             arrived: self.arrived,
             admitted: self.seen.len() as u64,
+            active: self
+                .active
+                .values()
+                .filter(|a| matches!(a.state, State::Prefill | State::Decode))
+                .count() as u64,
             rejected: self.rejected,
             completed: self.completed,
             cancelled: self.cancelled,
