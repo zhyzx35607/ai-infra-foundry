@@ -1,0 +1,1 @@
+{"schema_version":1,"device":{"id":"gpu0","address_bits":48,"max_transaction_bytes":128},"warp":{"lanes":32,"access_bytes":4},"transaction_bytes":32,"patterns":[{"kind":"contiguous","id":"linear","base":0,"elements_per_lane":1},{"kind":"strided","id":"stride_128","base":0,"stride_bytes":128}]}

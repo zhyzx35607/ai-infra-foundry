@@ -1,0 +1,7 @@
+# GPU Memory Coalescing Analyzer
+
+Deterministic JSONL simulator for lane-level GPU memory transactions. Each request specifies a device address width and transaction limit, warp lane count, bytes accessed by each address, transaction segment size, and one or more patterns. Patterns are contiguous lane-major sequences, fixed-stride lane accesses, one-address-per-lane gathers, or explicit per-lane address lists.
+
+Each access contributes its byte width to useful traffic. Aligned fixed-size segments touched are counted once per warp. Accesses crossing segment boundaries touch each segment. Warp totals are summed without merging transactions across warp boundaries. Utilization is useful bytes capped at transferred bytes divided by transferred bytes. Address and byte-count arithmetic is checked. The model does not account for caches, sector promotion, broadcasts, memory partitions, or instruction scheduling.
+
+Input is one JSON object per line with `schema_version: 1`, `device: {id,address_bits,max_transaction_bytes}`, `warp: {lanes,access_bytes}`, `transaction_bytes`, and `patterns`. Run `cargo run --manifest-path projects/gpu-memory-coalescing-analyzer/Cargo.toml < projects/gpu-memory-coalescing-analyzer/fixtures/sample.jsonl`. Output is one deterministic JSON object per input line, with per-pattern and per-warp transaction, useful-byte, transferred-byte, utilization, and waste metrics.
