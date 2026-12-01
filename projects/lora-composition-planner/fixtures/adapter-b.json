@@ -1,0 +1,1 @@
+{"schema_version":1,"name":"vision-b","base_model":"org/model@rev1","scaling":"alpha_over_rank","targets":{"q_proj":{"rank":4,"alpha":8,"in_features":4096,"out_features":4096},"v_proj":{"rank":4,"alpha":8,"in_features":4096,"out_features":4096}}}
