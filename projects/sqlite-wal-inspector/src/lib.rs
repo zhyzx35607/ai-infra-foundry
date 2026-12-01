@@ -34,6 +34,25 @@ pub struct Analysis {
     pub corrupt_ranges: Vec<FrameRange>,
     pub incomplete_ranges: Vec<FrameRange>,
     pub diagnostics: Vec<Diagnostic>,
+    pub file_bytes_read: u64,
+    pub limits_reached: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_file_bytes: u64,
+    pub max_frames: u64,
+    pub max_diagnostics: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 1 << 30,
+            max_frames: 1_000_000,
+            max_diagnostics: 10_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +151,13 @@ fn be(bytes: &[u8]) -> u32 {
 }
 
 pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
+    inspect_with_limits(&mut reader, Limits::default())
+}
+
+pub fn inspect_with_limits<R: Read>(
+    mut reader: R,
+    limits: Limits,
+) -> Result<Analysis, InspectError> {
     let mut header_bytes = [0u8; HEADER_SIZE];
     let mut got = 0;
     while got < HEADER_SIZE {
@@ -198,6 +224,8 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
         corrupt_ranges: Vec::new(),
         incomplete_ranges: Vec::new(),
         diagnostics,
+        file_bytes_read: HEADER_SIZE as u64,
+        limits_reached: Vec::new(),
     };
     if (h1, h2) != (expected_1, expected_2) {
         analysis.corrupt_ranges.push(FrameRange {
@@ -212,24 +240,37 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
     let mut rolling = (expected_1, expected_2);
     let mut frame = vec![0u8; FRAME_HEADER_SIZE + page_size as usize];
     loop {
+        if analysis.frames_seen >= limits.max_frames {
+            analysis.limits_reached.push("max_frames".into());
+            break;
+        }
+        if analysis.file_bytes_read >= limits.max_file_bytes {
+            analysis.limits_reached.push("max_file_bytes".into());
+            break;
+        }
+        let allowed =
+            (limits.max_file_bytes - analysis.file_bytes_read).min(frame.len() as u64) as usize;
         let mut n = 0;
-        while n < frame.len() {
-            match reader.read(&mut frame[n..])? {
+        while n < allowed {
+            match reader.read(&mut frame[n..allowed])? {
                 0 => break,
                 read => n += read,
             }
         }
+        analysis.file_bytes_read += n as u64;
         if n == 0 {
             break;
         }
         analysis.frames_seen += 1;
         if n < frame.len() {
             analysis.incomplete_tail_bytes = n;
-            analysis.diagnostics.push(Diagnostic {
-                kind: "torn_frame".into(),
-                offset,
-                message: format!("incomplete frame: received {n} of {} bytes", frame.len()),
-            });
+            if analysis.diagnostics.len() < limits.max_diagnostics {
+                analysis.diagnostics.push(Diagnostic {
+                    kind: "torn_frame".into(),
+                    offset,
+                    message: format!("incomplete frame: received {n} of {} bytes", frame.len()),
+                });
+            }
             analysis.frames.push(FrameDiagnostic {
                 frame: analysis.frames_seen,
                 offset,
@@ -252,11 +293,15 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
         let stored1 = be(&frame[16..20]);
         let stored2 = be(&frame[20..24]);
         if (salt1, salt2) != (analysis.header.salt_1, analysis.header.salt_2) {
-            analysis.diagnostics.push(Diagnostic {
-                kind: "salt_mismatch".into(),
-                offset: offset + 8,
-                message: format!("frame salts ({salt1:08x}, {salt2:08x}) do not match WAL header"),
-            });
+            if analysis.diagnostics.len() < limits.max_diagnostics {
+                analysis.diagnostics.push(Diagnostic {
+                    kind: "salt_mismatch".into(),
+                    offset: offset + 8,
+                    message: format!(
+                        "frame salts ({salt1:08x}, {salt2:08x}) do not match WAL header"
+                    ),
+                });
+            }
             analysis.frames.push(FrameDiagnostic {
                 frame: analysis.frames_seen,
                 offset,
@@ -270,14 +315,17 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
                 start_offset: offset,
                 end_offset: offset + frame.len() as u64,
             });
-            break;
+            offset += frame.len() as u64;
+            continue;
         }
         let mut checksum_input = Vec::with_capacity(FRAME_HEADER_SIZE - 8 + page_size as usize);
         checksum_input.extend_from_slice(&frame[..8]);
         checksum_input.extend_from_slice(&frame[24..]);
         let computed = checksum(&checksum_input, rolling.0, rolling.1, order);
         if computed != (stored1, stored2) {
-            analysis.diagnostics.push(Diagnostic { kind: "checksum_failure".into(), offset: offset + 16, message: format!("frame {} checksum mismatch: stored ({stored1:08x}, {stored2:08x}), computed ({:08x}, {:08x})", analysis.frames_seen, computed.0, computed.1) });
+            if analysis.diagnostics.len() < limits.max_diagnostics {
+                analysis.diagnostics.push(Diagnostic { kind: "checksum_failure".into(), offset: offset + 16, message: format!("frame {} checksum mismatch: stored ({stored1:08x}, {stored2:08x}), computed ({:08x}, {:08x})", analysis.frames_seen, computed.0, computed.1) });
+            }
             analysis.frames.push(FrameDiagnostic {
                 frame: analysis.frames_seen,
                 offset,
@@ -291,14 +339,18 @@ pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
                 start_offset: offset,
                 end_offset: offset + frame.len() as u64,
             });
-            break;
+            rolling = computed;
+            offset += frame.len() as u64;
+            continue;
         }
         if page_no == 0 {
-            analysis.diagnostics.push(Diagnostic {
-                kind: "invalid_page_number".into(),
-                offset,
-                message: "frame page number must be nonzero".into(),
-            });
+            if analysis.diagnostics.len() < limits.max_diagnostics {
+                analysis.diagnostics.push(Diagnostic {
+                    kind: "invalid_page_number".into(),
+                    offset,
+                    message: "frame page number must be nonzero".into(),
+                });
+            }
             analysis.frames.push(FrameDiagnostic {
                 frame: analysis.frames_seen,
                 offset,

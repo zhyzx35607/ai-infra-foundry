@@ -1,16 +1,39 @@
-use sqlite_wal_inspector::inspect;
+use sqlite_wal_inspector::{inspect_with_limits, Limits};
 use std::{env, fs::File, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut json = false;
     let mut frames = false;
     let mut path = None;
-    for arg in env::args().skip(1) {
+    let mut limits = Limits::default();
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
             "--frames" => frames = true,
+            "--max-bytes" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_file_bytes = v,
+                None => {
+                    eprintln!("--max-bytes requires an integer");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-frames" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_frames = v,
+                None => {
+                    eprintln!("--max-frames requires an integer");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-diagnostics" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => limits.max_diagnostics = v,
+                None => {
+                    eprintln!("--max-diagnostics requires an integer");
+                    return ExitCode::from(2);
+                }
+            },
             "--help" | "-h" => {
-                println!("Usage: sqlite-wal-inspector [--json] [--frames] <wal-file>");
+                println!("Usage: sqlite-wal-inspector [--json] [--frames] [--max-bytes N] [--max-frames N] [--max-diagnostics N] <wal-file>");
                 return ExitCode::SUCCESS;
             }
             _ if path.is_none() => path = Some(arg),
@@ -21,12 +44,12 @@ fn main() -> ExitCode {
         }
     }
     let Some(path) = path else {
-        eprintln!("Usage: sqlite-wal-inspector [--json] [--frames] <wal-file>");
+        eprintln!("Usage: sqlite-wal-inspector [--json] [--frames] [--max-bytes N] [--max-frames N] [--max-diagnostics N] <wal-file>");
         return ExitCode::from(2);
     };
     let result = File::open(&path)
         .map_err(|e| e.to_string())
-        .and_then(|file| inspect(file).map_err(|e| e.to_string()));
+        .and_then(|file| inspect_with_limits(file, limits).map_err(|e| e.to_string()));
     match result {
         Ok(mut analysis) => {
             let failed = !analysis.diagnostics.is_empty();
@@ -63,7 +86,14 @@ fn main() -> ExitCode {
                 }
                 if frames {
                     for frame in &analysis.frames {
-                        println!("frame {} at byte {}: {} page={:?} commit_pages={:?}", frame.frame, frame.offset, frame.status, frame.page_number, frame.commit_page_count);
+                        println!(
+                            "frame {} at byte {}: {} page={:?} commit_pages={:?}",
+                            frame.frame,
+                            frame.offset,
+                            frame.status,
+                            frame.page_number,
+                            frame.commit_page_count
+                        );
                     }
                 }
             }

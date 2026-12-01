@@ -1,4 +1,4 @@
-use sqlite_wal_inspector::{inspect, InspectError};
+use sqlite_wal_inspector::{inspect, inspect_with_limits, InspectError, Limits};
 use std::io::Cursor;
 
 const PAGE: usize = 512;
@@ -72,7 +72,10 @@ fn diagnoses_torn_salt_and_checksum_tails() {
     let torn = inspect(Cursor::new(fixture("torn"))).unwrap();
     assert_eq!(torn.incomplete_tail_bytes, 24 + PAGE / 2);
     assert_eq!(torn.diagnostics.last().unwrap().kind, "torn_frame");
-    assert_eq!(torn.incomplete_ranges[0].start_offset, 32 + 2 * (24 + PAGE) as u64);
+    assert_eq!(
+        torn.incomplete_ranges[0].start_offset,
+        32 + 2 * (24 + PAGE) as u64
+    );
     let salt = inspect(Cursor::new(fixture("salt"))).unwrap();
     assert_eq!(salt.valid_frames, 2);
     assert_eq!(salt.diagnostics.last().unwrap().kind, "salt_mismatch");
@@ -88,4 +91,20 @@ fn rejects_truncated_header_with_exact_length() {
         error,
         InspectError::TruncatedHeader { received: 7 }
     ));
+}
+
+#[test]
+fn applies_frame_and_diagnostic_limits() {
+    let report = inspect_with_limits(
+        Cursor::new(fixture("bad-checksum")),
+        Limits {
+            max_file_bytes: u64::MAX,
+            max_frames: 2,
+            max_diagnostics: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.frames_seen, 2);
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.limits_reached, ["max_frames"]);
 }
