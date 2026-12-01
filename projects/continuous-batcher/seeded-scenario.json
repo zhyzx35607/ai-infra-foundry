@@ -1,0 +1,10 @@
+{
+  "config": { "max_sequences": 4, "max_batch_tokens": 16, "max_queue": 32, "policy": "aging_priority", "aging_interval": 4, "service_tokens_per_tick": 4 },
+  "requests": [
+    { "id": "r1", "arrival": 0, "prompt_tokens": 5, "decode_tokens": 7, "priority": 0, "deadline": 80 },
+    { "id": "r2", "arrival": 1, "prompt_tokens": 6, "decode_tokens": 5, "priority": 1, "deadline": 80 },
+    { "id": "r3", "arrival": 2, "prompt_tokens": 4, "decode_tokens": 8, "priority": 0, "deadline": 80 },
+    { "id": "r4", "arrival": 3, "prompt_tokens": 8, "decode_tokens": 3, "priority": 2, "deadline": 80 },
+    { "id": "r5", "arrival": 4, "prompt_tokens": 3, "decode_tokens": 6, "priority": 0, "deadline": 80 }
+  ]
+}
