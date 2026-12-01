@@ -185,8 +185,7 @@ func Simulate(p Policy, requests []Request, cfg Config) (Result, error) {
 		return ordered[i].At < ordered[j].At
 	})
 	result := Result{Outcomes: make([]Outcome, 0, len(requests))}
-	delivered := map[string]int64{}
-	weights := map[string]int64{}
+	delivered := make(map[string]int64, len(requests))
 	now := int64(0)
 	for _, item := range ordered {
 		if result.Events >= cfg.MaxEvents {
@@ -267,8 +266,7 @@ func Simulate(p Policy, requests []Request, cfg Config) (Result, error) {
 			status = "delayed"
 		}
 		result.Outcomes = append(result.Outcomes, Outcome{ID: r.ID, RequestedAt: r.At, AdmittedAt: at, Status: status, Delay: at - r.At, Cost: r.Cost, Weight: r.Weight})
-		delivered[r.Bucket] += r.Cost
-		weights[r.Bucket] += r.Weight
+		delivered[r.ID] = r.Cost
 	}
 	ids := make([]string, 0, len(states))
 	for id := range states {
@@ -280,17 +278,19 @@ func Simulate(p Policy, requests []Request, cfg Config) (Result, error) {
 		result.Buckets = append(result.Buckets, BucketSummary{ID: id, Capacity: s.spec.Capacity, RefillRate: s.spec.RefillRate, Refilled: s.refilled, Consumed: s.consumed, Utilization: float64(s.consumed) / float64(s.spec.Capacity), FinalTokens: s.tokens})
 	}
 	var sum, squares, weighted float64
-	n := 0
-	for id, service := range delivered {
-		ratio := float64(service) / float64(weights[id])
+	for _, item := range ordered {
+		r := item.Request
+		if r.Weight == 0 {
+			r.Weight = 1
+		}
+		ratio := float64(delivered[r.ID]) / (float64(r.Cost) * float64(r.Weight))
 		sum += ratio
 		squares += ratio * ratio
-		weighted += ratio * float64(weights[id])
-		n++
+		weighted += ratio * float64(r.Weight)
 	}
-	if n > 0 && squares > 0 {
-		result.Fairness.JainIndex = sum * sum / (float64(n) * squares)
-		result.Fairness.ByWeight = weighted / float64(n)
+	if len(ordered) > 0 && squares > 0 {
+		result.Fairness.JainIndex = sum * sum / (float64(len(ordered)) * squares)
+		result.Fairness.ByWeight = weighted / float64(len(ordered))
 	}
 	return result, nil
 }

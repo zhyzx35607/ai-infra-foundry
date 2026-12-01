@@ -59,3 +59,19 @@ func TestRequestTooLargeRejectedAndEventBounded(t *testing.T) {
 		t.Fatalf("expected event limit, got %v", err)
 	}
 }
+
+func TestFairnessIncludesEachRequestAndUnservedDemand(t *testing.T) {
+	p := Policy{Buckets: []Bucket{{ID: "b", Capacity: 2, RefillRate: 0}}}
+	requests := []Request{
+		{ID: "served", Bucket: "b", Cost: 1, Weight: 1},
+		{ID: "rejected", Bucket: "b", Cost: 3, Weight: 1},
+	}
+	got, err := Simulate(p, requests, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Per-request satisfaction is 1 and 0, so Jain's index is (1+0)^2/(2*(1+0)).
+	if got.Fairness.JainIndex != 0.5 {
+		t.Fatalf("Jain fairness = %v, want 0.5", got.Fairness.JainIndex)
+	}
+}

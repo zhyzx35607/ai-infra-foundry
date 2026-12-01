@@ -2,7 +2,7 @@
 
 This Go module simulates FIFO admission through hierarchical token buckets. Policy capacity, request cost, and refill are integer token units. Refill rates are tokens per second, timestamps and delays are nanoseconds. Requests are ordered by arrival timestamp and original JSONL order. A delayed request holds its place in the queue. A request larger than any bucket in its ancestry is rejected immediately.
 
-Each admitted request consumes its cost from its selected bucket and every ancestor. Bucket summaries include refill added to usable balances, consumed tokens, final balance, and consumed/capacity utilization. The result includes per-request status and delay, Jain fairness across buckets with delivered service, and a boundable count of processed simulation events.
+Each admitted request consumes its cost from its selected bucket and every ancestor. Bucket summaries include refill added to usable balances, consumed tokens, final balance, and consumed/capacity utilization. The result includes per-request status and delay, a boundable count of processed simulation events, and per-request fairness. Jain's index is computed over each request's admitted cost divided by its weighted requested cost; requests receiving no service contribute zero. The weighted service ratio is the mean of those same satisfaction ratios multiplied by each request's weight.
 
 ## JSONL replay
 
