@@ -2,7 +2,8 @@ use serde_json::json;
 use token_budget_estimator::{budget, parse_request, ConservativeTokenizer, ExactTokenizer};
 
 fn request(text: &str) -> token_budget_estimator::Request {
-    parse_request(json!({"messages":[{"role":"user","content":[{"type":"text","text":text}]}]})).unwrap()
+    parse_request(json!({"messages":[{"role":"user","content":[{"type":"text","text":text}]}]}))
+        .unwrap()
 }
 
 #[test]
@@ -25,6 +26,9 @@ fn conservative_estimate_adds_margin_and_observes_limit() {
 
 #[test]
 fn checked_totals_reject_overflow() {
-    let req = parse_request(json!({"messages":[{"role":"user","content":[{"type":"image","tokens":18446744073709551615}]}]})).unwrap();
-    assert!(budget(&req, u64::MAX, &ExactTokenizer(|_| Ok(0))).is_err());
+    let req = parse_request(
+        json!({"messages":[{"role":"user","content":[{"type":"image","tokens":u64::MAX}]}]}),
+    )
+    .unwrap();
+    assert!(budget(&req, u64::MAX, &ExactTokenizer(|_: &str| Ok(0))).is_err());
 }
