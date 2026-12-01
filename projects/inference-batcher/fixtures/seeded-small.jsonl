@@ -1,0 +1,4 @@
+{"id":"a","arrival":0,"sequence_length":10,"deadline":2}
+{"id":"b","arrival":0,"sequence_length":8,"deadline":2}
+{"id":"c","arrival":1,"sequence_length":5,"deadline":8}
+{"id":"d","arrival":4,"sequence_length":12,"deadline":10}
