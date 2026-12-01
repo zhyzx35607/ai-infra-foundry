@@ -1,0 +1,23 @@
+[package]
+name = "wasm-memory-meter"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic fuel and memory metering for untrusted WebAssembly modules"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wasmtime = { version = "30", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "wasm-memory-meter"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
