@@ -45,12 +45,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         result.text.push_str(&tail.text);
         result.detections.extend(tail.detections);
         result.offsets.extend(tail.offsets);
+        let mut offsets: Vec<streaming_redactor::OffsetSegment> = Vec::new();
+        for segment in result.offsets.drain(..) {
+            if let Some(previous) = offsets.last_mut() {
+                if previous.redacted == segment.redacted
+                    && previous.output_end == segment.output_start
+                    && previous.input_end == segment.input_start
+                {
+                    previous.output_end = segment.output_end;
+                    previous.input_end = segment.input_end;
+                    continue;
+                }
+            }
+            offsets.push(segment);
+        }
         println!(
             "{}",
             serde_json::to_string(&Output {
                 redacted: result.text,
                 detections: result.detections,
-                offsets: result.offsets
+                offsets
             })?
         );
     }

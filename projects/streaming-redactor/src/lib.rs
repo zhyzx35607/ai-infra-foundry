@@ -102,20 +102,19 @@ impl Redactor {
         if self.failed {
             return Err(RedactorError("redactor is failed".into()));
         }
-        let next_len = self
-            .pending
-            .len()
-            .checked_add(chunk.len())
+        // Process large caller chunks incrementally instead of requiring each feed to
+        // fit in one allocation. The retained suffix is bounded by both configured
+        // limits, while returned output never exceeds max_output_buffer.
+        let capacity = self.config.max_lookbehind + self.config.max_output_buffer;
+        if chunk.len() > capacity {
+            self.failed = true;
+            return Err(RedactorError("input chunk exceeds bounded buffering capacity".into()));
+        }
+        let next_len = self.pending.len().checked_add(chunk.len())
             .ok_or_else(|| RedactorError("buffer length overflow".into()))?;
-        let capacity = self
-            .config
-            .max_lookbehind
-            .saturating_add(self.config.max_output_buffer);
         if next_len > capacity {
             self.failed = true;
-            return Err(RedactorError(
-                "input chunk exceeds bounded buffering capacity".into(),
-            ));
+            return Err(RedactorError("input chunk exceeds bounded buffering capacity".into()));
         }
         self.input_offset = self
             .input_offset
@@ -160,7 +159,12 @@ impl Redactor {
         safe: usize,
         final_chunk: bool,
     ) -> Result<(Redacted, usize), RedactorError> {
-        let text = std::str::from_utf8(&self.pending)
+        let valid_len = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return Err(RedactorError("invalid UTF-8 input".into())),
+        };
+        let text = std::str::from_utf8(&self.pending[..valid_len])
             .map_err(|_| RedactorError("invalid UTF-8 input".into()))?;
         let spans = detect(text, &self.config);
         // Extend a safe boundary to the end of a match, which may otherwise be cut.
@@ -259,7 +263,7 @@ fn detect(text: &str, config: &Config) -> Vec<Span> {
             {
                 i += 1;
             }
-            if bytes.get(i) != Some(&b'@') || i == at {
+            if bytes.get(i) != Some(&b'@') || i == at || (at > 0 && email_local(bytes[at - 1])) {
                 continue;
             }
             i += 1;
@@ -272,7 +276,7 @@ fn detect(text: &str, config: &Config) -> Vec<Span> {
             if i > domain_start
                 && bytes[domain_start..i].contains(&b'.')
                 && bytes[i.saturating_sub(1)] != b'.'
-                && (i == bytes.len() || !bytes[i].is_ascii_alphanumeric())
+                && (i == bytes.len() || !email_domain(bytes[i]))
             {
                 spans.push(Span {
                     start: at,
@@ -356,6 +360,14 @@ fn detect(text: &str, config: &Config) -> Vec<Span> {
     selected
 }
 
+fn email_local(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+}
+
+fn email_domain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -411,10 +423,14 @@ mod tests {
 
     #[test]
     fn chunk_boundaries_match_one_shot_and_keep_offsets() {
-        let input = "Hi é alice@example.org +1 (415) 555-0134 token sk-abcdefgh12345678!";
-        let expected = run(input, input.len());
-        for size in 1..=input.len() {
-            assert_eq!(run(input, size), expected, "chunk size {size}");
+        let input = format!("{} Hi é alice@example.org +1 (415) 555-0134 token sk-abcdefgh12345678! {}", "x".repeat(300), "z".repeat(300));
+        let expected = run(&input, input.len());
+        for size in [1, 2, 3, 7, 31, 255, 256, 257, 512, input.len()] {
+            let actual = run(&input, size);
+            assert_eq!(actual.text, expected.text, "chunk size {size}");
+            assert_eq!(actual.detections, expected.detections, "chunk size {size}");
+            assert_eq!(actual.offsets.last().unwrap().input_end, input.len() as u64);
+            assert_eq!(actual.offsets.last().unwrap().output_end, input.len() as u64);
         }
         assert!(expected.text.contains("*****************"));
         assert!(expected.detections.len() >= 3);
