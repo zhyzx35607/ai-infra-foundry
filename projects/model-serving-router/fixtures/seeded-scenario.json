@@ -1,0 +1,11 @@
+{
+  "now_ms": 100000,
+  "request": {"id":"seeded-1","model":"chat-v2","latency_budget_ms":120,"required_capabilities":["json"]},
+  "config": {"stale_after_ms":30000,"allow_stale_telemetry":false,"degraded_min_capacity_units":2},
+  "endpoints": [
+    {"name":"healthy-fast","model":"chat-v2","capabilities":["json","tools"],"health":"healthy","telemetry":{"observed_latency_ms":42,"observed_at_ms":99980,"ewma_latency_ms":44,"alpha_milli":250},"capacity_units":8,"cost_micros_per_1k_tokens":12},
+    {"name":"unhealthy","model":"chat-v2","capabilities":["json"],"health":"unhealthy","telemetry":{"observed_latency_ms":10,"observed_at_ms":99990},"capacity_units":8,"cost_micros_per_1k_tokens":2},
+    {"name":"wrong-model","model":"embed-v1","capabilities":["json"],"health":"healthy","telemetry":{"observed_latency_ms":20,"observed_at_ms":99990},"capacity_units":8,"cost_micros_per_1k_tokens":2},
+    {"name":"stale","model":"chat-v2","capabilities":["json"],"health":"healthy","telemetry":{"observed_latency_ms":30,"observed_at_ms":0,"ewma_latency_ms":35},"capacity_units":8,"cost_micros_per_1k_tokens":1}
+  ]
+}
