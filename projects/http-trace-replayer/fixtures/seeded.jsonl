@@ -1,0 +1,3 @@
+{"version":1,"id":"seed-1","offset_ns":0,"method":"GET","path":"/first","headers":{"Authorization":["[REDACTED]"]}}
+{"version":1,"id":"seed-2","offset_ns":0,"method":"GET","path":"/second","headers":{}}
+{"version":1,"id":"seed-3","offset_ns":0,"method":"GET","path":"/third","headers":{}}
