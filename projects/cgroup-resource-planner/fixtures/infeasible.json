@@ -1,1 +1,1 @@
-{"host":{"cpu_millis":1000,"memory_bytes":536870912,"process_count":16},"workloads":[{"name":"large","cpu_millis":1200,"memory_bytes":805306368,"processes":32,"cpu_quota":true}],"parent_limits":[]}
+{"host":{"cpu_cores":4,"memory_bytes":1073741824,"processes":100},"workloads":[{"id":"a","cpu_cores":3,"memory_mib":768,"processes":60},{"id":"b","cpu_cores":2,"memory_mib":768,"processes":60}]}

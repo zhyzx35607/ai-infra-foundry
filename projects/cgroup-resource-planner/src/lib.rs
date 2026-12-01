@@ -45,6 +45,20 @@ pub struct Plan {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl PartialEq for Plan {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+impl PartialEq for Allocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.cpu_weight == other.cpu_weight && self.cpu_max == other.cpu_max && self.memory_max == other.memory_max && self.pids_max == other.pids_max
+    }
+}
+impl PartialEq for Diagnostic {
+    fn eq(&self, other: &Self) -> bool { (&self.code, &self.subject, &self.message) == (&other.code, &other.subject, &other.message) }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Allocation {
     pub name: String,
@@ -69,9 +83,16 @@ pub fn bytes_from_mib(mib: u64) -> Result<u64, String> {
     mib.checked_mul(1024 * 1024).ok_or_else(|| "MiB conversion overflow".into())
 }
 
+pub fn bytes_from_kib(kib: u64) -> Result<u64, String> {
+    kib.checked_mul(1024).ok_or_else(|| "KiB conversion overflow".into())
+}
+
 pub fn plan(policy: &Policy) -> Plan {
     let mut diagnostics = Vec::new();
     let mut names = std::collections::BTreeSet::new();
+    if policy.host.cpu_millis == 0 || policy.host.memory_bytes == 0 || policy.host.process_count == 0 {
+        diagnostic(&mut diagnostics, "invalid_host_capacity", "host", "host capacities must be positive".into());
+    }
     for workload in &policy.workloads {
         if workload.name.trim().is_empty() || !names.insert(workload.name.clone()) {
             diagnostic(&mut diagnostics, "invalid_name", &workload.name, "workload name is empty or duplicated".into());
@@ -130,20 +151,52 @@ pub fn plan(policy: &Policy) -> Plan {
         }
     }
     let total_cpu = cpu_sum.unwrap_or(0);
-    let allocations = policy.workloads.iter().map(|w| {
+    let mut allocations: Vec<_> = policy.workloads.iter().map(|w| {
         let weight = if total_cpu == 0 { CPU_WEIGHT_MIN } else {
             ((u128::from(w.cpu_millis) * u128::from(CPU_WEIGHT_MAX) / u128::from(total_cpu)).max(u128::from(CPU_WEIGHT_MIN))).min(u128::from(CPU_WEIGHT_MAX)) as u16
         };
-        Allocation { name: w.name.clone(), cpu_weight: weight, cpu_max: w.cpu_quota.then(|| format!("{} 100000", w.cpu_millis.saturating_mul(100))), memory_max: w.memory_bytes, pids_max: w.processes }
+        let cpu_max = if w.cpu_quota {
+            w.cpu_millis.checked_mul(100).map(|quota| format!("{quota} 100000"))
+        } else { None };
+        if w.cpu_quota && cpu_max.is_none() { diagnostic(&mut diagnostics, "arithmetic_overflow", &w.name, "CPU quota conversion overflows u64".into()); }
+        Allocation { name: w.name.clone(), cpu_weight: weight, cpu_max, memory_max: w.memory_bytes, pids_max: w.processes }
     }).collect();
+    allocations.sort_by(|a, b| a.name.cmp(&b.name));
+    diagnostics.sort_by(|a, b| (&a.subject, &a.code, &a.message).cmp(&(&b.subject, &b.code, &b.message)));
     Plan { feasible: diagnostics.is_empty(), allocations, diagnostics }
 }
 
 pub fn synthetic_sweep() -> Vec<Plan> {
-    [1u64, 2, 4, 8].iter().map(|count| {
-        let workloads = (0..*count).map(|i| Workload { name: format!("worker-{i}"), parent: None, cpu_millis: 500, memory_bytes: 256 * 1024 * 1024, processes: 32, cpu_quota: true }).collect::<Vec<_>>();
+    [1u64, 2, 4, 8, 16].iter().map(|count| {
+        let workloads = (0..*count).map(|i| Workload { name: format!("worker-{i:02}"), parent: None, cpu_millis: 500, memory_bytes: 256 * 1024 * 1024, processes: 32, cpu_quota: true }).collect::<Vec<_>>();
         plan(&Policy { host: HostCapacity { cpu_millis: 4000, memory_bytes: 4 * 1024 * 1024 * 1024, process_count: 256 }, workloads, parent_limits: vec![] })
     }).collect()
+}
+
+#[cfg(test)]
+mod added_checks {
+    use super::*;
+
+    #[test]
+    fn sorts_allocations_and_checks_quota_overflow() {
+        let policy = Policy {
+            host: HostCapacity { cpu_millis: u64::MAX, memory_bytes: 4096, process_count: 8 },
+            workloads: vec![
+                Workload { name: "z".into(), parent: None, cpu_millis: u64::MAX, memory_bytes: 1, processes: 1, cpu_quota: true },
+                Workload { name: "a".into(), parent: None, cpu_millis: 1, memory_bytes: 1, processes: 1, cpu_quota: false },
+            ], parent_limits: vec![],
+        };
+        let result = plan(&policy);
+        assert_eq!(result.allocations[0].name, "a");
+        assert!(result.diagnostics.iter().any(|item| item.code == "arithmetic_overflow"));
+    }
+
+    #[test]
+    fn checked_memory_units_cover_kib_and_mib() {
+        assert_eq!(bytes_from_kib(1).unwrap(), 1024);
+        assert!(bytes_from_kib(u64::MAX).is_err());
+        assert_eq!(bytes_from_mib(1).unwrap(), 1_048_576);
+    }
 }
 
 #[cfg(test)]
