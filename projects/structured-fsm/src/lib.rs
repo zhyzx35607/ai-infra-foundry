@@ -352,7 +352,7 @@ fn prefix_state(schema: &Schema, input: &[u8]) -> PrefixResult {
     if trimmed.is_empty() {
         return PrefixResult::Prefix;
     }
-    if !could_match(schema, trimmed.as_bytes()) {
+    if !could_match(schema, trimmed.as_bytes()) || !structurally_possible(schema, trimmed) {
         return PrefixResult::Invalid("byte cannot begin a value allowed by schema".into());
     }
     match serde_json::from_str::<Value>(trimmed) {
@@ -370,6 +370,115 @@ fn prefix_state(schema: &Schema, input: &[u8]) -> PrefixResult {
                 PrefixResult::Invalid(format!("invalid JSON prefix: {error}"))
             }
         }
+    }
+}
+
+// Reject prefixes whose already closed structure cannot be completed under the schema.
+fn structurally_possible(schema: &Schema, s: &str) -> bool {
+    let bytes = s.as_bytes();
+    match schema {
+        Schema::Array { item, min, max } if bytes.first() == Some(&b'[') => {
+            let mut depth = 0usize;
+            let mut string = false;
+            let mut escape = false;
+            let mut commas = 0usize;
+            let mut contents = false;
+            for &b in &bytes[1..] {
+                if string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        string = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => {
+                        string = true;
+                        contents = true;
+                    }
+                    b'[' | b'{' => {
+                        depth += 1;
+                        contents = true;
+                    }
+                    b']' | b'}' if depth > 0 => depth -= 1,
+                    b']' if depth == 0 => {
+                        let count = if contents { commas + 1 } else { 0 };
+                        return count >= *min && max.is_none_or(|m| count <= m);
+                    }
+                    b',' if depth == 0 => {
+                        commas += 1;
+                        contents = true;
+                    }
+                    _ if !b.is_ascii_whitespace() => contents = true,
+                    _ => {}
+                }
+            }
+            if let Some(m) = max {
+                if commas + usize::from(contents) > *m {
+                    return false;
+                }
+            }
+            let _ = item;
+            true
+        }
+        Schema::Object {
+            properties,
+            required,
+            additional,
+            ..
+        } if bytes.first() == Some(&b'{') => {
+            let mut depth = 0usize;
+            let mut string = false;
+            let mut escape = false;
+            let mut key_start = None;
+            let mut keys = BTreeSet::new();
+            for (i, &b) in bytes.iter().enumerate().skip(1) {
+                if string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        string = false;
+                        if depth == 0 {
+                            if let Some(start) = key_start.take() {
+                                if let Ok(k) = serde_json::from_slice::<String>(&bytes[start..=i]) {
+                                    let rest = &s[i + 1..];
+                                    if rest.trim_start().starts_with(':') {
+                                        keys.insert(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' if depth == 0 => {
+                        string = true;
+                        key_start = Some(i);
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' if depth > 0 => depth -= 1,
+                    b'}' if depth == 0 => {
+                        return keys
+                            .iter()
+                            .all(|k| properties.contains_key(k) || *additional)
+                            && required.iter().all(|k| keys.contains(k))
+                    }
+                    _ => {}
+                }
+            }
+            keys.iter()
+                .all(|k| properties.contains_key(k) || *additional)
+                && !keys
+                    .iter()
+                    .any(|k| !properties.contains_key(k) && !*additional)
+        }
+        _ => true,
     }
 }
 fn plausible_incomplete(s: &str) -> bool {
@@ -491,6 +600,20 @@ mod tests {
         a.advance(&mut m, 0).unwrap();
         m.restore(&snap);
         assert_eq!(m.current_bytes(), b"\"");
+    }
+    #[test]
+    fn rejects_closed_impossible_container_prefixes() {
+        let object = CompiledSchema::from_json(
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
+        )
+        .unwrap();
+        let mut m = object.machine();
+        assert!(m.advance(br#"{"unknown":1}"#).is_err());
+        let array = CompiledSchema::from_json(
+            r#"{"type":"array","items":{"type":"boolean"},"maxItems":1}"#,
+        )
+        .unwrap();
+        assert!(array.validate(b"[true,false]").is_err());
     }
     #[test]
     fn unsupported_schema_construct_has_path_diagnostic() {
