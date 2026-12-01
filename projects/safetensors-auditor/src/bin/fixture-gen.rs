@@ -60,6 +60,11 @@ fn main() {
             r#"{"__metadata__":[],"weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
             vec![0],
         ),
+        (
+            "duplicate_name",
+            r#"{"weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            vec![0],
+        ),
     ];
     for (name, header, payload) in cases {
         fs::write(

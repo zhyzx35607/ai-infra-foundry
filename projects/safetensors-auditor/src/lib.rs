@@ -3,12 +3,78 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 
+struct UniqueJson(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JsonVisitor;
+        impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                self.visit_unit()
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<UniqueJson>()? {
+                    values.push(value.0);
+                }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate object key"));
+                    }
+                    values.insert(key, map.next_value::<UniqueJson>()?.0);
+                }
+                Ok(UniqueJson(Value::Object(values)))
+            }
+        }
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub max_header_bytes: u64,
     pub max_tensors: usize,
     pub max_metadata_bytes: usize,
     pub max_name_bytes: usize,
+    /// Maximum bytes read for one checksum chunk.
+    pub checksum_chunk_bytes: usize,
+    /// Compute a streaming FNV-1a checksum for each tensor payload.
+    pub checksums: bool,
 }
 
 impl Default for Limits {
@@ -18,6 +84,8 @@ impl Default for Limits {
             max_tensors: 100_000,
             max_metadata_bytes: 16 * 1024 * 1024,
             max_name_bytes: 16 * 1024,
+            checksum_chunk_bytes: 64 * 1024,
+            checksums: false,
         }
     }
 }
@@ -54,6 +122,8 @@ pub struct TensorInfo {
     pub start: u64,
     pub end: u64,
     pub byte_length: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_fnv1a64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +156,12 @@ fn dtype_size(dtype: &str, elements: u64) -> Option<u64> {
 
 /// Parses the bounded safetensors header and validates ranges without reading payload bytes.
 pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report, AuditError> {
+    if limits.checksum_chunk_bytes == 0 {
+        return Err(fail(
+            "invalid_limit",
+            "checksum chunk size must be non-zero",
+        ));
+    }
     let file_size = source.seek(SeekFrom::End(0))?;
     source.seek(SeekFrom::Start(0))?;
     if file_size < 8 {
@@ -119,8 +195,18 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         .map_err(|_| fail("header_limit", "header length does not fit address space"))?;
     let mut bytes = vec![0; header_len];
     source.read_exact(&mut bytes)?;
-    let header: Value =
-        serde_json::from_slice(&bytes).map_err(|e| fail("malformed_header", e.to_string()))?;
+    let header: Value = serde_json::from_slice::<UniqueJson>(&bytes)
+        .map(|v| v.0)
+        .map_err(|e| {
+            let code = if e.is_eof() {
+                "truncated_json"
+            } else if e.to_string().contains("duplicate object key") {
+                "duplicate_name"
+            } else {
+                "malformed_header"
+            };
+            fail(code, e.to_string())
+        })?;
     let object = header
         .as_object()
         .ok_or_else(|| fail("malformed_header", "header must be a JSON object"))?;
@@ -179,6 +265,16 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
                 format!("tensor {name:?} must be an object"),
             )
         })?;
+        if entry.len() != 3
+            || !entry.contains_key("dtype")
+            || !entry.contains_key("shape")
+            || !entry.contains_key("data_offsets")
+        {
+            return Err(fail(
+                "malformed_tensor",
+                format!("tensor {name:?} must contain exactly dtype, shape, and data_offsets"),
+            ));
+        }
         let dtype = entry.get("dtype").and_then(Value::as_str).ok_or_else(|| {
             fail(
                 "malformed_tensor",
@@ -269,6 +365,7 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             start,
             end,
             byte_length: expected,
+            checksum_fnv1a64: None,
         });
     }
     tensors.sort_by_key(|t| (t.start, t.end));
@@ -300,6 +397,23 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             "invalid_offsets",
             "tensor ranges do not cover the complete payload",
         ));
+    }
+    if limits.checksums {
+        let mut chunk = vec![0u8; limits.checksum_chunk_bytes];
+        for tensor in &mut tensors {
+            source.seek(SeekFrom::Start(8 + header_bytes + tensor.start))?;
+            let mut remaining = tensor.byte_length;
+            let mut hash = 0xcbf29ce484222325u64;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len() as u64) as usize;
+                source.read_exact(&mut chunk[..take])?;
+                for byte in &chunk[..take] {
+                    hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                }
+                remaining -= take as u64;
+            }
+            tensor.checksum_fnv1a64 = Some(format!("{hash:016x}"));
+        }
     }
     Ok(Report {
         file_size,

@@ -1,6 +1,33 @@
 use safetensors_auditor::{inspect, Limits};
 use std::io::Cursor;
 
+struct Guarded {
+    inner: Cursor<Vec<u8>>,
+    forbidden_start: u64,
+    reads: Vec<(u64, usize)>,
+}
+
+impl std::io::Read for Guarded {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let pos = self.inner.position();
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            assert!(
+                pos + n as u64 <= self.forbidden_start,
+                "payload was read during structural audit"
+            );
+            self.reads.push((pos, n));
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Guarded {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 fn file(header: &str, payload: &[u8]) -> Vec<u8> {
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(header.as_bytes());
@@ -18,7 +45,7 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
     assert_eq!(report.tensors[0].byte_length, 8);
 
     let cases = [
-        (file("{", &[]), "malformed_header"),
+        (file("{", &[]), "truncated_json"),
         (
             file(
                 r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,12]}}"#,
@@ -62,5 +89,73 @@ fn enforces_header_limit_before_allocation() {
     assert_eq!(
         inspect(Cursor::new(bytes), &limits).unwrap_err().0.code,
         "header_limit"
+    );
+}
+
+#[test]
+fn checksum_is_streamed_and_structure_only_never_reads_payload() {
+    let bytes = file(
+        r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+        &[1, 2, 3, 4],
+    );
+    let payload_start = bytes.len() as u64 - 4;
+    let guarded = Guarded {
+        inner: Cursor::new(bytes.clone()),
+        forbidden_start: payload_start,
+        reads: vec![],
+    };
+    let report = inspect(guarded, &Limits::default()).unwrap();
+    assert_eq!(report.tensors[0].checksum_fnv1a64, None);
+
+    let report = inspect(
+        Cursor::new(bytes),
+        &Limits {
+            checksums: true,
+            checksum_chunk_bytes: 2,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report.tensors[0].checksum_fnv1a64.as_deref(),
+        Some("be7a5e775165785d")
+    );
+}
+
+#[test]
+fn rejects_truncated_json_and_unknown_tensor_fields() {
+    let truncated = file(r#"{"w":{"dtype":"U8""#, &[]);
+    assert_eq!(
+        inspect(Cursor::new(truncated), &Limits::default())
+            .unwrap_err()
+            .0
+            .code,
+        "truncated_json"
+    );
+    let extra = file(
+        r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1],"extra":true}}"#,
+        &[0],
+    );
+    assert_eq!(
+        inspect(Cursor::new(extra), &Limits::default())
+            .unwrap_err()
+            .0
+            .code,
+        "malformed_tensor"
+    );
+}
+
+#[test]
+fn detects_duplicate_names_in_json_before_map_conversion() {
+    let duplicate = file(
+        r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+        &[0],
+    );
+    assert_eq!(
+        inspect(Cursor::new(duplicate), &Limits::default())
+            .unwrap_err()
+            .0
+            .code,
+        "duplicate_name"
     );
 }
