@@ -64,3 +64,9 @@ func TestRunRecoversGapSuppressesDuplicateAndCommitsAcknowledgedEvents(t *testin
 		t.Fatalf("opened %d responses, want 2", transport.opens)
 	}
 }
+
+func TestNumericGapDetector(t *testing.T) {
+	if NumericIDGap("4", "5") || !NumericIDGap("4", "7") || NumericIDGap("cursor-a", "cursor-b") {
+		t.Fatal("numeric gap detector did not distinguish adjacent, skipped, and opaque IDs")
+	}
+}

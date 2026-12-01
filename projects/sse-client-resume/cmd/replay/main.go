@@ -62,7 +62,9 @@ func main() {
 	var delivered []string
 	client := sse.Client{Transport: transport, Store: store, Config: sse.ClientConfig{
 		InitialRetry: time.Nanosecond, MaxRetry: time.Nanosecond, MaxReconnects: len(data.Fixtures),
-		Sleep: func(context.Context, time.Duration) error { return nil },
+		CompareIDs: sse.NumericIDOrder,
+		DetectGap:  sse.NumericIDGap,
+		Sleep:      func(context.Context, time.Duration) error { return nil },
 		OnGap: func(_ context.Context, g *sse.GapError) error {
 			fmt.Printf("gap requested=%q earliest=%q\n", g.Requested, g.Earliest)
 			return nil

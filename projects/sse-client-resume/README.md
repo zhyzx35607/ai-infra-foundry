@@ -4,6 +4,8 @@ A standalone Go core for consuming server-sent events with explicit, durable cur
 
 `CheckpointStore` keeps cursor persistence separate from delivery. `FileCheckpointStore` writes a private temporary file, syncs it, renames it atomically, and syncs the containing directory. A `GapError` stops consumption unless an `OnGap` callback accepts it; an accepted `Earliest` value is treated as the safe resume cursor immediately before the first event the server can retain.
 
+IDs are opaque by default. Applications with ordered cursors can set `ClientConfig.CompareIDs`; `NumericIDOrder` provides a decimal implementation to suppress older events. To detect missing values, set `DetectGap`; `NumericIDGap` reports decimal jumps greater than one and routes them through `OnGap` (or stops the run when no gap handler is configured).
+
 Run validation from this directory:
 
 ```sh

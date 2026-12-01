@@ -50,6 +50,7 @@ type Parser struct {
 	firstLine  bool
 	pendingCR  bool
 	closed     bool
+	failed     error
 	retry      time.Duration
 	hasRetry   bool
 	emitted    []Event
@@ -63,6 +64,9 @@ func (p *Parser) LastEventID() string { return p.lastID }
 
 // Feed consumes bytes and returns all records dispatched by blank lines.
 func (p *Parser) Feed(chunk []byte) ([]Event, error) {
+	if p.failed != nil {
+		return nil, p.failed
+	}
 	if p.closed {
 		return nil, errors.New("sse: feed after close")
 	}
@@ -76,6 +80,7 @@ func (p *Parser) Feed(chunk []byte) ([]Event, error) {
 		}
 		if b == '\r' || b == '\n' {
 			if err := p.consumeLine(); err != nil {
+				p.failed = err
 				return out, err
 			}
 			p.line = p.line[:0]
@@ -85,6 +90,7 @@ func (p *Parser) Feed(chunk []byte) ([]Event, error) {
 			continue
 		}
 		if len(p.line) >= p.limits.MaxLineBytes {
+			p.failed = ErrLineTooLarge
 			return out, ErrLineTooLarge
 		}
 		p.line = append(p.line, b)
@@ -158,6 +164,9 @@ func (p *Parser) consumeLine() error {
 // Close processes a final unterminated line and dispatches any pending record.
 // It is idempotent; subsequent calls return no events.
 func (p *Parser) Close() ([]Event, error) {
+	if p.failed != nil {
+		return nil, p.failed
+	}
 	if p.closed {
 		return nil, nil
 	}
@@ -165,6 +174,7 @@ func (p *Parser) Close() ([]Event, error) {
 	var out []Event
 	if len(p.line) > 0 {
 		if err := p.consumeLine(); err != nil {
+			p.failed = err
 			return nil, err
 		}
 	}

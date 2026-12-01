@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 )
 
@@ -35,7 +36,11 @@ type ClientConfig struct {
 	MaxReconnects int // zero means unlimited
 	Limits        Limits
 	OnGap         GapHandler
-	Sleep         func(context.Context, time.Duration) error
+	// CompareIDs optionally imposes an application-specific order on opaque IDs.
+	// When set, older events are suppressed. Use DetectGap to identify missing IDs.
+	CompareIDs func(previous, next string) int
+	DetectGap  func(previous, next string) bool
+	Sleep      func(context.Context, time.Duration) error
 }
 
 // Client consumes a server stream and persists acknowledged IDs. It is safe for
@@ -130,6 +135,20 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 						if ev.ID != "" && ev.ID == cursor.ID {
 							continue
 						}
+						if cfg.CompareIDs != nil && cursor.ID != "" && ev.ID != "" && cfg.CompareIDs(cursor.ID, ev.ID) > 0 {
+							continue
+						}
+						if cfg.DetectGap != nil && cursor.ID != "" && ev.ID != "" && cfg.DetectGap(cursor.ID, ev.ID) {
+							gap := &GapError{Requested: cursor.ID, Earliest: ev.ID}
+							if cfg.OnGap == nil {
+								body.Close()
+								return gap
+							}
+							if err := cfg.OnGap(ctx, gap); err != nil {
+								body.Close()
+								return fmt.Errorf("recover event gap: %w", err)
+							}
+						}
 						if err := handler(ctx, ev); err != nil {
 							body.Close()
 							return err
@@ -169,6 +188,20 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 						if ev.ID != "" && ev.ID == cursor.ID {
 							continue
 						}
+						if cfg.CompareIDs != nil && cursor.ID != "" && ev.ID != "" && cfg.CompareIDs(cursor.ID, ev.ID) > 0 {
+							continue
+						}
+						if cfg.DetectGap != nil && cursor.ID != "" && ev.ID != "" && cfg.DetectGap(cursor.ID, ev.ID) {
+							gap := &GapError{Requested: cursor.ID, Earliest: ev.ID}
+							if cfg.OnGap == nil {
+								body.Close()
+								return gap
+							}
+							if err := cfg.OnGap(ctx, gap); err != nil {
+								body.Close()
+								return fmt.Errorf("recover event gap: %w", err)
+							}
+						}
 						if err := handler(ctx, ev); err != nil {
 							body.Close()
 							return err
@@ -200,4 +233,28 @@ func (c *Client) Run(ctx context.Context, handler Handler) error {
 			}
 		}
 	}
+}
+
+// NumericIDOrder compares decimal numeric event IDs. It returns zero for
+// nonnumeric IDs so callers can preserve opaque-ID semantics.
+func NumericIDOrder(previous, next string) int {
+	a, errA := strconv.ParseUint(previous, 10, 64)
+	b, errB := strconv.ParseUint(next, 10, 64)
+	if errA != nil || errB != nil {
+		return 0
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// NumericIDGap reports a missing decimal ID when next is more than one after previous.
+func NumericIDGap(previous, next string) bool {
+	a, errA := strconv.ParseUint(previous, 10, 64)
+	b, errB := strconv.ParseUint(next, 10, 64)
+	return errA == nil && errB == nil && b > a && b-a > 1
 }
