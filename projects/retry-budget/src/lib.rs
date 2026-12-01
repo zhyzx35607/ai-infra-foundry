@@ -186,7 +186,11 @@ pub fn simulate(
                     .then_with(|| a.attempt.cmp(&b.attempt))
             });
             let next_finish = active.first().map_or(f64::INFINITY, |event| event.finish);
-            let launch_time = if launch_pending && next_launch <= deadline {
+            let slot_available = match strategy {
+                Strategy::Retry => active.is_empty() && (retry_ready || next_attempt == 0),
+                Strategy::Hedge => active.len() < policy.max_concurrent_hedges,
+            };
+            let launch_time = if launch_pending && slot_available && next_launch <= deadline {
                 next_launch
             } else {
                 f64::INFINITY
@@ -216,14 +220,6 @@ pub fn simulate(
             }
 
             if request_remaining == 0 {
-                launch_pending = false;
-                continue;
-            }
-            let slot_available = match strategy {
-                Strategy::Retry => active.is_empty() && (retry_ready || next_attempt == 0),
-                Strategy::Hedge => active.len() < policy.max_concurrent_hedges,
-            };
-            if !slot_available {
                 launch_pending = false;
                 continue;
             }
@@ -396,5 +392,30 @@ mod tests {
         let result = simulate(&p, &reqs, Strategy::Retry).unwrap();
         assert_eq!(result.attempts, 1);
         assert_eq!(result.budget_denials, 1);
+    }
+
+    #[test]
+    fn hedge_slot_waits_for_completion_and_deadline_is_inclusive() {
+        let mut p = policy();
+        p.max_concurrent_hedges = 1;
+        p.hedge_delay_seconds = 0.01;
+        p.deadline_seconds = 0.1;
+        let request = req(&[0.04, 0.01], &[true, false]);
+        let result = simulate(&p, &[request], Strategy::Hedge).unwrap();
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.successes, 1);
+        assert_eq!(result.p50_seconds, 0.05);
+
+        let boundary = req(&[0.1], &[false]);
+        let result = simulate(&p, &[boundary], Strategy::Retry).unwrap();
+        assert_eq!(result.successes, 1);
+        assert_eq!(result.p50_seconds, p.deadline_seconds);
+    }
+
+    #[test]
+    fn simulation_rejects_non_finite_times() {
+        let p = policy();
+        let bad = req(&[f64::NAN], &[false]);
+        assert!(simulate(&p, &[bad], Strategy::Retry).is_err());
     }
 }
