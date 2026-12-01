@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-infra-foundry:lora-adapter-metadata:v1",
+  "title": "LoRA adapter metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "adapter_id", "base_model", "modules"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "adapter_id": { "type": "string", "minLength": 1 },
+    "base_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["architecture", "algorithm", "digest"],
+      "properties": {
+        "architecture": { "type": "string", "minLength": 1 },
+        "algorithm": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "minLength": 1 }
+      }
+    },
+    "modules": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input_dim", "output_dim", "rank", "alpha", "scaling"],
+        "properties": {
+          "input_dim": { "type": "integer", "minimum": 1 },
+          "output_dim": { "type": "integer", "minimum": 1 },
+          "rank": { "type": "integer", "minimum": 1 },
+          "alpha": { "type": "number" },
+          "scaling": { "enum": ["alpha_over_rank", "alpha_over_sqrt_rank", "direct_multiplier"] }
+        }
+      }
+    }
+  }
+}

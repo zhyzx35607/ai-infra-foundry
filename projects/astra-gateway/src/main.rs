@@ -109,7 +109,7 @@ impl GatewayState {
         Self {
             cfg,
             client: Client::builder(TokioExecutor::new()).build_http(),
-            cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            cache: Mutex::new(ResponseCache::default()),
             buckets: Mutex::new(HashMap::new()),
             circuits: Mutex::new(HashMap::new()),
             metrics: Mutex::new(Metrics::default()),
@@ -289,7 +289,8 @@ async fn proxy(
         None
     };
     if let Some(key) = &cache_key {
-        if let Some((cached, content_type)) = state.cache.lock().unwrap().0.get(key).cloned() {
+        if let Some((cached, content_type)) = state.cache.lock().unwrap().entries.get(key).cloned()
+        {
             state.metrics.lock().unwrap().cache_hits += 1;
             return response(StatusCode::OK, cached, &content_type);
         }
@@ -474,12 +475,12 @@ async fn proxy(
                     if let Some(key) = cache_key {
                         let mut cache = state.cache.lock().unwrap();
                         cache
-                            .0
+                            .entries
                             .insert(key.clone(), (result_bytes.clone(), content_type.clone()));
-                        cache.1.push_back(key);
-                        while cache.0.len() > state.cfg.cache_capacity {
-                            if let Some(old) = cache.1.pop_front() {
-                                cache.0.remove(&old);
+                        cache.order.push_back(key);
+                        while cache.entries.len() > state.cfg.cache_capacity {
+                            if let Some(old) = cache.order.pop_front() {
+                                cache.entries.remove(&old);
                             }
                         }
                     }

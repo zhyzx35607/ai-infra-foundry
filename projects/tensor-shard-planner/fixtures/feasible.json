@@ -1,0 +1,22 @@
+{
+  "tensor": { "name": "projection.weight", "dimensions": [8, 5], "element_bytes": 2 },
+  "devices": [
+    { "id": "gpu0", "memory_bytes": 40 },
+    { "id": "gpu1", "memory_bytes": 40 },
+    { "id": "gpu2", "memory_bytes": 40 }
+  ],
+  "topology": {
+    "links": [
+      { "from": "gpu0", "to": "gpu1", "bandwidth_bytes_per_sec": 1000000000.0, "latency_sec": 0.00001 },
+      { "from": "gpu1", "to": "gpu0", "bandwidth_bytes_per_sec": 1000000000.0, "latency_sec": 0.00001 },
+      { "from": "gpu1", "to": "gpu2", "bandwidth_bytes_per_sec": 1000000000.0, "latency_sec": 0.00001 },
+      { "from": "gpu2", "to": "gpu1", "bandwidth_bytes_per_sec": 1000000000.0, "latency_sec": 0.00001 },
+      { "from": "gpu0", "to": "gpu2", "bandwidth_bytes_per_sec": 500000000.0, "latency_sec": 0.00002 },
+      { "from": "gpu2", "to": "gpu0", "bandwidth_bytes_per_sec": 500000000.0, "latency_sec": 0.00002 }
+    ]
+  },
+  "layouts": [
+    { "kind": "row_parallel", "dimension": 0 },
+    { "kind": "column_parallel", "dimension": 1 }
+  ]
+}

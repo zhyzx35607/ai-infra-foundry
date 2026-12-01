@@ -15,6 +15,9 @@ pub struct Block {
     pub request_id: String,
     pub memory: u64,
     pub accessed_at: u64,
+    /// Context tokens represented by this block. Zero means unspecified.
+    #[serde(default)]
+    pub context_tokens: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,7 +80,33 @@ pub enum SimError {
     UnknownRequest(String),
     EmptyAllocation(String),
     AllocationExceedsCapacity(String),
+    MissingHeader,
+    ZeroCapacity,
+    TimeWentBackwards { previous: u64, current: u64 },
+    ArithmeticOverflow,
 }
+
+impl std::fmt::Display for SimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateRequest(id) => write!(f, "duplicate or inconsistent request {id}"),
+            Self::DuplicateBlock(id) => write!(f, "duplicate or invalid block {id}"),
+            Self::UnknownRequest(id) => write!(f, "unknown request {id}"),
+            Self::EmptyAllocation(id) => write!(f, "request {id} has no blocks"),
+            Self::AllocationExceedsCapacity(id) => {
+                write!(f, "allocation for {id} exceeds capacity")
+            }
+            Self::MissingHeader => f.write_str("trace is missing its capacity header"),
+            Self::ZeroCapacity => f.write_str("capacity must be greater than zero"),
+            Self::TimeWentBackwards { previous, current } => {
+                write!(f, "event time moved backwards from {previous} to {current}")
+            }
+            Self::ArithmeticOverflow => f.write_str("memory accounting overflow"),
+        }
+    }
+}
+
+impl std::error::Error for SimError {}
 
 #[derive(Clone)]
 struct Resident {
@@ -87,6 +116,9 @@ struct Resident {
 }
 
 pub fn simulate(trace: &Trace, policy: Policy) -> Result<Report, SimError> {
+    if trace.capacity == 0 {
+        return Err(SimError::ZeroCapacity);
+    }
     let mut resident = BTreeMap::<String, Resident>::new();
     let mut known = BTreeMap::<String, Request>::new();
     let mut seen_blocks = BTreeSet::new();
@@ -100,7 +132,20 @@ pub fn simulate(trace: &Trace, policy: Policy) -> Result<Report, SimError> {
         mut deadline_misses,
     ) = (0, 0, 0u64, 0u64, 0);
     let mut evictions = Vec::new();
+    let mut previous_at = 0;
     for event in &trace.events {
+        let at = match event {
+            Event::Access { at, .. } | Event::Allocate { at, .. } | Event::Release { at, .. } => {
+                *at
+            }
+        };
+        if at < previous_at {
+            return Err(SimError::TimeWentBackwards {
+                previous: previous_at,
+                current: at,
+            });
+        }
+        previous_at = at;
         match event {
             Event::Access { at, request_id } => {
                 if let Some(entry) = resident.get_mut(request_id) {
@@ -124,10 +169,15 @@ pub fn simulate(trace: &Trace, policy: Policy) -> Result<Report, SimError> {
                 request,
                 blocks,
             } => {
-                if known.contains_key(&request.id) {
+                let first_allocation = !known.contains_key(&request.id);
+                if first_allocation {
+                    known.insert(request.id.clone(), request.clone());
+                } else if known.get(&request.id) != Some(request) {
                     return Err(SimError::DuplicateRequest(request.id.clone()));
                 }
-                known.insert(request.id.clone(), request.clone());
+                if resident.contains_key(&request.id) {
+                    return Err(SimError::DuplicateRequest(request.id.clone()));
+                }
                 if blocks.is_empty() {
                     return Err(SimError::EmptyAllocation(request.id.clone()));
                 }
@@ -141,25 +191,36 @@ pub fn simulate(trace: &Trace, policy: Policy) -> Result<Report, SimError> {
                             .map_or_else(|| request.id.clone(), |b| b.id.clone()),
                     ));
                 }
-                let needed: u64 = blocks.iter().map(|b| b.memory).sum();
+                let needed = blocks
+                    .iter()
+                    .try_fold(0u64, |sum, b| sum.checked_add(b.memory))
+                    .ok_or(SimError::ArithmeticOverflow)?;
                 if needed > trace.capacity {
                     return Err(SimError::AllocationExceedsCapacity(request.id.clone()));
                 }
-                while memory + needed > trace.capacity {
+                while memory
+                    .checked_add(needed)
+                    .ok_or(SimError::ArithmeticOverflow)?
+                    > trace.capacity
+                {
                     let victim_id = resident
                         .iter()
                         .min_by(|(id_a, a), (id_b, b)| {
                             let key = |id: &str, r: &Resident| match policy {
                                 Policy::Lru => (r.touched, 0u64, 0u64, id.to_owned()),
                                 Policy::CostAware => {
-                                    // Low recomputation cost first, then older requests, then greater deadline slack.
+                                    // Evict low work value first. Remaining context increases replay work;
+                                    // deadline proximity increases urgency and therefore retention value.
                                     let slack = r.request.deadline.saturating_sub(*at);
-                                    (
-                                        r.request.recompute_cost,
-                                        r.touched,
-                                        u64::MAX - slack,
-                                        id.to_owned(),
-                                    )
+                                    let context: u64 =
+                                        r.blocks.iter().map(|b| b.context_tokens).sum();
+                                    let work = r
+                                        .request
+                                        .recompute_cost
+                                        .saturating_add(context)
+                                        .saturating_add(r.request.remaining_context_tokens);
+                                    let urgency = u64::MAX.saturating_sub(slack);
+                                    (work, r.touched, urgency, id.to_owned())
                                 }
                             };
                             key(id_a, a).cmp(&key(id_b, b))
@@ -171,17 +232,16 @@ pub fn simulate(trace: &Trace, policy: Policy) -> Result<Report, SimError> {
                     memory -= reclaimed;
                     evicted_blocks += victim.blocks.len() as u64;
                     evicted_requests += 1;
-                    if *at > victim.request.deadline {
-                        deadline_misses += 1;
-                    }
                     evictions.push(Eviction { at: *at, request_id: victim_id, block_ids: victim.blocks.iter().map(|b| b.id.clone()).collect(), memory: reclaimed,
                         reason: match policy {
                             Policy::Lru => format!("least recently used (last access {})", victim.touched),
-                            Policy::CostAware => format!("low retention value (last access {}, recompute cost {}, deadline slack {})", victim.touched, victim.request.recompute_cost, victim.request.deadline.saturating_sub(*at)),
+                            Policy::CostAware => format!("lowest work value (last access {}, recompute cost {}, remaining context {}, deadline slack {})", victim.touched, victim.request.recompute_cost, victim.request.remaining_context_tokens, victim.request.deadline.saturating_sub(*at)),
                         }});
                 }
-                for b in blocks {
-                    seen_blocks.insert(b.id.clone());
+                if first_allocation {
+                    for b in blocks {
+                        seen_blocks.insert(b.id.clone());
+                    }
                 }
                 memory += needed;
                 peak = peak.max(memory);
@@ -242,7 +302,13 @@ pub fn parse_jsonl(input: &str) -> Result<Trace, serde_json::Error> {
     let mut events = Vec::new();
     for line in input.lines().filter(|line| !line.trim().is_empty()) {
         match serde_json::from_str::<Line>(line)? {
-            Line::Header { capacity: c } => capacity = Some(c),
+            Line::Header { capacity: c } => {
+                if capacity.replace(c).is_some() {
+                    return Err(<serde_json::Error as serde::de::Error>::custom(
+                        "duplicate header",
+                    ));
+                }
+            }
             Line::Access { at, request_id } => events.push(Event::Access { at, request_id }),
             Line::Allocate {
                 at,
@@ -257,7 +323,8 @@ pub fn parse_jsonl(input: &str) -> Result<Trace, serde_json::Error> {
         }
     }
     Ok(Trace {
-        capacity: capacity.unwrap_or(0),
+        capacity: capacity
+            .ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("missing header"))?,
         events,
     })
 }
@@ -269,7 +336,7 @@ pub fn synthetic_trace(seed: u64, count: usize, capacity: u64) -> Trace {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let size = 1 + (state >> 32) % capacity.max(1).min(8);
+        let size = 1 + (state >> 32) % capacity.clamp(1, 8);
         let id = format!("r{i}");
         events.push(Event::Allocate {
             at: (i * 2) as u64,
@@ -284,6 +351,7 @@ pub fn synthetic_trace(seed: u64, count: usize, capacity: u64) -> Trace {
                 request_id: id,
                 memory: size,
                 accessed_at: (i * 2) as u64,
+                context_tokens: size * 128,
             }],
         });
         if i > 1 {
@@ -314,6 +382,7 @@ mod tests {
                 request_id: id.into(),
                 memory,
                 accessed_at: at,
+                context_tokens: 0,
             }],
         };
         let trace = Trace {
@@ -356,6 +425,7 @@ mod tests {
                         request_id: "a".into(),
                         memory: 4,
                         accessed_at: 0,
+                        context_tokens: 10,
                     }],
                 },
                 Event::Allocate {
@@ -371,6 +441,7 @@ mod tests {
                         request_id: "b".into(),
                         memory: 4,
                         accessed_at: 1,
+                        context_tokens: 10,
                     }],
                 },
                 Event::Access {
@@ -393,5 +464,43 @@ mod tests {
             serde_json::to_string(&trace.events[0]).unwrap()
         );
         assert_eq!(parse_jsonl(&jsonl).unwrap().capacity, 4);
+    }
+
+    #[test]
+    fn fixed_seed_trace_stays_bounded_and_reports_policy_costs_deterministically() {
+        let trace = synthetic_trace(7, 40, 16);
+        for policy in [Policy::Lru, Policy::CostAware] {
+            let first = simulate(&trace, policy).unwrap();
+            assert_eq!(first, simulate(&trace, policy).unwrap());
+            assert!(first.peak_memory <= trace.capacity);
+            assert!(first.evicted_blocks > 0);
+        }
+        let lru = simulate(&trace, Policy::Lru).unwrap();
+        let aware = simulate(&trace, Policy::CostAware).unwrap();
+        assert_ne!(lru.evictions, aware.evictions);
+        assert!(lru.recompute_cost > 0 && aware.recompute_cost > 0);
+    }
+
+    #[test]
+    fn simulator_rejects_invalid_capacity_and_non_monotonic_events() {
+        let mut trace = synthetic_trace(1, 1, 1);
+        trace.capacity = 0;
+        assert_eq!(simulate(&trace, Policy::Lru), Err(SimError::ZeroCapacity));
+
+        let mut trace = synthetic_trace(1, 2, 8);
+        trace.events = vec![
+            Event::Release {
+                at: 2,
+                request_id: "r0".into(),
+            },
+            Event::Release {
+                at: 1,
+                request_id: "r0".into(),
+            },
+        ];
+        assert!(matches!(
+            simulate(&trace, Policy::Lru),
+            Err(SimError::TimeWentBackwards { .. })
+        ));
     }
 }

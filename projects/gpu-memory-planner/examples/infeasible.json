@@ -1,0 +1,9 @@
+{
+  "model": { "parameters": 1000000, "layers": 2, "hidden_size": 128, "kv_heads": 4, "head_dim": 32 },
+  "precision": "fp16",
+  "devices": [
+    { "name": "accelerator-0", "memory_mib": 1 },
+    { "name": "accelerator-1", "memory_mib": 1 }
+  ],
+  "workload": { "batch_size": 1, "prompt_tokens": 16, "generation_tokens": 16, "activation_factor": 2, "utilization": 0.9 }
+}

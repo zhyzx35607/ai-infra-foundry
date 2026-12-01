@@ -1,0 +1,12 @@
+[package]
+name = "streaming-multipart"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "streaming_multipart"
+path = "src/lib.rs"
+
+[[bin]]
+name = "streaming-multipart"
+path = "src/main.rs"

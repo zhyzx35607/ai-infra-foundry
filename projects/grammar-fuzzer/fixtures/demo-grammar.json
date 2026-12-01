@@ -1,0 +1,1 @@
+{"start":"value","rules":{"value":{"type":"sequence","items":[{"type":"terminal","value":"{"},{"type":"alternative","choices":[{"type":"terminal","value":"OK"},{"type":"terminal","value":"BAD"}]},{"type":"terminal","value":"}"}]}}}

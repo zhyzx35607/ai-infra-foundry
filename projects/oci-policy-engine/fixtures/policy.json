@@ -1,0 +1,1 @@
+{"digest_algorithms":["sha256"],"max_layer_bytes":50,"max_total_layer_bytes":50,"required_labels":["org.example.version"],"allowed_media_types":["application/vnd.oci.image.layer.v1.tar","application/vnd.oci.image.config.v1+json"]}

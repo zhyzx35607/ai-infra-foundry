@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 
 struct UniqueJson(Value);
@@ -133,6 +133,18 @@ pub struct Report {
     pub metadata: Value,
     pub tensors: Vec<TensorInfo>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShardReport {
+    pub shards: Vec<ShardInventory>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShardInventory {
+    pub path: String,
+    pub report: Report,
 }
 
 fn fail(code: &'static str, message: impl Into<String>) -> AuditError {
@@ -421,5 +433,63 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
         metadata,
         tensors,
         diagnostics: Vec::new(),
+    })
+}
+
+/// Inspects each shard in path order and checks that tensor names are unique across shards.
+/// Metadata consistency is checked for every repeated name so duplicate diagnostics explain
+/// whether the conflicting entries also disagree structurally.
+pub fn inspect_shards<I, P>(paths: I, limits: &Limits) -> Result<ShardReport, AuditError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let mut ordered: Vec<_> = paths
+        .into_iter()
+        .map(|p| p.as_ref().to_path_buf())
+        .collect();
+    ordered.sort();
+    let mut shards = Vec::with_capacity(ordered.len());
+    for path in ordered {
+        let file = std::fs::File::open(&path).map_err(AuditError::from)?;
+        shards.push(ShardInventory {
+            path: path.display().to_string(),
+            report: inspect(file, limits)?,
+        });
+    }
+    let mut first: BTreeMap<String, (String, String, Vec<u64>)> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for shard in &shards {
+        for tensor in &shard.report.tensors {
+            if let Some((origin, dtype, shape)) = first.get(&tensor.name) {
+                diagnostics.push(Diagnostic {
+                    code: "duplicate_shard_tensor",
+                    message: if dtype == &tensor.dtype && shape == &tensor.shape {
+                        format!(
+                            "tensor {:?} appears in shards {:?} and {:?}",
+                            tensor.name, origin, shard.path
+                        )
+                    } else {
+                        format!(
+                            "tensor {:?} has inconsistent metadata in shards {:?} and {:?}",
+                            tensor.name, origin, shard.path
+                        )
+                    },
+                });
+            } else {
+                first.insert(
+                    tensor.name.clone(),
+                    (
+                        shard.path.clone(),
+                        tensor.dtype.clone(),
+                        tensor.shape.clone(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(ShardReport {
+        shards,
+        diagnostics,
     })
 }

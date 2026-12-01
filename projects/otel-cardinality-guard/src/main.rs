@@ -1,0 +1,111 @@
+use clap::{Parser, ValueEnum};
+use otel_cardinality_guard::{analyze, AnalyzerOptions, CountMode};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Exact,
+    Hll,
+}
+
+#[derive(Parser)]
+#[command(about = "Bounded-memory OpenTelemetry metric cardinality analyzer")]
+struct Args {
+    #[arg(default_value = "-")]
+    input: String,
+    #[arg(long, value_enum, default_value = "hll")]
+    mode: Mode,
+    #[arg(long, default_value_t = 12)]
+    precision: u8,
+    #[arg(long, default_value_t = 1_000_000)]
+    max_exact_series: usize,
+    #[arg(long, default_value_t = 256)]
+    max_tracked_values: usize,
+    #[arg(long, default_value_t = 1024 * 1024)]
+    max_line_bytes: usize,
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    #[arg(long)]
+    lowercase: bool,
+    #[arg(long, default_value = "")]
+    budget: Vec<String>,
+    #[arg(long)]
+    benchmark_samples: Option<u64>,
+    #[arg(long, default_value_t = 10_000)]
+    benchmark_cardinality: u64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("otel-cardinality-guard: {error}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let mut budgets = BTreeMap::new();
+    for entry in &args.budget {
+        let (metric, count) = entry
+            .split_once('=')
+            .ok_or("budget must use metric=count")?;
+        budgets.insert(metric.to_owned(), count.parse()?);
+    }
+    let mode = match args.mode {
+        Mode::Exact => CountMode::Exact,
+        Mode::Hll => CountMode::HyperLogLog {
+            precision: args.precision,
+        },
+    };
+    let options = AnalyzerOptions {
+        count_mode: mode,
+        max_exact_series: args.max_exact_series,
+        max_tracked_values: args.max_tracked_values,
+        max_line_bytes: args.max_line_bytes,
+        top_n: args.top,
+        lowercase_values: args.lowercase,
+        budgets,
+        ..AnalyzerOptions::default()
+    };
+    let report = if let Some(count) = args.benchmark_samples {
+        let input = synthetic(count, args.benchmark_cardinality, args.seed);
+        analyze(BufReader::new(input.as_bytes()), &options)?
+    } else {
+        let reader: Box<dyn BufRead> = if args.input == "-" {
+            Box::new(BufReader::new(io::stdin()))
+        } else {
+            Box::new(BufReader::new(File::open(&args.input)?))
+        };
+        analyze(reader, &options)?
+    };
+    let json = serde_json::to_string_pretty(&report)?;
+    match args.output {
+        Some(path) => {
+            let mut file = File::create(path)?;
+            writeln!(file, "{json}")?;
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+fn synthetic(samples: u64, cardinality: u64, seed: u64) -> String {
+    let cardinality = cardinality.max(1);
+    let mut state = seed;
+    let mut output = String::new();
+    for _ in 0..samples {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let trace = state % cardinality;
+        output.push_str(&format!("{{\"metric\":\"request.duration\",\"attributes\":{{\"service\":\"checkout\",\"trace_id\":\"{trace}\"}}}}\n"));
+    }
+    output
+}
