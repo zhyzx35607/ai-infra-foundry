@@ -1,0 +1,23 @@
+{
+  "providers": [
+    {
+      "name": "cpu",
+      "memory_budget_bytes": 6144,
+      "supported_ops": ["Input", "Conv", "Relu", "MatMul", "Softmax"],
+      "op_costs": {"Input": 4, "Conv": 12, "Relu": 3, "MatMul": 15, "Softmax": 5}
+    },
+    {
+      "name": "gpu",
+      "memory_budget_bytes": 3072,
+      "supported_ops": ["Input", "Conv", "Relu", "MatMul", "Softmax"],
+      "op_costs": {"Input": 1, "Conv": 2, "Relu": 1, "MatMul": 3, "Softmax": 2}
+    }
+  ],
+  "nodes": [
+    {"id": "input", "op": "Input", "inputs": [], "outputs": ["image"], "memory_bytes": 256},
+    {"id": "conv1", "op": "Conv", "inputs": ["image"], "outputs": ["features"], "memory_bytes": 1024},
+    {"id": "relu1", "op": "Relu", "inputs": ["features"], "outputs": ["activated"], "memory_bytes": 1024},
+    {"id": "matmul", "op": "MatMul", "inputs": ["activated"], "outputs": ["logits"], "memory_bytes": 2048},
+    {"id": "softmax", "op": "Softmax", "inputs": ["logits"], "outputs": ["probabilities"], "memory_bytes": 512}
+  ]
+}

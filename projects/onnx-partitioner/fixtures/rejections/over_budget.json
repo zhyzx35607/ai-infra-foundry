@@ -1,0 +1,8 @@
+{
+  "providers": [
+    {"name": "tiny", "memory_budget_bytes": 32, "supported_ops": ["Conv"], "op_costs": {"Conv": 1}}
+  ],
+  "nodes": [
+    {"id": "large", "op": "Conv", "inputs": ["input"], "outputs": ["output"], "memory_bytes": 64}
+  ]
+}

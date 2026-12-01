@@ -1,0 +1,32 @@
+{
+  "providers": [
+    {
+      "name": "cpu",
+      "memory_budget_bytes": 8192,
+      "supported_ops": ["Input", "Conv", "Relu", "MatMul", "Add", "UnsupportedCustom"],
+      "op_costs": {"Input": 3, "Conv": 18, "Relu": 5, "MatMul": 20, "Add": 4, "UnsupportedCustom": 8}
+    },
+    {
+      "name": "gpu",
+      "memory_budget_bytes": 4096,
+      "supported_ops": ["Input", "Conv", "Relu", "MatMul", "Add"],
+      "op_costs": {"Input": 1, "Conv": 2, "Relu": 1, "MatMul": 3, "Add": 1}
+    },
+    {
+      "name": "npu",
+      "memory_budget_bytes": 2048,
+      "supported_ops": ["Input", "Conv", "Relu", "Add"],
+      "op_costs": {"Input": 1, "Conv": 1, "Relu": 1, "Add": 2}
+    }
+  ],
+  "nodes": [
+    {"id": "input", "op": "Input", "inputs": [], "outputs": ["image"], "memory_bytes": 512},
+    {"id": "stem", "op": "Conv", "inputs": ["image"], "outputs": ["stem_out"], "memory_bytes": 1024},
+    {"id": "left_conv", "op": "Conv", "inputs": ["stem_out"], "outputs": ["left_features"], "memory_bytes": 1536},
+    {"id": "left_relu", "op": "Relu", "inputs": ["left_features"], "outputs": ["left"], "memory_bytes": 1024},
+    {"id": "right_matmul", "op": "MatMul", "inputs": ["stem_out"], "outputs": ["right_features"], "memory_bytes": 1536},
+    {"id": "right_relu", "op": "Relu", "inputs": ["right_features"], "outputs": ["right"], "memory_bytes": 1024},
+    {"id": "join", "op": "Add", "inputs": ["left", "right"], "outputs": ["joined"], "memory_bytes": 512},
+    {"id": "custom", "op": "UnsupportedCustom", "inputs": ["joined"], "outputs": ["result"], "memory_bytes": 256}
+  ]
+}
