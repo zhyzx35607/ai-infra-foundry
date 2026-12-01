@@ -60,7 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         for scheme in [Scheme::Symmetric, Scheme::Asymmetric] {
             let plan = calibrator.plan_scheme(method, bits, true, Granularity::Tensor, scheme)?;
-            results.push(format!("{{\"strategy\":\"{}\",\"scheme\":\"{}\",\"scale\":{},\"zero_point\":{},\"mse\":{},\"max_absolute_error\":{},\"saturation_rate\":{}}}", method_name(method), scheme_name(scheme), number(plan.scales[0]), plan.zero_points[0], number(plan.mean_squared_error[0]), number(plan.max_absolute_error[0]), number(plan.saturation_fraction[0])));
+            results.push(format!("{{\"strategy\":\"{}\",\"scheme\":\"{}\",\"scale\":{},\"zero_point\":{},\"mse\":{},\"max_absolute_error\":{},\"saturation_rate\":{},\"metric_sample_count\":{}}}", method_name(method), scheme_name(scheme), number(plan.scales[0]), plan.zero_points[0], number(plan.mean_squared_error[0]), number(plan.max_absolute_error[0]), number(plan.saturation_fraction[0]), plan.metric_sample_values[0]));
         }
     }
     println!("{{\"schema_version\":1,\"engine_version\":\"1.0.0\",\"dataset\":\"{}\",\"seed\":{},\"observations\":{},\"retained_samples\":{},\"calibration_memory_bytes\":{},\"sample_capacity\":{},\"histogram_bins\":{},\"percentile\":{},\"results\":[{}]}}", dataset, seed, values.len(), calibrator.retained_sample_values(), calibrator.calibration_memory_bytes(), capacity, bins, number(percentile), results.join(","));

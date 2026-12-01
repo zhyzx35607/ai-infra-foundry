@@ -74,6 +74,7 @@ pub struct QuantizationPlan {
     pub mean_squared_error: Vec<f64>,
     pub max_absolute_error: Vec<f64>,
     pub finite_values: Vec<u64>,
+    pub metric_sample_values: Vec<u64>,
     pub ignored_non_finite: u64,
 }
 
@@ -115,8 +116,18 @@ impl Calibrator {
         if cfg.sample_capacity == 0 {
             return Err(Error::InvalidConfig("sample capacity must be positive"));
         }
+        if cfg.channels > 4096 || cfg.sample_capacity > 10_000_000 {
+            return Err(Error::InvalidConfig(
+                "channels or sample capacity exceed supported limits",
+            ));
+        }
         if cfg.histogram_bins < 2 {
             return Err(Error::InvalidConfig("histogram requires at least two bins"));
+        }
+        if cfg.histogram_bins > 1_000_000 {
+            return Err(Error::InvalidConfig(
+                "histogram exceeds supported bin limit",
+            ));
         }
         if !(0.0 < cfg.percentile && cfg.percentile <= 100.0) {
             return Err(Error::InvalidConfig("percentile must be in (0, 100]"));
@@ -223,6 +234,7 @@ impl Calibrator {
         let mut mses = Vec::new();
         let mut maxes = Vec::new();
         let mut counts = Vec::new();
+        let mut metric_counts = Vec::new();
         let mut ignored = 0;
         for group in qs {
             ignored += group.iter().map(|&i| self.stats[i].ignored).sum::<u64>();
@@ -241,6 +253,7 @@ impl Calibrator {
                 mses.push(0.0);
                 maxes.push(0.0);
                 counts.push(0);
+                metric_counts.push(0);
                 continue;
             }
             let mut vals = Vec::new();
@@ -318,12 +331,19 @@ impl Calibrator {
             } else {
                 (0, (1i64 << bits) - 1)
             };
-            let span = (high - low).max(f64::EPSILON);
-            let scale = span / (qmax - qmin) as f64;
-            let zp = if scheme == Scheme::Symmetric {
-                0
+            let (scale, zp) = if scheme == Scheme::Symmetric {
+                let zp = if signed { 0 } else { (qmin + qmax + 1) / 2 };
+                let code_radius = (zp - qmin).min(qmax - zp) as f64;
+                (
+                    high.abs().max(low.abs()).max(f64::EPSILON) / code_radius,
+                    zp,
+                )
             } else {
-                ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64
+                let span = (high - low).max(f64::EPSILON);
+                let scale = span / (qmax - qmin) as f64;
+                let zp =
+                    ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64;
+                (scale, zp)
             };
             let mut sat = 0u64;
             let (mut err, mut squared_err, mut maxerr, mut n) = (0.0_f64, 0.0_f64, 0.0_f64, 0u64);
@@ -350,6 +370,7 @@ impl Calibrator {
             mses.push(if n == 0 { 0.0 } else { squared_err / n as f64 });
             maxes.push(maxerr);
             counts.push(active.iter().map(|s| s.count).sum());
+            metric_counts.push(n);
         }
         Ok(QuantizationPlan {
             bits,
@@ -363,6 +384,7 @@ impl Calibrator {
             mean_squared_error: mses,
             max_absolute_error: maxes,
             finite_values: counts,
+            metric_sample_values: metric_counts,
             ignored_non_finite: ignored,
         })
     }
@@ -503,6 +525,17 @@ mod tests {
             .unwrap();
         assert_eq!(symmetric.zero_points, vec![0]);
         assert!(asymmetric.zero_points[0] < 0);
+        let unsigned_symmetric = calibrator
+            .plan_scheme(
+                RangeMethod::MinMax,
+                8,
+                false,
+                Granularity::Tensor,
+                Scheme::Symmetric,
+            )
+            .unwrap();
+        assert_eq!(unsigned_symmetric.zero_points[0], 128);
+        assert_eq!(unsigned_symmetric.saturation_fraction[0], 0.0);
         assert!(calibrator.update(&[4.0, f32::NAN]).is_err());
         let after = calibrator
             .plan_scheme(
