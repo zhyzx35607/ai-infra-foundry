@@ -1,0 +1,1 @@
+{"schema_version":1,"release":"2.0.0","conventions":[{"id":"http.request.method","name":"http.request.method","kind":"attribute","type":"string","aliases":["http.method"]},{"id":"http.server.duration","name":"http.server.duration","kind":"metric","type":"string"}]}
