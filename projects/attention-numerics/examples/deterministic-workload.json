@@ -1,0 +1,9 @@
+{
+  "cases": [
+    {"sequence": 33, "head_dim": 16, "heads": 2, "mask": "causal", "window": 8, "seed": 109, "batch": 1},
+    {"sequence": 65, "head_dim": 32, "heads": 1, "mask": "none", "window": 16, "seed": 110, "batch": 1}
+  ],
+  "candidate": {"format": "f16", "accumulation": "f16", "tile": 16, "unstable_softmax": true},
+  "abs_tolerance": 0.001,
+  "rel_tolerance": 0.001
+}
