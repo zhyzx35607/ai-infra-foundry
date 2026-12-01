@@ -1,0 +1,18 @@
+[package]
+name = "tool-schema-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "Compile constrained JSON Schema tool contracts into validation plans"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+
+[[bin]]
+name = "tool-schema"
+path = "src/main.rs"
+
+[[bench]]
+name = "validation"
+harness = false
