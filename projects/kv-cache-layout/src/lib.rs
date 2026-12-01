@@ -118,6 +118,13 @@ fn align(value: u64, alignment: u64) -> Result<u64, PlanError> {
     }
 }
 
+/// Plans aligned KV-cache regions for the requested placement.
+///
+/// # Errors
+///
+/// Returns [`PlanError::Invalid`] for zero dimensions or alignments and when
+/// the placement produces overlapping addresses. Returns [`PlanError::Overflow`]
+/// when size or address arithmetic exceeds `u64`.
 pub fn plan(model: &Model, device: &Device, placement: Placement) -> Result<Report, PlanError> {
     if model.layers == 0
         || model.kv_heads == 0
@@ -162,7 +169,7 @@ pub fn plan(model: &Model, device: &Device, placement: Placement) -> Result<Repo
         regions: Vec::new(),
     };
     let mut occupied = BTreeSet::new();
-    'outer: for layer in 0..model.layers {
+    for layer in 0..model.layers {
         for block in 0..model.sequence_blocks {
             for head in 0..model.kv_heads {
                 let logical = match placement {
@@ -173,9 +180,8 @@ pub fn plan(model: &Model, device: &Device, placement: Placement) -> Result<Repo
                         (layer * model.kv_heads + head) * model.sequence_blocks + block
                     }
                 };
-                let offset = match mul(logical, stride).and_then(|v| add(device.base_address, v)) {
-                    Ok(v) => v,
-                    Err(_) => return Err(PlanError::Overflow),
+                let Ok(offset) = mul(logical, stride).and_then(|v| add(device.base_address, v)) else {
+                    return Err(PlanError::Overflow);
                 };
                 let address = align(offset, alignment)?;
                 let end = add(address, stride)?;
@@ -264,7 +270,7 @@ mod tests {
     #[test]
     fn capacity_rejects_whole_blocks_and_reports_components() {
         let (model, mut device) = input();
-        device.capacity_bytes = 600;
+        device.capacity_bytes = 900;
         let report = plan(&model, &device, Placement::Contiguous).unwrap();
         assert!(report.rejected_blocks > 0);
         assert_eq!(

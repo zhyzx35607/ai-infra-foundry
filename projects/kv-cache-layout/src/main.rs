@@ -37,6 +37,12 @@ struct SweepRow {
     report: kv_cache_layout::Report,
 }
 
+#[derive(serde::Deserialize)]
+struct Input {
+    model: Model,
+    device: Device,
+}
+
 fn read_input(path: Option<PathBuf>) -> Result<(Model, Device), Box<dyn std::error::Error>> {
     let bytes = if let Some(path) = path {
         std::fs::read(path)?
@@ -46,11 +52,6 @@ fn read_input(path: Option<PathBuf>) -> Result<(Model, Device), Box<dyn std::err
         std::io::stdin().read_to_end(&mut bytes)?;
         bytes
     };
-    #[derive(serde::Deserialize)]
-    struct Input {
-        model: Model,
-        device: Device,
-    }
     let input: Input = serde_json::from_slice(&bytes)?;
     Ok((input.model, input.device))
 }
