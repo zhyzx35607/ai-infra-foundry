@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +31,6 @@ pub struct Manifest {
     pub root: String,
     pub entries: Vec<Entry>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
@@ -39,7 +38,6 @@ pub struct Change {
     pub before: Option<Entry>,
     pub after: Option<Entry>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Verification {
     pub valid: bool,
@@ -50,74 +48,64 @@ pub struct Verification {
 }
 
 pub fn snapshot(root: &Path, ignores: &[String], symlinks: SymlinkMode) -> io::Result<Manifest> {
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot root must be a directory",
+        ));
+    }
+    let root = root.to_path_buf();
     let mut entries = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![(root.clone(), PathBuf::new())];
     let mut visited = BTreeSet::new();
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, relative_dir)) = stack.pop() {
         let canonical_dir = fs::canonicalize(&dir)?;
-        if !visited.insert(canonical_dir) {
+        if !visited.insert((canonical_dir.clone(), relative_dir.clone())) {
             continue;
         }
         let mut children = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
-        children.sort_by_key(|e| e.file_name());
+        children.sort_by_key(|entry| entry.file_name());
         for item in children {
             let path = item.path();
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative = relative_dir.join(item.file_name());
+            let rel = relative.to_string_lossy().replace('\\', "/");
             if ignored(&rel, ignores) {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
                 if symlinks == SymlinkMode::Skip {
                     continue;
                 }
                 let target = fs::read_link(&path)?.to_string_lossy().into_owned();
                 if symlinks == SymlinkMode::Follow {
-                    if path.is_dir() {
-                        stack.push(path.clone());
-                    } else if path.is_file() {
-                        let mut file = File::open(&path)?;
-                        let hash = hash_reader(&mut file)?;
-                        entries.push(Entry {
-                            path: rel,
-                            kind: "file".into(),
-                            size: fs::metadata(&path)?.len(),
-                            modified_ns: mtime(&meta),
-                            mode: mode(&meta),
-                            sha256: hash,
-                            target: Some(target),
-                        });
+                    let followed = fs::metadata(&path)?;
+                    if followed.is_dir() {
+                        let target = fs::canonicalize(&path)?;
+                        if target.starts_with(&root) {
+                            stack.push((path, relative));
+                        }
+                    } else if followed.is_file() {
+                        entries.push(file_entry(&path, rel, &followed, Some(target))?);
                     }
-                    continue;
+                } else {
+                    entries.push(Entry {
+                        path: rel,
+                        kind: "symlink".into(),
+                        size: target.len() as u64,
+                        modified_ns: mtime(&metadata),
+                        mode: mode(&metadata),
+                        sha256: digest(target.as_bytes()),
+                        target: Some(target),
+                    });
                 }
-                let bytes = target.as_bytes();
-                entries.push(Entry {
-                    path: rel,
-                    kind: "symlink".into(),
-                    size: bytes.len() as u64,
-                    modified_ns: mtime(&meta),
-                    mode: mode(&meta),
-                    sha256: digest(bytes),
-                    target: Some(target),
-                });
-            } else if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() {
-                let mut file = File::open(&path)?;
-                let hash = hash_reader(&mut file)?;
-                entries.push(Entry {
-                    path: rel,
-                    kind: "file".into(),
-                    size: meta.len(),
-                    modified_ns: mtime(&meta),
-                    mode: mode(&meta),
-                    sha256: hash,
-                    target: None,
-                });
+            } else if metadata.is_dir() {
+                let target = fs::canonicalize(&path)?;
+                if target.starts_with(&root) {
+                    stack.push((path, relative));
+                }
+            } else if metadata.is_file() {
+                entries.push(file_entry(&path, rel, &metadata, None)?);
             }
         }
     }
@@ -130,6 +118,24 @@ pub fn snapshot(root: &Path, ignores: &[String], symlinks: SymlinkMode) -> io::R
     })
 }
 
+fn file_entry(
+    path: &Path,
+    rel: String,
+    metadata: &fs::Metadata,
+    target: Option<String>,
+) -> io::Result<Entry> {
+    let mut file = File::open(path)?;
+    Ok(Entry {
+        path: rel,
+        kind: "file".into(),
+        size: metadata.len(),
+        modified_ns: mtime(metadata),
+        mode: mode(metadata),
+        sha256: hash_reader(&mut file)?,
+        target,
+    })
+}
+
 pub fn diff(old: &Manifest, new: &Manifest) -> Vec<Change> {
     let a: BTreeMap<_, _> = old.entries.iter().map(|e| (&e.path, e)).collect();
     let b: BTreeMap<_, _> = new.entries.iter().map(|e| (&e.path, e)).collect();
@@ -137,40 +143,31 @@ pub fn diff(old: &Manifest, new: &Manifest) -> Vec<Change> {
     paths
         .into_iter()
         .filter_map(|p| match (a.get(p), b.get(p)) {
-            (None, Some(n)) => Some(Change {
-                path: p.clone(),
-                kind: "added".into(),
-                before: None,
-                after: Some((*n).clone()),
-            }),
-            (Some(o), None) => Some(Change {
-                path: p.clone(),
-                kind: "removed".into(),
-                before: Some((*o).clone()),
-                after: None,
-            }),
-            (Some(o), Some(n)) if o.sha256 != n.sha256 || o.kind != n.kind => Some(Change {
-                path: p.clone(),
-                kind: "content_changed".into(),
-                before: Some((*o).clone()),
-                after: Some((*n).clone()),
-            }),
+            (None, Some(n)) => Some(change(p, "added", None, Some(n))),
+            (Some(o), None) => Some(change(p, "removed", Some(o), None)),
+            (Some(o), Some(n)) if o.sha256 != n.sha256 || o.kind != n.kind => {
+                Some(change(p, "content_changed", Some(o), Some(n)))
+            }
             (Some(o), Some(n))
                 if o.size != n.size
                     || o.modified_ns != n.modified_ns
                     || o.mode != n.mode
                     || o.target != n.target =>
             {
-                Some(Change {
-                    path: p.clone(),
-                    kind: "metadata_changed".into(),
-                    before: Some((*o).clone()),
-                    after: Some((*n).clone()),
-                })
+                Some(change(p, "metadata_changed", Some(o), Some(n)))
             }
             _ => None,
         })
         .collect()
+}
+
+fn change(path: &str, kind: &str, before: Option<&&Entry>, after: Option<&&Entry>) -> Change {
+    Change {
+        path: path.to_owned(),
+        kind: kind.into(),
+        before: before.map(|e| (*e).clone()),
+        after: after.map(|e| (*e).clone()),
+    }
 }
 
 pub fn verify(
@@ -196,9 +193,10 @@ pub fn verify(
         .filter(|c| c.kind == "content_changed" || c.kind == "metadata_changed")
         .map(|c| c.path.clone())
         .collect();
+    let root_matches = actual.root == expected.root;
     Ok(Verification {
-        valid: changes.is_empty() && actual.root == expected.root,
-        root_matches: actual.root == expected.root,
+        valid: changes.is_empty() && root_matches,
+        root_matches,
         missing,
         modified,
         unexpected,
@@ -216,12 +214,24 @@ pub fn read_manifest(path: &Path) -> io::Result<Manifest> {
 }
 
 pub fn merkle(entries: &[Entry]) -> io::Result<String> {
-    let mut level: Vec<Vec<u8>> = entries
+    let mut sorted = entries.iter().collect::<Vec<_>>();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut level: Vec<Vec<u8>> = sorted
         .iter()
-        .map(|e| {
+        .map(|entry| {
             let mut h = Sha256::new();
             h.update(b"leaf\0");
-            h.update(serde_json::to_vec(e).unwrap_or_default());
+            // Content identity deliberately excludes filesystem timestamps and permissions.
+            h.update(entry.path.as_bytes());
+            h.update([0]);
+            h.update(entry.kind.as_bytes());
+            h.update([0]);
+            h.update(entry.sha256.as_bytes());
+            h.update([0]);
+            h.update(entry.size.to_le_bytes());
+            if let Some(target) = &entry.target {
+                h.update(target.as_bytes());
+            }
             h.finalize().to_vec()
         })
         .collect();
@@ -259,10 +269,16 @@ fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 fn ignored(path: &str, rules: &[String]) -> bool {
-    rules.iter().any(|r| {
-        path == r
-            || path.starts_with(&format!("{}/", r))
-            || (r.starts_with("*") && path.ends_with(&r[1..]))
+    rules.iter().any(|rule| {
+        if let Some(suffix) = rule.strip_prefix("*") {
+            path.ends_with(suffix)
+        } else if let Some(prefix) = rule.strip_suffix("/**") {
+            path == prefix || path.starts_with(&format!("{prefix}/"))
+        } else if let Some(prefix) = rule.strip_suffix('/') {
+            path == prefix || path.starts_with(&format!("{prefix}/"))
+        } else {
+            path == rule || path.starts_with(&format!("{rule}/"))
+        }
     })
 }
 fn mtime(meta: &fs::Metadata) -> Option<u128> {

@@ -118,8 +118,26 @@ fn bench(files: usize, bytes: usize) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let manifest: Manifest = snapshot(&base, &[], SymlinkMode::Skip)?;
     let elapsed = started.elapsed();
-    let report = serde_json::json!({"files":files,"bytes_per_file":bytes,"total_bytes":files.saturating_mul(bytes),"elapsed_ms":elapsed.as_millis(),"files_per_second":if elapsed.as_secs_f64()>0.0 {files as f64/elapsed.as_secs_f64()} else {0.0},"mib_per_second":if elapsed.as_secs_f64()>0.0 {(files.saturating_mul(bytes)) as f64/1048576.0/elapsed.as_secs_f64()} else {0.0},"estimated_manifest_memory_bytes":serde_json::to_vec(&manifest)?.len(),"root":manifest.root});
+    let report = serde_json::json!({"files":files,"bytes_per_file":bytes,"total_bytes":files.saturating_mul(bytes),"elapsed_ms":elapsed.as_millis(),"files_per_second":if elapsed.as_secs_f64()>0.0 {files as f64/elapsed.as_secs_f64()} else {0.0},"mib_per_second":if elapsed.as_secs_f64()>0.0 {(files.saturating_mul(bytes)) as f64/1048576.0/elapsed.as_secs_f64()} else {0.0},"estimated_manifest_memory_bytes":serde_json::to_vec(&manifest)?.len(),"peak_rss_bytes":peak_rss_bytes(),"root":manifest.root});
     emit(&report)?;
     std::fs::remove_dir_all(base)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn peak_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })?;
+    Some(kib.saturating_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peak_rss_bytes() -> Option<u64> {
+    None
 }
