@@ -1,0 +1,14 @@
+[package]
+name = "quant-calibration-lab"
+version = "1.0.0"
+edition = "2021"
+description = "Bounded-memory streaming activation quantization calibration"
+license = "MIT"
+
+[lib]
+name = "quant_calibration_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quant-calibration-lab"
+path = "src/main.rs"
