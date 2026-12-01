@@ -1,0 +1,11 @@
+[package]
+name = "http2-frame-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded offline auditor for HTTP/2 frame streams"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
