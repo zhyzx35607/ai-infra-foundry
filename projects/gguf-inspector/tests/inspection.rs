@@ -28,6 +28,32 @@ fn fixture(offset: u64) -> Vec<u8> {
     v.resize(v.len() + 128, 0);
     v
 }
+
+fn empty_fixture(version: u32) -> Vec<u8> {
+    let mut v = b"GGUF".to_vec();
+    u32w(&mut v, version);
+    u64w(&mut v, 0);
+    u64w(&mut v, 0);
+    v
+}
+
+#[test]
+fn accepts_supported_versions_and_rejects_others() {
+    for version in [2, 3] {
+        assert_eq!(
+            inspect(Cursor::new(empty_fixture(version)))
+                .unwrap()
+                .version,
+            version
+        );
+    }
+    for version in [0, 1, 4] {
+        assert!(inspect(Cursor::new(empty_fixture(version)))
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported GGUF version"));
+    }
+}
 #[test]
 fn parses_tensor_layout_and_metadata() {
     let r = inspect(Cursor::new(fixture(0))).unwrap();
@@ -76,6 +102,64 @@ fn rejects_duplicate_keys_and_invalid_metadata_values() {
         .unwrap_err()
         .to_string()
         .contains("boolean metadata must be 0 or 1"));
+}
+
+#[test]
+fn rejects_misaligned_and_overlapping_tensor_ranges() {
+    assert!(inspect(Cursor::new(fixture(1)))
+        .unwrap_err()
+        .to_string()
+        .contains("is not aligned"));
+
+    let mut v = b"GGUF".to_vec();
+    u32w(&mut v, 3);
+    u64w(&mut v, 2);
+    u64w(&mut v, 0);
+    for name in ["a", "b"] {
+        s(&mut v, name);
+        u32w(&mut v, 1);
+        u64w(&mut v, 64);
+        u32w(&mut v, 2);
+        u64w(&mut v, 0);
+    }
+    v.resize(160, 0);
+    assert!(inspect(Cursor::new(v))
+        .unwrap_err()
+        .to_string()
+        .contains("ranges overlap"));
+}
+
+#[test]
+fn cli_outputs_stable_json_and_table_summaries() {
+    use std::fs::remove_file;
+    use std::process::Command;
+
+    let path = std::env::temp_dir().join(format!("gguf-cli-{}.gguf", std::process::id()));
+    std::fs::write(&path, fixture(0)).unwrap();
+    let json = Command::new(env!("CARGO_BIN_EXE_gguf-inspector"))
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["version"], 3);
+    assert_eq!(value["alignment"], 32);
+    assert_eq!(value["metadata"][0]["key"], "meta");
+    assert_eq!(value["tensors"][0]["name"], "x");
+    assert_eq!(value["total_storage_bytes"], 36);
+
+    let table = Command::new(env!("CARGO_BIN_EXE_gguf-inspector"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(table.status.success());
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains("GGUF v3  alignment 32  metadata 1  tensors 1"));
+    assert!(table.contains("NAME"));
+    assert!(table.contains("x"));
+    assert!(table.contains("Total tensor storage: 36 bytes"));
+    remove_file(path).unwrap();
 }
 
 #[test]

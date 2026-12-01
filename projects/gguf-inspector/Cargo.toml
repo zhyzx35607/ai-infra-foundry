@@ -10,3 +10,7 @@ serde_json = "1"
 [[bin]]
 name = "gguf-inspector"
 path = "src/main.rs"
+
+[[bin]]
+name = "fixture-gen"
+path = "src/bin/fixture-gen.rs"
