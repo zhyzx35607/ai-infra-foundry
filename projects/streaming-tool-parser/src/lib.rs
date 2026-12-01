@@ -57,7 +57,8 @@ impl Default for Limits {
 
 /// Wire envelopes are `<tool_call>{"name":"...","arguments":{...}}</tool_call>`.
 /// The decoder only retains a possible opening-tag suffix outside a call, and one
-/// bounded envelope while parsing a call. Feed chunk size does not affect output.
+/// bounded envelope for strict completion validation. Argument fragments are emitted
+/// as they arrive; feed chunk size does not affect their concatenated value.
 pub struct Decoder {
     limits: Limits,
     pending: Vec<u8>,
@@ -65,6 +66,7 @@ pub struct Decoder {
     total: usize,
     calls: usize,
     call_name: Option<String>,
+    emitted_argument_bytes: usize,
     failed: bool,
     diagnostics: Vec<Diagnostic>,
 }
@@ -78,6 +80,7 @@ impl Decoder {
             total: 0,
             calls: 0,
             call_name: None,
+            emitted_argument_bytes: 0,
             failed: false,
             diagnostics: Vec::new(),
         }
@@ -120,6 +123,21 @@ impl Decoder {
                     let raw = self.pending[..content_len].to_vec();
                     self.pending.clear();
                     self.in_call = false;
+                    if self.call_name.is_some() {
+                        let arg_start = argument_value_start(&raw);
+                        if let Some(start) = arg_start {
+                            let end = argument_value_end(&raw, start).unwrap_or(raw.len());
+                            let from = (start + self.emitted_argument_bytes).min(end);
+                            if from < end {
+                                if let Ok(fragment) = std::str::from_utf8(&raw[from..end]) {
+                                    events.push(Event::ArgumentFragment {
+                                        id: self.calls,
+                                        fragment: fragment.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     let (name, args) = self.parse_envelope(&raw)?;
                     let id = self.calls;
                     if self.call_name.is_none() {
@@ -138,15 +156,18 @@ impl Decoder {
                             limit: "argument_bytes",
                         });
                     }
-                    events.push(Event::ArgumentFragment {
-                        id,
-                        fragment: args_text,
-                    });
+                    if self.emitted_argument_bytes == 0 {
+                        events.push(Event::ArgumentFragment {
+                            id,
+                            fragment: args_text,
+                        });
+                    }
                     events.push(Event::CallComplete {
                         id,
                         arguments: args,
                     });
                     self.calls += 1;
+                    self.emitted_argument_bytes = 0;
                 } else if self.call_name.is_none() {
                     if let Some(name) = complete_name(&self.pending) {
                         let id = self.calls;
@@ -155,6 +176,37 @@ impl Decoder {
                             name: name.clone(),
                         });
                         self.call_name = Some(name);
+                    }
+                }
+                if self.in_call {
+                    if let Some(start) = argument_value_start(&self.pending) {
+                        if self
+                            .pending
+                            .get(start)
+                            .is_some_and(|b| *b == b'{' || *b == b'[')
+                        {
+                            let safe_end = argument_value_end(&self.pending, start)
+                                .unwrap_or(self.pending.len());
+                            let from = (start + self.emitted_argument_bytes).min(safe_end);
+                            if from < safe_end {
+                                let mut end = safe_end;
+                                while end > from
+                                    && std::str::from_utf8(&self.pending[from..end]).is_err()
+                                {
+                                    end -= 1;
+                                }
+                                if let Ok(fragment) = std::str::from_utf8(&self.pending[from..end])
+                                {
+                                    if !fragment.is_empty() {
+                                        events.push(Event::ArgumentFragment {
+                                            id: self.calls,
+                                            fragment: fragment.to_owned(),
+                                        });
+                                        self.emitted_argument_bytes += fragment.len();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else if self.pending.ends_with(OPEN) {
@@ -313,6 +365,42 @@ fn complete_name(bytes: &[u8]) -> Option<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
 }
+fn argument_value_start(bytes: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let key = text.find("\"arguments\"")? + "\"arguments\"".len();
+    let colon = text[key..].find(':')? + key + 1;
+    let mut start = colon;
+    while bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+        start += 1;
+    }
+    Some(start)
+}
+fn argument_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut string = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                string = false;
+            }
+        } else if b == b'"' {
+            string = true;
+        } else if b == b'{' || b == b'[' {
+            depth += 1;
+        } else if b == b'}' || b == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
 fn suffix_prefix_len(bytes: &[u8], pattern: &[u8]) -> usize {
     (1..=bytes.len().min(pattern.len() - 1))
         .rev()
@@ -430,6 +518,29 @@ mod tests {
             }
             assert_eq!(replay_multi(&parts), expected);
         }
+    }
+    #[test]
+    fn argument_fragments_are_emitted_before_closing_tag() {
+        let mut d = Decoder::new(Limits::default());
+        let events = d
+            .feed(b"<tool_call>{\"name\":\"x\",\"arguments\":{\"a\":1}}")
+            .unwrap();
+        let fragments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ArgumentFragment { fragment, .. } => Some(fragment.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fragments, "{\"a\":1}");
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::CallComplete { .. })));
+        assert!(d
+            .feed(b"</tool_call>")
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::CallComplete { .. })));
     }
     #[test]
     fn limits_and_truncation_are_bounded() {
