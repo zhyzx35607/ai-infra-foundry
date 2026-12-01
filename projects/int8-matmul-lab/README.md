@@ -14,10 +14,11 @@ cargo run --release -- --m 128 --k 256 --n 96 --seed 7 --block 32
 ```
 
 The CLI emits one JSON object with dimensions, seed, block size, elapsed kernel
-time, nominal throughput in GOP/s, maximum absolute error, mean squared error,
-and mean relative error versus a scalar `f32` matrix product. Throughput measures
-the blocked quantized kernel only. The reported relative error averages each
-element's absolute error divided by `max(abs(reference), f64::EPSILON)`.
+time, nominal throughput in GOP/s, absolute error summaries (maximum and mean),
+mean squared error, and relative error summaries (maximum and mean) versus a
+scalar `f64` matrix product of the `f32` inputs. Throughput measures
+the blocked quantized kernel only. Relative error divides each absolute error by
+`max(abs(reference), f64::EPSILON)`.
 
 Run checks with `cargo test --locked` and
 `cargo clippy --all-targets -- -D warnings` from this directory.

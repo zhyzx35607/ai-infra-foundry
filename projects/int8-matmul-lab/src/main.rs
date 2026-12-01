@@ -1,5 +1,6 @@
 use int8_matmul_lab::{
-    matmul_blocked, matmul_f32, profile_error, quantize_per_row, quantize_per_tensor, Matrix,
+    matmul_blocked, matmul_f64_reference, profile_error_f64, quantize_per_row, quantize_per_tensor,
+    Matrix,
 };
 use std::time::Instant;
 
@@ -47,15 +48,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let b = quantize_per_tensor(&bv, k, n)?;
     let af = Matrix::new(m, k, av)?;
     let bf = Matrix::new(k, n, bv)?;
-    let reference = matmul_f32(&af, &bf)?;
+    let reference = matmul_f64_reference(&af, &bf)?;
     let start = Instant::now();
     let mut actual = matmul_blocked(&a, &b, block)?;
     for _ in 1..repeats {
         actual = matmul_blocked(&a, &b, block)?;
     }
     let elapsed = start.elapsed().as_secs_f64() / repeats as f64;
-    let err = profile_error(&actual, &reference)?;
+    let err = profile_error_f64(&actual, &reference)?;
     let ops = 2.0 * m as f64 * k as f64 * n as f64;
-    println!("{{\"m\":{m},\"k\":{k},\"n\":{n},\"seed\":{seed},\"block\":{block},\"kernel\":\"blocked_quantized\",\"repeat\":{repeats},\"input_checksum\":\"{checksum:016x}\",\"elapsed_seconds\":{elapsed:.9},\"throughput_gops\":{},\"max_absolute_error\":{},\"mean_squared_error\":{},\"mean_relative_error\":{}}}", ops/elapsed/1e9, err.max_absolute_error, err.mean_squared_error, err.mean_relative_error);
+    println!("{{\"m\":{m},\"k\":{k},\"n\":{n},\"seed\":{seed},\"block\":{block},\"kernel\":\"blocked_quantized\",\"repeat\":{repeats},\"input_checksum\":\"{checksum:016x}\",\"elapsed_seconds\":{elapsed:.9},\"throughput_gops\":{},\"max_absolute_error\":{},\"mean_absolute_error\":{},\"mean_squared_error\":{},\"max_relative_error\":{},\"mean_relative_error\":{}}}", ops/elapsed/1e9, err.max_absolute_error, err.mean_absolute_error, err.mean_squared_error, err.max_relative_error, err.mean_relative_error);
     Ok(())
 }

@@ -301,15 +301,47 @@ pub fn matmul_f32(a: &Matrix, b: &Matrix) -> Result<Matrix, Error> {
     Matrix::new(a.rows, b.cols, out)
 }
 
+/// Computes a high-precision reference product from f32 inputs using f64
+/// multiplication and accumulation.
+pub fn matmul_f64_reference(a: &Matrix, b: &Matrix) -> Result<Vec<f64>, Error> {
+    if a.cols != b.rows {
+        return Err(Error::DimensionMismatch {
+            left_cols: a.cols,
+            right_rows: b.rows,
+        });
+    }
+    let len = a
+        .rows
+        .checked_mul(b.cols)
+        .ok_or(Error::AccumulatorOverflow)?;
+    let mut out = vec![0.0_f64; len];
+    for i in 0..a.rows {
+        for j in 0..b.cols {
+            let mut sum = 0.0_f64;
+            for k in 0..a.cols {
+                sum += f64::from(a.values[i * a.cols + k]) * f64::from(b.values[k * b.cols + j]);
+            }
+            out[i * b.cols + j] = sum;
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ErrorMetrics {
     pub max_absolute_error: f64,
+    pub mean_absolute_error: f64,
     pub mean_squared_error: f64,
+    pub max_relative_error: f64,
     pub mean_relative_error: f64,
 }
 
 pub fn profile_error(actual: &Matrix, reference: &Matrix) -> Result<ErrorMetrics, Error> {
-    if actual.rows != reference.rows || actual.cols != reference.cols {
+    if actual.rows.checked_mul(actual.cols) != Some(actual.values.len())
+        || reference.rows != actual.rows
+        || reference.cols != actual.cols
+        || reference.values.len() != actual.values.len()
+    {
         return Err(Error::DimensionMismatch {
             left_cols: actual.values.len(),
             right_rows: reference.values.len(),
@@ -318,23 +350,75 @@ pub fn profile_error(actual: &Matrix, reference: &Matrix) -> Result<ErrorMetrics
     if actual.values.is_empty() {
         return Ok(ErrorMetrics {
             max_absolute_error: 0.0,
+            mean_absolute_error: 0.0,
             mean_squared_error: 0.0,
+            max_relative_error: 0.0,
             mean_relative_error: 0.0,
         });
     }
     let mut max_abs: f64 = 0.0;
+    let mut abs_sum = 0.0;
     let mut mse = 0.0;
+    let mut max_rel: f64 = 0.0;
     let mut rel = 0.0;
     for (&x, &y) in actual.values.iter().zip(&reference.values) {
         let d = (f64::from(x) - f64::from(y)).abs();
         max_abs = max_abs.max(d);
+        abs_sum += d;
         mse += d * d;
-        rel += d / f64::from(y).abs().max(f64::EPSILON);
+        let relative = d / f64::from(y).abs().max(f64::EPSILON);
+        max_rel = max_rel.max(relative);
+        rel += relative;
     }
     let n = actual.values.len() as f64;
     Ok(ErrorMetrics {
         max_absolute_error: max_abs,
+        mean_absolute_error: abs_sum / n,
         mean_squared_error: mse / n,
+        max_relative_error: max_rel,
+        mean_relative_error: rel / n,
+    })
+}
+
+/// Profiles errors for f32 kernel output against an f64 reference product.
+pub fn profile_error_f64(actual: &Matrix, reference: &[f64]) -> Result<ErrorMetrics, Error> {
+    if actual.rows.checked_mul(actual.cols) != Some(actual.values.len())
+        || actual.values.len() != reference.len()
+    {
+        return Err(Error::ShapeMismatch {
+            expected: actual.rows.saturating_mul(actual.cols),
+            actual: reference.len(),
+        });
+    }
+    if actual.values.is_empty() {
+        return Ok(ErrorMetrics {
+            max_absolute_error: 0.0,
+            mean_absolute_error: 0.0,
+            mean_squared_error: 0.0,
+            max_relative_error: 0.0,
+            mean_relative_error: 0.0,
+        });
+    }
+    let mut max_abs: f64 = 0.0;
+    let mut abs_sum = 0.0;
+    let mut mse = 0.0;
+    let mut max_rel: f64 = 0.0;
+    let mut rel = 0.0;
+    for (&x, &y) in actual.values.iter().zip(reference) {
+        let d = (f64::from(x) - y).abs();
+        max_abs = max_abs.max(d);
+        abs_sum += d;
+        mse += d * d;
+        let relative = d / y.abs().max(f64::EPSILON);
+        max_rel = max_rel.max(relative);
+        rel += relative;
+    }
+    let n = actual.values.len() as f64;
+    Ok(ErrorMetrics {
+        max_absolute_error: max_abs,
+        mean_absolute_error: abs_sum / n,
+        mean_squared_error: mse / n,
+        max_relative_error: max_rel,
         mean_relative_error: rel / n,
     })
 }
@@ -342,6 +426,21 @@ pub fn profile_error(actual: &Matrix, reference: &Matrix) -> Result<ErrorMetrics
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn f64_reference_preserves_precision_and_reports_error_summaries() {
+        let a = Matrix::new(1, 2, vec![16_777_216.0, 1.0]).unwrap();
+        let b = Matrix::new(2, 1, vec![1.0, 1.0]).unwrap();
+        let reference = matmul_f64_reference(&a, &b).unwrap();
+        assert_eq!(reference, vec![16_777_217.0]);
+
+        let actual = Matrix::new(1, 1, vec![16_777_216.0]).unwrap();
+        let metrics = profile_error_f64(&actual, &reference).unwrap();
+        assert_eq!(metrics.max_absolute_error, 1.0);
+        assert_eq!(metrics.mean_absolute_error, 1.0);
+        assert_eq!(metrics.max_relative_error, 1.0 / 16_777_217.0);
+        assert_eq!(metrics.mean_relative_error, metrics.max_relative_error);
+    }
+
     #[test]
     fn quantization_and_blocked_product_match_integer_reference() {
         let av = vec![1.0, -2.0, 0.5, 3.0, 1.0, -1.0];
