@@ -1,0 +1,240 @@
+use serde::Serialize;
+use std::io::{self, Read};
+
+const HEADER_SIZE: usize = 32;
+const FRAME_HEADER_SIZE: usize = 24;
+const MAGIC_LE: u32 = 0x377f0682;
+const MAGIC_BE: u32 = 0x377f0683;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WalHeader {
+    pub magic: u32,
+    pub format_version: u32,
+    pub page_size: u32,
+    pub checkpoint_sequence: u32,
+    pub salt_1: u32,
+    pub salt_2: u32,
+    pub checksum_1: u32,
+    pub checksum_2: u32,
+    pub checksum_byte_order: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Analysis {
+    pub header: WalHeader,
+    pub frames_seen: u64,
+    pub valid_frames: u64,
+    pub latest_commit_frame: Option<u64>,
+    pub committed_page_count: Option<u32>,
+    pub frames_after_commit: u64,
+    pub incomplete_tail_bytes: usize,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnostic {
+    pub kind: String,
+    pub offset: u64,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum InspectError {
+    Io(io::Error),
+    TruncatedHeader { received: usize },
+    InvalidHeader { offset: u64, message: String },
+}
+
+impl std::fmt::Display for InspectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::TruncatedHeader { received } => write!(
+                f,
+                "truncated WAL header at byte 0: expected 32 bytes, received {received}"
+            ),
+            Self::InvalidHeader { offset, message } => {
+                write!(f, "invalid WAL header at byte {offset}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InspectError {}
+
+impl From<io::Error> for InspectError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChecksumOrder {
+    Little,
+    Big,
+}
+
+impl ChecksumOrder {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Little => "little-endian",
+            Self::Big => "big-endian",
+        }
+    }
+    fn word(self, bytes: &[u8]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(bytes.try_into().unwrap()),
+            Self::Big => u32::from_be_bytes(bytes.try_into().unwrap()),
+        }
+    }
+}
+
+fn checksum(bytes: &[u8], mut s1: u32, mut s2: u32, order: ChecksumOrder) -> (u32, u32) {
+    for pair in bytes.as_chunks::<8>().0 {
+        let a = order.word(&pair[..4]);
+        let b = order.word(&pair[4..]);
+        s1 = s1.wrapping_add(a).wrapping_add(s2);
+        s2 = s2.wrapping_add(b).wrapping_add(s1);
+    }
+    (s1, s2)
+}
+
+fn be(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().unwrap())
+}
+
+pub fn inspect<R: Read>(mut reader: R) -> Result<Analysis, InspectError> {
+    let mut header_bytes = [0u8; HEADER_SIZE];
+    let mut got = 0;
+    while got < HEADER_SIZE {
+        match reader.read(&mut header_bytes[got..])? {
+            0 => return Err(InspectError::TruncatedHeader { received: got }),
+            n => got += n,
+        }
+    }
+    let magic = be(&header_bytes[0..4]);
+    let order = match magic {
+        MAGIC_LE => ChecksumOrder::Little,
+        MAGIC_BE => ChecksumOrder::Big,
+        _ => {
+            return Err(InspectError::InvalidHeader {
+                offset: 0,
+                message: format!("unrecognized magic 0x{magic:08x}"),
+            })
+        }
+    };
+    let version = be(&header_bytes[4..8]);
+    if version != 3_007_000 {
+        return Err(InspectError::InvalidHeader {
+            offset: 4,
+            message: format!("unsupported format version {version}"),
+        });
+    }
+    let page_size = be(&header_bytes[8..12]);
+    let page_size = if page_size == 1 { 65_536 } else { page_size };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(InspectError::InvalidHeader {
+            offset: 8,
+            message: format!("invalid page size {page_size}"),
+        });
+    }
+    let (h1, h2) = checksum(&header_bytes[..24], 0, 0, order);
+    let expected_1 = be(&header_bytes[24..28]);
+    let expected_2 = be(&header_bytes[28..32]);
+    let mut diagnostics = Vec::new();
+    if (h1, h2) != (expected_1, expected_2) {
+        diagnostics.push(Diagnostic { kind: "header_checksum_failure".into(), offset: 24, message: format!("header checksum mismatch: stored ({expected_1:08x}, {expected_2:08x}), computed ({h1:08x}, {h2:08x})") });
+    }
+    let header = WalHeader {
+        magic,
+        format_version: version,
+        page_size,
+        checkpoint_sequence: be(&header_bytes[12..16]),
+        salt_1: be(&header_bytes[16..20]),
+        salt_2: be(&header_bytes[20..24]),
+        checksum_1: expected_1,
+        checksum_2: expected_2,
+        checksum_byte_order: order.label().into(),
+    };
+    let mut analysis = Analysis {
+        header,
+        frames_seen: 0,
+        valid_frames: 0,
+        latest_commit_frame: None,
+        committed_page_count: None,
+        frames_after_commit: 0,
+        incomplete_tail_bytes: 0,
+        diagnostics,
+    };
+    let mut offset = HEADER_SIZE as u64;
+    let mut rolling = (expected_1, expected_2);
+    let mut frame = vec![0u8; FRAME_HEADER_SIZE + page_size as usize];
+    loop {
+        let mut n = 0;
+        while n < frame.len() {
+            match reader.read(&mut frame[n..])? {
+                0 => break,
+                read => n += read,
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        analysis.frames_seen += 1;
+        if n < frame.len() {
+            analysis.incomplete_tail_bytes = n;
+            analysis.diagnostics.push(Diagnostic {
+                kind: "torn_frame".into(),
+                offset,
+                message: format!("incomplete frame: received {n} of {} bytes", frame.len()),
+            });
+            break;
+        }
+        let page_no = be(&frame[0..4]);
+        let commit_pages = be(&frame[4..8]);
+        let salt1 = be(&frame[8..12]);
+        let salt2 = be(&frame[12..16]);
+        let stored1 = be(&frame[16..20]);
+        let stored2 = be(&frame[20..24]);
+        if (salt1, salt2) != (analysis.header.salt_1, analysis.header.salt_2) {
+            analysis.diagnostics.push(Diagnostic {
+                kind: "salt_mismatch".into(),
+                offset: offset + 8,
+                message: format!("frame salts ({salt1:08x}, {salt2:08x}) do not match WAL header"),
+            });
+            break;
+        }
+        let mut checksum_input = Vec::with_capacity(FRAME_HEADER_SIZE - 8 + page_size as usize);
+        checksum_input.extend_from_slice(&frame[..8]);
+        checksum_input.extend_from_slice(&frame[24..]);
+        let computed = checksum(&checksum_input, rolling.0, rolling.1, order);
+        if computed != (stored1, stored2) {
+            analysis.diagnostics.push(Diagnostic { kind: "checksum_failure".into(), offset: offset + 16, message: format!("frame {} checksum mismatch: stored ({stored1:08x}, {stored2:08x}), computed ({:08x}, {:08x})", analysis.frames_seen, computed.0, computed.1) });
+            break;
+        }
+        if page_no == 0 {
+            analysis.diagnostics.push(Diagnostic {
+                kind: "invalid_page_number".into(),
+                offset,
+                message: "frame page number must be nonzero".into(),
+            });
+            break;
+        }
+        rolling = computed;
+        analysis.valid_frames += 1;
+        if commit_pages != 0 {
+            analysis.latest_commit_frame = Some(analysis.valid_frames);
+            analysis.committed_page_count = Some(commit_pages);
+            analysis.frames_after_commit = 0;
+        } else if analysis.latest_commit_frame.is_some() {
+            analysis.frames_after_commit += 1;
+        }
+        offset += frame.len() as u64;
+    }
+    if let Some(commit_frame) = analysis.latest_commit_frame {
+        analysis.frames_after_commit = analysis.valid_frames - commit_frame;
+    } else {
+        analysis.frames_after_commit = analysis.valid_frames;
+    }
+    Ok(analysis)
+}
