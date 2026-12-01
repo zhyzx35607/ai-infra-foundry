@@ -165,7 +165,7 @@ impl VectorIndex {
         self.append_op(Operation::Delete(id.into()))
     }
 
-    fn append_op(&self, operation: Operation) -> Result<()> {
+    fn append_op(&mut self, operation: Operation) -> Result<()> {
         let payload = serde_json::to_vec(&operation)?;
         if payload.len() > u32::MAX as usize {
             return Err(IndexError::Invalid("record exceeds maximum size".into()));
@@ -178,6 +178,24 @@ impl VectorIndex {
         log.write_all(&crc32(&payload).to_le_bytes())?;
         log.write_all(&payload)?;
         log.sync_all()?;
+        // Publish a durable immutable delta after its WAL record is synced.
+        let mut delta = State::default();
+        apply_operation(&mut delta, operation);
+        let name = format!("segment-{:020}.bin", self.manifest.next_segment);
+        write_segment(
+            &self.root.join("segments").join(&name),
+            &SegmentData {
+                version: FORMAT_VERSION,
+                dimension: self.manifest.dimension,
+                records: delta.records.into_values().collect(),
+                tombstones: delta.tombstones.into_iter().collect(),
+            },
+        )?;
+        let mut next = self.manifest.clone();
+        next.next_segment += 1;
+        next.segments.push(name);
+        write_manifest(&self.root, &next)?;
+        self.manifest = next;
         Ok(())
     }
 
@@ -232,9 +250,6 @@ impl VectorIndex {
         }
         if applied > 0 {
             self.publish_state(state)?;
-        }
-        if applied > 0 {
-            self.reset_wal()?;
         }
         Ok(applied)
     }
@@ -347,6 +362,7 @@ impl VectorIndex {
         // A snapshot represents the fully replayed state, so older segment files can be retired after manifest publication.
         write_manifest(&self.root, &next)?;
         let old = std::mem::replace(&mut self.manifest, next.clone());
+        self.reset_wal()?;
         for old_name in old.segments {
             if !next.segments.contains(&old_name) {
                 let _ = fs::remove_file(self.root.join("segments").join(old_name));
@@ -542,7 +558,7 @@ mod tests {
             .append("one", vec![1.0, 0.0], serde_json::Value::Null)
             .unwrap();
         drop(index);
-        let wal = dir.path().join("wal");
+        let wal = dir.path().join("wal-00000000000000000000.log");
         OpenOptions::new()
             .append(true)
             .open(&wal)
