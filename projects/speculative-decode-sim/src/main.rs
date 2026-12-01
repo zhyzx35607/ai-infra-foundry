@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let input: Input = serde_json::from_reader(std::fs::File::open(path)?)?;
         let workloads = match input {
             Input::Workload(w) => vec![w],
-            Input::Sweep(s) => expand_sweep(s),
+            Input::Sweep(s) => expand_sweep(s)?,
         };
         for w in workloads {
             println!("{}", serde_json::to_string(&simulate_workload(w)?)?);
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let input: Input = serde_json::from_str(&line)?;
             let workloads = match input {
                 Input::Workload(w) => vec![w],
-                Input::Sweep(s) => expand_sweep(s),
+                Input::Sweep(s) => expand_sweep(s)?,
             };
             for w in workloads {
                 println!("{}", serde_json::to_string(&simulate_workload(w)?)?);
@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (model, strategies, tokens, seed, _) = builtin_workload();
     let mut workload = Workload {
         tokens,
+        version: 1,
         seed,
         replicates: 100,
         model,
@@ -73,10 +74,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn expand_sweep(sweep: Sweep) -> Vec<Workload> {
-    let mut workloads = Vec::with_capacity(
-        sweep.draft_lengths.len() * sweep.acceptance_probabilities.len(),
-    );
+fn expand_sweep(sweep: Sweep) -> Result<Vec<Workload>, Box<dyn Error>> {
+    if sweep.draft_lengths.is_empty()
+        || sweep.acceptance_probabilities.is_empty()
+        || sweep
+            .draft_lengths
+            .len()
+            .saturating_mul(sweep.acceptance_probabilities.len())
+            > 100
+    {
+        return Err("sweep must contain 1 to 100 configurations".into());
+    }
+    let mut workloads =
+        Vec::with_capacity(sweep.draft_lengths.len() * sweep.acceptance_probabilities.len());
     for draft_length in sweep.draft_lengths {
         for &acceptance_probability in &sweep.acceptance_probabilities {
             let mut workload = sweep.base.clone();
@@ -87,5 +97,5 @@ fn expand_sweep(sweep: Sweep) -> Vec<Workload> {
             workloads.push(workload);
         }
     }
-    workloads
+    Ok(workloads)
 }

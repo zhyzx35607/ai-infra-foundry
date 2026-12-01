@@ -12,6 +12,7 @@ pub struct CostModel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workload {
+    pub version: u32,
     pub tokens: usize,
     pub seed: u64,
     #[serde(default = "default_replicates")]
@@ -104,6 +105,7 @@ pub struct StrategyResult {
     pub target_verifier_tokens: u64,
     pub target_correction_tokens: u64,
     pub draft_tokens_proposed: u64,
+    pub discarded_draft_tokens: u64,
     pub draft_overhead_ms: f64,
     pub rounds: u64,
 }
@@ -183,6 +185,11 @@ pub fn simulate(
             "workload must contain tokens and at least two replicates are required".into(),
         ));
     }
+    if tokens > 10_000_000 || replicates > 10_000 {
+        return Err(ModelError(
+            "tokens must be at most 10000000 and replicates at most 10000".into(),
+        ));
+    }
     let strategies = strategies
         .iter()
         .copied()
@@ -190,6 +197,9 @@ pub fn simulate(
         .collect::<Result<Vec<_>, _>>()?;
     if strategies.is_empty() {
         return Err(ModelError("at least one strategy is required".into()));
+    }
+    if strategies.len() > 100 {
+        return Err(ModelError("at most 100 strategies are supported".into()));
     }
     let baseline_latency = tokens as f64 * model.target_token_latency_ms;
     let ordinary = OrdinaryResult {
@@ -208,8 +218,9 @@ pub fn simulate(
             mut verifier_tokens,
             mut correction_tokens,
             mut proposed,
+            mut accepted_total,
             mut rounds_total,
-        ) = (0.0, 0usize, 0u64, 0u64, 0u64, 0u64);
+        ) = (0.0, 0usize, 0u64, 0u64, 0u64, 0u64, 0u64);
         for rep in 0..replicates {
             let mut rng = Rng(seed
                 ^ ((rep as u64 + 1).wrapping_mul(0xd6e8feb86659fd93))
@@ -221,6 +232,7 @@ pub fn simulate(
                 counts[outcome.accepted_draft_tokens] += 1;
                 rounds_total += 1;
                 proposed += strategy.draft_length as u64;
+                accepted_total += outcome.accepted_draft_tokens as u64;
                 verifier_tokens += outcome.verifier_batch_size as u64;
                 correction_tokens += u64::from(outcome.rejection_position.is_some());
                 let committed = outcome.emitted_tokens.min(tokens - emitted);
@@ -256,6 +268,7 @@ pub fn simulate(
             target_verifier_tokens: verifier_tokens,
             target_correction_tokens: correction_tokens,
             draft_tokens_proposed: proposed,
+            discarded_draft_tokens: proposed - accepted_total,
             draft_overhead_ms: proposed as f64 * model.draft_token_latency_ms,
             rounds: rounds_total,
         });
@@ -270,6 +283,11 @@ pub fn simulate(
 }
 
 pub fn simulate_workload(workload: Workload) -> Result<SimulationResult, ModelError> {
+    if workload.version != 1 {
+        return Err(ModelError(
+            "unsupported workload version (expected 1)".into(),
+        ));
+    }
     simulate(
         workload.model,
         &workload.strategies,

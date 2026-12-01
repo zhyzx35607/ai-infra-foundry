@@ -1,5 +1,6 @@
 {
   "base": {
+    "version": 1,
     "tokens": 1000,
     "seed": 57,
     "replicates": 10,
