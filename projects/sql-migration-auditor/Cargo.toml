@@ -1,0 +1,10 @@
+[package]
+name = "sql-migration-auditor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[bin]]
+name = "sql-migration-auditor"
+path = "src/main.rs"
