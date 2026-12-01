@@ -1,0 +1,2 @@
+{"name":"GET /health","attributes":{"http.method":"GET","http.status_code":200,"custom.keep":"opaque","http.request.method":"PATCH"}}
+{"name":"POST /items","attributes":{"http.method":"POST","http.status_code":201,"custom.keep":{"nested":true}}}

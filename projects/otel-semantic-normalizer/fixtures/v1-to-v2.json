@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "source": {"version": "1.20.0", "attributes": ["http.method", "http.status_code", "custom.keep"]},
+  "target": {"version": "1.24.0", "attributes": ["http.request.method", "http.response.status_code", "custom.keep"]},
+  "collision_policy": "keep_target",
+  "rules": [
+    {"id": "http-method-rename", "source": "http.method", "target": "http.request.method", "transform": {"kind": "identity"}},
+    {"id": "http-status-rename", "source": "http.status_code", "target": "http.response.status_code", "transform": {"kind": "integer_to_string"}, "lossy": true}
+  ]
+}
