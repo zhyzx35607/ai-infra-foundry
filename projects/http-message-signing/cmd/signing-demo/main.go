@@ -1,44 +1,41 @@
-// Command signing-demo signs and verifies a sample JSON request locally.
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
+	"net/http/httptest"
 	"os"
 	"time"
 
-	"http-message-signing"
+	signing "github.com/zhyzx35607/ai-infra-foundry/projects/http-message-signing"
 )
 
 func main() {
-	secret := []byte("local-example-secret-32-bytes-long")
-	now := time.Now().UTC()
-	keyring, err := signing.NewKeyring(map[string][]byte{"local-v1": secret})
+	secret := []byte("local-example-secret-change-me")
+	keys := signing.StaticKeyring{"demo-2026": secret}
+	verifier := &signing.Signer{Keys: keys, Nonces: signing.NewMemoryNonceStore(), MaxSkew: 2 * time.Minute}
+	request := httptest.NewRequest(http.MethodPost, "http://localhost:8080/hooks/events?source=demo", nil)
+	request.Header.Set("Content-Type", "application/json")
+	body := []byte(`{"event":"build.completed"}`)
+	err := (&signing.Signer{}).Sign(request, body, signing.Key{ID: "demo-2026", Secret: secret}, signing.SignOptions{Nonce: "demo-nonce-1", SignedHeaders: []string{"content-type"}})
+	if err == nil {
+		err = verifier.Verify(request, body, []string{"content-type"})
+	}
+	result := map[string]any{"verified": err == nil}
 	if err != nil {
-		fail(err)
+		result["reason"] = reason(err)
+		result["error"] = err.Error()
 	}
-	verifier := &signing.Signer{Keys: keyring, Nonces: signing.NewMemoryNonceStore(), MaxSkew: 5 * time.Minute}
-	u, _ := url.Parse("http://localhost:8080/hooks/events?source=demo")
-	req, _ := http.NewRequest(http.MethodPost, u.String(), nil)
-	req.Host = u.Host
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Event-Type", "invoice.paid")
-	body := []byte(`{"invoice_id":"inv_123","amount":4200}`)
-	if err := (&signing.Signer{KeyID: "local-v1", Secret: secret}).Sign(req, body, "demo-"+fmt.Sprint(now.UnixNano()), []string{"content-type", "x-event-type"}); err != nil {
-		fail(err)
+	_ = json.NewEncoder(os.Stdout).Encode(result)
+	if err != nil {
+		os.Exit(1)
 	}
-	if err := verifier.Verify(req, body, []string{"content-type", "x-event-type"}); err != nil {
-		fail(err)
-	}
-	result := map[string]any{"accepted": true, "key_id": req.Header.Get(signing.HeaderKeyID), "timestamp": req.Header.Get(signing.HeaderTimestamp), "nonce": req.Header.Get(signing.HeaderNonce), "signature": req.Header.Get(signing.HeaderSignature), "canonical_headers": []string{"content-type", "x-event-type"}, "failure_reason": ""}
-	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-		fail(err)
-	}
+	fmt.Fprintln(os.Stderr, "Signed local example request verified")
 }
-
-func fail(err error) {
-	_ = json.NewEncoder(os.Stderr).Encode(map[string]string{"accepted": "false", "failure_reason": err.Error()})
-	os.Exit(1)
+func reason(err error) string {
+	if f, ok := err.(*signing.Failure); ok {
+		return f.Reason
+	}
+	return "verification_error"
 }

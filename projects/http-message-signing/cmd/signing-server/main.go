@@ -1,52 +1,47 @@
-// Command signing-server serves a local webhook endpoint and sends one signed
-// request through the same HTTP verifier used by consumers.
+// Command signing-server demonstrates a local webhook consumer and signed sender.
 package main
 
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"time"
 
-	"http-message-signing"
+	signing "github.com/zhyzx35607/ai-infra-foundry/projects/http-message-signing"
 )
 
 func main() {
 	secret := []byte("local-example-secret-32-bytes-long")
-	keys, err := signing.NewKeyring(map[string][]byte{"local-v1": secret})
-	if err != nil {
-		log.Fatal(err)
-	}
+	keys := signing.StaticKeyring{"local-v1": secret}
 	verifier := &signing.Signer{Keys: keys, Nonces: signing.NewMemoryNonceStore(), MaxSkew: 5 * time.Minute}
 	names := []string{"content-type", "x-event-type"}
-	http.HandleFunc("/hooks/events", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := signing.ReadBody(r, 1<<20)
 		if err == nil {
 			err = verifier.Verify(r, body, names)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": false, "failure_reason": err.Error()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": false, "failure_reason": failureReason(err)})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true, "failure_reason": ""})
-	})
-	server := &http.Server{Addr: "127.0.0.1:8080", Handler: http.DefaultServeMux, ReadHeaderTimeout: 3 * time.Second}
-	done := make(chan error, 1)
-	go func() { done <- server.ListenAndServe() }()
-	time.Sleep(100 * time.Millisecond)
+	}))
+	defer server.Close()
 	body := []byte(`{"invoice_id":"inv_123","amount":4200}`)
-	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:8080/hooks/events?source=demo", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/hooks/events?source=demo", bytes.NewReader(body))
 	if err != nil {
 		log.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Event-Type", "invoice.paid")
-	if err := (&signing.Signer{KeyID: "local-v1", Secret: secret}).Sign(req, body, fmt.Sprintf("demo-%d", time.Now().UnixNano()), names); err != nil {
+	nonce := "demo-" + time.Now().UTC().Format("20060102T150405.000000000")
+	err = (&signing.Signer{}).Sign(req, body, signing.Key{ID: "local-v1", Secret: secret}, signing.SignOptions{Nonce: nonce, SignedHeaders: names})
+	if err != nil {
 		log.Fatal(err)
 	}
 	response, err := http.DefaultClient.Do(req)
@@ -55,10 +50,10 @@ func main() {
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(log.Writer(), response.Body)
-	if err := server.Close(); err != nil {
-		log.Fatal(err)
+}
+func failureReason(err error) string {
+	if f, ok := err.(*signing.Failure); ok {
+		return f.Reason
 	}
-	if err := <-done; err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
-	}
+	return "verification_error"
 }
