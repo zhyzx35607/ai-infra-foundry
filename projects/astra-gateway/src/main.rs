@@ -94,10 +94,12 @@ struct Circuit {
     failures: u32,
     opened: Option<Instant>,
 }
+type ResponseCache = (HashMap<String, (Bytes, String)>, VecDeque<String>);
+
 struct GatewayState {
     cfg: Config,
     client: Client<HttpConnector, Body>,
-    cache: Mutex<(HashMap<String, (Bytes, String)>, VecDeque<String>)>,
+    cache: Mutex<ResponseCache>,
     buckets: Mutex<HashMap<String, Bucket>>,
     circuits: Mutex<HashMap<String, Circuit>>,
     metrics: Mutex<Metrics>,
@@ -372,7 +374,6 @@ async fn proxy(
                                 }),
                             )
                         } else {
-                            let protocol = protocol;
                             Box::pin(stream::unfold(
                                 (upstream_stream, Vec::<u8>::new(), false),
                                 move |(mut upstream, mut pending, done)| async move {
@@ -437,13 +438,13 @@ async fn proxy(
                         Bytes::new()
                     }
                 };
-                if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-                    if attempt < state.cfg.max_retries {
-                        state.metrics.lock().unwrap().retries += 1;
-                        mark_failure(&state, &upstream.name);
-                        retry_delay(attempt).await;
-                        continue;
-                    }
+                if (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+                    && attempt < state.cfg.max_retries
+                {
+                    state.metrics.lock().unwrap().retries += 1;
+                    mark_failure(&state, &upstream.name);
+                    retry_delay(attempt).await;
+                    continue;
                 }
                 {
                     let mut circuits = state.circuits.lock().unwrap();
