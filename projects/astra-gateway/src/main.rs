@@ -15,6 +15,8 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
+use futures_util::stream;
+use futures_util::StreamExt;
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
@@ -228,7 +230,7 @@ async fn proxy_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(s, headers, body, "/v1/responses", Protocol::OpenAi).await
+    proxy(s, headers, body, "/v1/responses", Protocol::Responses).await
 }
 async fn proxy_anthropic(
     State(s): State<Arc<GatewayState>>,
@@ -249,6 +251,7 @@ async fn proxy_other(
 enum Protocol {
     OpenAi,
     Anthropic,
+    Responses,
 }
 async fn proxy(
     state: Arc<GatewayState>,
@@ -276,7 +279,8 @@ async fn proxy(
         );
     }
     let original: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let cache_key = if original.get("stream").and_then(Value::as_bool) != Some(true) {
+    let is_stream = original.get("stream").and_then(Value::as_bool) == Some(true);
+    let cache_key = if !is_stream {
         Some(format!("{}:{}", path, body))
     } else {
         None
@@ -289,6 +293,7 @@ async fn proxy(
     }
     let transformed = match protocol {
         Protocol::Anthropic => anthropic_to_openai(original.clone()),
+        Protocol::Responses => responses_to_chat(original.clone()),
         Protocol::OpenAi => original.clone(),
     };
     let out_body = Bytes::from(serde_json::to_vec(&transformed).unwrap_or_default());
@@ -300,7 +305,16 @@ async fn proxy(
                 "application/json",
             );
         };
-        let url = format!("{}{}", upstream.base_url.trim_end_matches('/'), path);
+        let upstream_path = if matches!(protocol, Protocol::Responses) {
+            "/v1/chat/completions"
+        } else {
+            path
+        };
+        let url = format!(
+            "{}{}",
+            upstream.base_url.trim_end_matches('/'),
+            upstream_path
+        );
         let mut req = match http::Request::builder()
             .method(Method::POST)
             .uri(&url)
@@ -347,6 +361,69 @@ async fn proxy(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/json")
                     .to_owned();
+                if is_stream && status.is_success() {
+                    let upstream_stream = resp.into_body().into_data_stream();
+                    let stream = if matches!(protocol, Protocol::OpenAi) {
+                        upstream_stream
+                            .map(|part| part.map_err(|e| std::io::Error::other(e.to_string())))
+                    } else {
+                        let protocol = protocol;
+                        stream::unfold(
+                            (upstream_stream, Vec::<u8>::new(), false),
+                            move |(mut upstream, mut pending, done)| async move {
+                                if done {
+                                    return None;
+                                }
+                                loop {
+                                    if let Some(index) =
+                                        pending.windows(2).position(|w| w == b"\n\n")
+                                    {
+                                        let frame: Vec<u8> = pending.drain(..index + 2).collect();
+                                        let converted = translate_sse_frame(&frame, protocol);
+                                        return Some((
+                                            Ok::<Bytes, std::io::Error>(Bytes::from(converted)),
+                                            (upstream, pending, false),
+                                        ));
+                                    }
+                                    match upstream.next().await {
+                                        Some(Ok(bytes)) => pending.extend_from_slice(&bytes),
+                                        Some(Err(e)) => {
+                                            return Some((
+                                                Err(std::io::Error::other(e.to_string())),
+                                                (upstream, pending, true),
+                                            ))
+                                        }
+                                        None => {
+                                            let tail = if pending.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                translate_sse_frame(&pending, protocol)
+                                            };
+                                            return if tail.is_empty() {
+                                                None
+                                            } else {
+                                                Some((
+                                                    Ok(Bytes::from(tail)),
+                                                    (upstream, Vec::new(), true),
+                                                ))
+                                            };
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    };
+                    let mut response = Response::new(Body::from_stream(stream));
+                    *response.status_mut() = status;
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                    return response;
+                }
                 let bytes = match http_body_util::BodyExt::collect(resp.into_body()).await {
                     Ok(b) => b.to_bytes(),
                     Err(e) => {
@@ -377,6 +454,13 @@ async fn proxy(
                         result_bytes = Bytes::from(
                             serde_json::to_vec(&openai_to_anthropic(v)).unwrap_or_default(),
                         )
+                    }
+                }
+                if status.is_success() && matches!(protocol, Protocol::Responses) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                        result_bytes = Bytes::from(
+                            serde_json::to_vec(&chat_to_responses(v)).unwrap_or_default(),
+                        );
                     }
                 }
                 if status.is_success() {
@@ -492,6 +576,69 @@ fn anthropic_to_openai(mut v: Value) -> Value {
     }
     out
 }
+fn responses_to_chat(v: Value) -> Value {
+    let input = &v["input"];
+    let mut messages = Vec::new();
+    if let Some(s) = input.as_str() {
+        messages.push(json!({"role":"user","content":s}));
+    } else if let Some(items) = input.as_array() {
+        for item in items {
+            let role = item["role"].as_str().unwrap_or("user");
+            let content = item["content"].clone();
+            messages.push(json!({"role":role,"content":content}));
+        }
+    }
+    if let Some(instructions) = v["instructions"].as_str() {
+        messages.insert(0, json!({"role":"system","content":instructions}));
+    }
+    let mut out = json!({"model":v["model"],"messages":messages,"stream":v["stream"]});
+    for (source, target) in [
+        ("max_output_tokens", "max_tokens"),
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("tools", "tools"),
+        ("tool_choice", "tool_choice"),
+    ] {
+        if let Some(value) = v.get(source) {
+            out[target] = value.clone();
+        }
+    }
+    out
+}
+fn chat_to_responses(v: Value) -> Value {
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    let id = v["id"].as_str().unwrap_or("response");
+    json!({"id":id,"object":"response","created_at":0,"status":"completed","error":null,"incomplete_details":null,"model":v["model"],"output":[{"id":format!("{id}_msg"),"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}],"output_text":text,"usage":{"input_tokens":v["usage"]["prompt_tokens"],"output_tokens":v["usage"]["completion_tokens"],"total_tokens":v["usage"]["total_tokens"]}})
+}
+fn translate_sse_frame(frame: &[u8], protocol: Protocol) -> Vec<u8> {
+    let text = String::from_utf8_lossy(frame);
+    let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:")) else {
+        return frame.to_vec();
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return b"data: [DONE]\n\n".to_vec();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return frame.to_vec();
+    };
+    let translated = match protocol {
+        Protocol::Anthropic => {
+            let delta = value["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or("");
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":delta}})
+        }
+        Protocol::Responses => {
+            let delta = value["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or("");
+            json!({"type":"response.output_text.delta","delta":delta,"output_index":0,"content_index":0})
+        }
+        Protocol::OpenAi => value,
+    };
+    format!("data: {}\n\n", translated).into_bytes()
+}
 fn openai_to_anthropic(v: Value) -> Value {
     let content = v["choices"][0]["message"]["content"].clone();
     let text = content.as_str().unwrap_or("");
@@ -517,5 +664,19 @@ mod unit_tests {
         );
         assert_eq!(out["content"][0]["text"], "ok");
         assert_eq!(out["usage"]["input_tokens"], 2);
+    }
+    #[test]
+    fn translates_responses_request_and_result() {
+        let request = responses_to_chat(
+            json!({"model":"m","instructions":"rules","input":"hello","max_output_tokens":9}),
+        );
+        assert_eq!(request["messages"][0]["role"], "system");
+        assert_eq!(request["messages"][1]["content"], "hello");
+        assert_eq!(request["max_tokens"], 9);
+        let result = chat_to_responses(
+            json!({"id":"x","model":"m","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+        );
+        assert_eq!(result["output_text"], "ok");
+        assert_eq!(result["usage"]["total_tokens"], 5);
     }
 }
