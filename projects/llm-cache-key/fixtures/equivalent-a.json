@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"What is 2 + 2?"}],"parameters":{"temperature":0,"seed":42},"provider":{"model":"demo","region":"us-east"},"trace":"ignored"}

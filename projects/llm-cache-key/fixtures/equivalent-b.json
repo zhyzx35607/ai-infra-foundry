@@ -1,0 +1,1 @@
+{"provider":{"region":"us-east","model":"demo"},"parameters":{"seed":42,"temperature":0},"messages":[{"content":"What is 2 + 2?","role":"user"}],"trace":"different but ignored"}
