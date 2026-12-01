@@ -52,14 +52,15 @@ fn run() -> Result<(), String> {
         );
     } else {
         println!(
-            "GGUF v{}  alignment {}  metadata {}  tensors {}",
+            "GGUF v{}  alignment {}  architecture {}  metadata {}  tensors {}",
             report.version,
             report.alignment,
+            report.architecture.as_deref().unwrap_or("unknown"),
             report.metadata.len(),
             report.tensors.len()
         );
         println!(
-            "{:<32} {:<16} {:>12} {:>14} {:>14}",
+            "{:<32} {:<16} {:<12} {:>14} {:>14}",
             "NAME", "SHAPE", "GGML TYPE", "OFFSET", "STORAGE BYTES"
         );
         for tensor in &report.tensors {
@@ -70,8 +71,8 @@ fn run() -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join("×");
             println!(
-                "{:<32} {:<16} {:>12} {:>14} {:>14}",
-                tensor.name, shape, tensor.ggml_type, tensor.offset, tensor.storage_bytes
+                "{:<32} {:<16} {:<12} {:>14} {:>14}",
+                tensor.name, shape, tensor.quantization, tensor.offset, tensor.storage_bytes
             );
         }
         println!("Total tensor storage: {} bytes", report.total_storage_bytes);

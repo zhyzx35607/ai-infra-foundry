@@ -157,9 +157,10 @@ fn cli_outputs_stable_json_and_table_summaries() {
         .unwrap();
     assert!(table.status.success());
     let table = String::from_utf8(table.stdout).unwrap();
-    assert!(table.contains("GGUF v3  alignment 32  metadata 1  tensors 1"));
+    assert!(table.contains("GGUF v3  alignment 32  architecture unknown  metadata 1  tensors 1"));
     assert!(table.contains("NAME"));
     assert!(table.contains("x"));
+    assert!(table.contains("Q4_0"));
     assert!(table.contains("Total tensor storage: 36 bytes"));
     remove_file(path).unwrap();
 }

@@ -155,7 +155,18 @@ impl<R: Read + Seek> Reader<R> {
                     ));
                 }
                 let n = self.u64()?;
-                if n > MAX_ARRAY_ITEMS || n > self.len.saturating_sub(self.pos) {
+                let minimum_element_size = match elem {
+                    0 | 1 | 7 => 1,
+                    2 | 3 => 2,
+                    4..=6 => 4,
+                    8 => 8,
+                    10..=12 => 8,
+                    _ => unreachable!(),
+                };
+                if n > MAX_ARRAY_ITEMS
+                    || n.checked_mul(minimum_element_size)
+                        .is_none_or(|bytes| bytes > self.len.saturating_sub(self.pos))
+                {
                     return Err(Error::Invalid(format!(
                         "array length {n} exceeds file bounds or limit {MAX_ARRAY_ITEMS}"
                     )));
@@ -185,12 +196,11 @@ fn type_layout(ty: u32) -> Option<(u64, u64)> {
         1 => (1, 2),
         2 => (32, 18),
         3 => (32, 20),
-        4 => (16, 10),
-        5 => (16, 12),
+        4 | 5 => return None,
         6 => (32, 22),
         7 => (32, 24),
         8 => (32, 34),
-        9 => (32, 36),
+        9 => return None,
         10 => (256, 84),
         11 => (256, 110),
         12 => (256, 144),
@@ -214,6 +224,18 @@ fn type_layout(ty: u32) -> Option<(u64, u64)> {
         30 => (1, 2),
         34 => (256, 54),
         35 => (256, 66),
+        36 => (256, 74),
+        37 => (256, 98),
+        38 => (256, 50),
+        39 => (256, 56),
+        40 => (256, 54),
+        41 => (256, 66),
+        42 => (256, 74),
+        43 => (256, 98),
+        44 => (256, 50),
+        45 => (256, 56),
+        46 => (256, 54),
+        47 => (256, 66),
         _ => return None,
     })
 }
@@ -224,12 +246,9 @@ fn type_name(ty: u32) -> &'static str {
         1 => "F16",
         2 => "Q4_0",
         3 => "Q4_1",
-        4 => "Q4_2",
-        5 => "Q4_3",
         6 => "Q5_0",
         7 => "Q5_1",
         8 => "Q8_0",
-        9 => "Q8_1",
         10 => "Q2_K",
         11 => "Q3_K",
         12 => "Q4_K",
@@ -253,6 +272,18 @@ fn type_name(ty: u32) -> &'static str {
         30 => "BF16",
         34 => "TQ1_0",
         35 => "TQ2_0",
+        36 => "IQ4_NL_4_4",
+        37 => "IQ4_NL_4_8",
+        38 => "IQ4_NL_8_8",
+        39 => "MXFP4",
+        40 => "NVFP4",
+        41 => "Q1_0",
+        42 => "IQ1_S",
+        43 => "IQ1_M",
+        44 => "IQ2_XXS",
+        45 => "IQ2_XS",
+        46 => "IQ3_XXS",
+        47 => "IQ3_S",
         _ => "UNKNOWN",
     }
 }
