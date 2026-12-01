@@ -1,0 +1,16 @@
+[package]
+name = "parquet-page-auditor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "parquet_page_auditor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "parquet-page-auditor"
+path = "src/main.rs"
