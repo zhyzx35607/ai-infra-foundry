@@ -1,0 +1,11 @@
+[package]
+name = "lockfree-queue-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded MPMC queue correctness and contention lab"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
