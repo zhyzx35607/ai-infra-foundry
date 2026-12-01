@@ -1,7 +1,7 @@
 # JSONPath Engine
 
-A small bounded JSONPath subset evaluator for JSON values. Expressions start at `$` and support `.property`, `['property']`, `[index]`, `[*]`/`.*`, and array filters of the form `[?(@.property OP JSON-scalar)]` where `OP` is `==`, `!=`, `<`, `<=`, `>`, or `>=`. Recursive descent, slices, scripts, and compound predicates are rejected with structured diagnostics.
+A bounded JSONPath subset evaluator for JSON values. Expressions start at `$` and support `.property`, `['property']` or `["property"]`, non-negative `[index]`, `[*]` and `.*`, plus direct-property array filters of the form `[?(@.property OP JSON-scalar)]`. Filter operators are `==`, `!=`, `<`, `<=`, `>`, `>=`. Relational comparisons apply to numbers and strings. Equality applies to any JSON value. Recursive descent, slices, scripts, escaped quoted keys, and compound predicates are rejected with a diagnostic code, byte offset, and message.
 
-`Query::compile` accepts limits for expression bytes, query depth, traversal work, and result count. `Query::evaluate` returns matches in input array order; object wildcard matches are sorted by key. The CLI prints one matched JSON value per line: `jsonpath '$.items[*].name' document.json`; pass `-` for stdin or `--jsonl` to process a JSONL file.
+`Query::compile` enforces expression-byte and path-depth limits before evaluation. `Query::evaluate` bounds visited values and result count, returns array matches in input order, and sorts object wildcard matches by key. The CLI prints one matched JSON value per line. Pass `-` as the file to read a single JSON document from stdin, or use `--jsonl` to process each non-empty line of a JSONL file or stdin. `--project id,name` projects those top-level fields from each matched object, omitting fields that are absent. For example, `jsonpath '$.items[*]' document.json --project id,name`.
 
 Run `cargo test --locked` and `cargo clippy --locked -- -D warnings` in this directory.

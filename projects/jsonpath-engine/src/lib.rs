@@ -1,70 +1,441 @@
 use serde_json::Value;
 use std::fmt;
 
-#[derive(Debug, Clone)]
-pub struct Diagnostic { pub code: &'static str, pub message: String, pub offset: usize }
-impl fmt::Display for Diagnostic { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} at byte {}: {}", self.code, self.offset, self.message) } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub message: String,
+    pub offset: usize,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at byte {}: {}", self.code, self.offset, self.message)
+    }
+}
+
 impl std::error::Error for Diagnostic {}
-#[derive(Debug, Clone)] enum Step { Key(String), Index(usize), Wildcard, Filter(String, Cmp, Value) }
-#[derive(Debug, Clone)] enum Cmp { Eq, Ne, Gt, Ge, Lt, Le }
-#[derive(Debug, Clone)] pub struct Limits { pub max_steps: usize, pub max_depth: usize, pub max_results: usize, pub max_expression_bytes: usize }
-impl Default for Limits { fn default() -> Self { Self { max_steps: 1_000_000, max_depth: 128, max_results: 10_000, max_expression_bytes: 4096 } } }
-#[derive(Debug, Clone)] pub struct Query { steps: Vec<Step>, limits: Limits }
+
+#[derive(Debug, Clone)]
+enum Step {
+    Key(String),
+    Index(usize),
+    Wildcard,
+    Filter(String, Compare, Value),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Compare {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_steps: usize,
+    pub max_depth: usize,
+    pub max_results: usize,
+    pub max_expression_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_steps: 1_000_000,
+            max_depth: 128,
+            max_results: 10_000,
+            max_expression_bytes: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Query {
+    steps: Vec<Step>,
+    limits: Limits,
+}
 
 impl Query {
-    pub fn compile(expr: &str, limits: Limits) -> Result<Self, Diagnostic> {
-        if expr.len() > limits.max_expression_bytes { return Err(err("EXPRESSION_LIMIT", "expression exceeds configured byte limit", limits.max_expression_bytes)); }
-        let b = expr.as_bytes(); let mut i = 0; let mut steps = Vec::new();
-        if b.first() != Some(&b'$') { return Err(err("SYNTAX", "expression must start with '$'", 0)); } i += 1;
-        while i < b.len() {
-            if b[i] == b'.' {
-                i += 1;
-                if i < b.len() && b[i] == b'*' { steps.push(Step::Wildcard); i += 1; continue; }
-                let start=i; while i<b.len() && (b[i].is_ascii_alphanumeric() || b[i]==b'_' || b[i]==b'-') { i+=1; }
-                if start==i { return Err(err("SYNTAX", "expected property name", i)); }
-                steps.push(Step::Key(expr[start..i].to_owned()));
-            } else if b[i] == b'[' {
-                let start=i; i+=1;
-                if i<b.len() && (b[i]==b'\'' || b[i]==b'\"') {
-                    let quote=b[i]; i+=1; let key=i; while i<b.len() && b[i]!=quote { i+=1; }
-                    if i==b.len() { return Err(err("SYNTAX", "unterminated quoted property", start)); }
-                    steps.push(Step::Key(expr[key..i].to_owned())); i+=1;
-                    if i>=b.len() || b[i]!=b']' { return Err(err("SYNTAX", "expected closing bracket", i)); } i+=1;
-                } else if i<b.len() && b[i]==b'*' { i+=1; if i>=b.len()||b[i]!=b']' { return Err(err("SYNTAX", "expected closing bracket", i)); } i+=1; steps.push(Step::Wildcard);
-                } else if i+1<b.len() && b[i]==b'?' && b[i+1]==b'(' {
-                    i+=2; let fs=i; while i<b.len() && b[i]!=b')' { i+=1; }
-                    if i==b.len() { return Err(err("SYNTAX", "unterminated filter", start)); }
-                    let raw=expr[fs..i].trim(); i+=1; if i>=b.len()||b[i]!=b']' { return Err(err("SYNTAX", "expected closing bracket", i)); } i+=1;
-                    steps.push(parse_filter(raw, fs)?);
-                } else {
-                    let nstart=i; while i<b.len()&&b[i].is_ascii_digit(){i+=1;} if nstart==i{return Err(err("UNSUPPORTED", "only non-negative array indices are supported", start));}
-                    let n=expr[nstart..i].parse().map_err(|_|err("SYNTAX","invalid array index",nstart))?;
-                    if i>=b.len()||b[i]!=b']'{return Err(err("SYNTAX","expected closing bracket",i));}i+=1;steps.push(Step::Index(n));
+    pub fn compile(expression: &str, limits: Limits) -> Result<Self, Diagnostic> {
+        let bytes = expression.as_bytes();
+        if bytes.len() > limits.max_expression_bytes {
+            return Err(error(
+                "EXPRESSION_LIMIT",
+                "expression exceeds configured byte limit",
+                limits.max_expression_bytes,
+            ));
+        }
+        if bytes.first() != Some(&b'$') {
+            return Err(error("SYNTAX", "expression must start with '$'", 0));
+        }
+
+        let mut index = 1;
+        let mut steps = Vec::new();
+        while index < bytes.len() {
+            if steps.len() >= limits.max_depth {
+                return Err(error(
+                    "DEPTH_LIMIT",
+                    "query depth exceeds configured limit",
+                    index,
+                ));
+            }
+            match bytes[index] {
+                b'.' => {
+                    index += 1;
+                    if bytes.get(index) == Some(&b'.') {
+                        return Err(error(
+                            "UNSUPPORTED",
+                            "recursive descent is not supported",
+                            index - 1,
+                        ));
+                    }
+                    if bytes.get(index) == Some(&b'*') {
+                        steps.push(Step::Wildcard);
+                        index += 1;
+                    } else {
+                        let start = index;
+                        while bytes
+                            .get(index)
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                        {
+                            index += 1;
+                        }
+                        if start == index {
+                            return Err(error("SYNTAX", "expected property name", index));
+                        }
+                        steps.push(Step::Key(expression[start..index].to_owned()));
+                    }
                 }
-            } else { return Err(err("UNSUPPORTED", "unsupported JSONPath operator", i)); }
+                b'[' => {
+                    let start = index;
+                    index += 1;
+                    match bytes.get(index) {
+                        Some(b'\'' | b'"') => {
+                            let quote = bytes[index];
+                            index += 1;
+                            let key_start = index;
+                            while index < bytes.len() && bytes[index] != quote {
+                                if bytes[index] == b'\\' { return Err(error("UNSUPPORTED", "escaped quoted properties are not supported", index)); }
+                                index += 1;
+                            }
+                            if index == bytes.len() { return Err(error("SYNTAX", "unterminated quoted property", start)); }
+                            let key = expression[key_start..index].to_owned();
+                            index += 1;
+                            if bytes.get(index) != Some(&b']') { return Err(error("SYNTAX", "expected closing bracket", index)); }
+                            index += 1;
+                            steps.push(Step::Key(key));
+                        }
+                        Some(b'*') => {
+                            index += 1;
+                            if bytes.get(index) != Some(&b']') { return Err(error("SYNTAX", "expected closing bracket", index)); }
+                            index += 1;
+                            steps.push(Step::Wildcard);
+                        }
+                        Some(b'?') if bytes.get(index + 1) == Some(&b'(') => {
+                            index += 2;
+                            let filter_start = index;
+                            while index < bytes.len() && bytes[index] != b')' { index += 1; }
+                            if index == bytes.len() { return Err(error("SYNTAX", "unterminated filter", start)); }
+                            let filter = parse_filter(expression[filter_start..index].trim(), filter_start)?;
+                            index += 1;
+                            if bytes.get(index) != Some(&b']') { return Err(error("SYNTAX", "expected closing bracket", index)); }
+                            index += 1;
+                            steps.push(filter);
+                        }
+                        Some(byte) if byte.is_ascii_digit() => {
+                            let number_start = index;
+                            while bytes.get(index).is_some_and(u8::is_ascii_digit) { index += 1; }
+                            let number = expression[number_start..index].parse().map_err(|_| error("SYNTAX", "invalid array index", number_start))?;
+                            if bytes.get(index) != Some(&b']') { return Err(error("SYNTAX", "expected closing bracket", index)); }
+                            index += 1;
+                            steps.push(Step::Index(number));
+                        }
+                        _ => return Err(error("UNSUPPORTED", "only properties, non-negative indices, wildcards, and direct filters are supported", start)),
+                    }
+                }
+                _ => return Err(error("UNSUPPORTED", "unsupported JSONPath operator", index)),
+            }
         }
         Ok(Self { steps, limits })
     }
+
     pub fn evaluate<'a>(&self, root: &'a Value) -> Result<Vec<&'a Value>, Diagnostic> {
-        let mut current=vec![root]; let mut work=0usize;
+        let mut current = vec![root];
+        let mut work = 0usize;
         for step in &self.steps {
-            let mut next=Vec::new();
-            for v in current { work+=1; if work>self.limits.max_steps{return Err(err("TRAVERSAL_LIMIT","query traversal exceeded configured work",0));}
+            let mut next = Vec::new();
+            for value in current {
+                charge_work(&mut work, self.limits.max_steps)?;
                 match step {
-                    Step::Key(k)=>if let Some(x)=v.get(k){next.push(x)}, Step::Index(n)=>if let Some(x)=v.get(*n){next.push(x)},
-                    Step::Wildcard=>match v { Value::Array(a)=>next.extend(a.iter()), Value::Object(o)=>{let mut entries=o.iter().collect::<Vec<_>>();entries.sort_by(|a,b|a.0.cmp(b.0));next.extend(entries.into_iter().map(|(_,v)|v));}, _=>{} },
-                    Step::Filter(k,op,want)=>if let Value::Array(a)=v { for item in a { work+=1; if work>self.limits.max_steps{return Err(err("TRAVERSAL_LIMIT","query traversal exceeded configured work",0));} if item.get(k).is_some_and(|got|compare(got,op,want)){next.push(item)} } }
+                    Step::Key(key) => {
+                        if let Some(found) = value.get(key) {
+                            next.push(found);
+                        }
+                    }
+                    Step::Index(index) => {
+                        if let Some(found) = value.get(*index) {
+                            next.push(found);
+                        }
+                    }
+                    Step::Wildcard => match value {
+                        Value::Array(array) => {
+                            for item in array {
+                                charge_work(&mut work, self.limits.max_steps)?;
+                                next.push(item);
+                            }
+                        }
+                        Value::Object(object) => {
+                            let mut entries = object.iter().collect::<Vec<_>>();
+                            entries.sort_by(|left, right| left.0.cmp(right.0));
+                            for (_, item) in entries {
+                                charge_work(&mut work, self.limits.max_steps)?;
+                                next.push(item);
+                            }
+                        }
+                        _ => {}
+                    },
+                    Step::Filter(key, operation, expected) => {
+                        if let Value::Array(array) = value {
+                            for item in array {
+                                charge_work(&mut work, self.limits.max_steps)?;
+                                if item
+                                    .get(key)
+                                    .is_some_and(|actual| compare(actual, *operation, expected))
+                                {
+                                    next.push(item);
+                                }
+                            }
+                        }
+                    }
                 }
-                if next.len()>self.limits.max_results{return Err(err("RESULT_LIMIT","query result count exceeded configured limit",0));}
+                if next.len() > self.limits.max_results {
+                    return Err(error(
+                        "RESULT_LIMIT",
+                        "query result count exceeds configured limit",
+                        0,
+                    ));
+                }
             }
-            current=next;
+            current = next;
         }
-        if self.steps.len()>self.limits.max_depth{return Err(err("DEPTH_LIMIT","query depth exceeded configured limit",0));}
         Ok(current)
     }
 }
-fn compare(a:&Value,op:&Cmp,b:&Value)->bool { let ord=match (a,b) { (Value::Number(x),Value::Number(y))=>x.as_f64().partial_cmp(&y.as_f64()).unwrap_or(std::cmp::Ordering::Equal), (Value::String(x),Value::String(y))=>x.cmp(y), _=>return match op {Cmp::Eq=>a==b,Cmp::Ne=>a!=b,_=>false} }; match op {Cmp::Eq=>ord.is_eq(),Cmp::Ne=>!ord.is_eq(),Cmp::Gt=>ord.is_gt(),Cmp::Ge=>!ord.is_lt(),Cmp::Lt=>ord.is_lt(),Cmp::Le=>!ord.is_gt()} }
-fn parse_filter(s:&str,offset:usize)->Result<Step,Diagnostic>{let s=s.trim().strip_prefix('@').ok_or_else(||err("UNSUPPORTED","filter must begin with @",offset))?;let s=s.strip_prefix('.').ok_or_else(||err("UNSUPPORTED","filter requires a direct property",offset))?;let ops=[("==",Cmp::Eq),("!=",Cmp::Ne),(">=",Cmp::Ge),("<=",Cmp::Le),(">",Cmp::Gt),("<",Cmp::Lt)];for (sym,op) in ops {if let Some(p)=s.find(sym){let key=s[..p].trim();let raw=s[p+sym.len()..].trim();if key.is_empty(){break}let value=serde_json::from_str(raw).map_err(|_|err("UNSUPPORTED","filter literal must be JSON scalar",offset+p+sym.len()))?;if value.is_array()||value.is_object(){return Err(err("UNSUPPORTED","filter literal must be scalar",offset));}return Ok(Step::Filter(key.to_owned(),op,value));}}Err(err("UNSUPPORTED","unsupported filter expression",offset))}
-fn err(code:&'static str,message:&str,offset:usize)->Diagnostic{Diagnostic{code,message:message.into(),offset}}
 
-#[cfg(test)] mod tests { use super::*; #[test] fn nested_filter_and_order(){let v:Value=serde_json::from_str(r#"{"users":[{"n":"b","age":9},{"n":"a","age":20}]}"#).unwrap();let q=Query::compile("$.users[?(@.age >= 18)].n",Limits::default()).unwrap();assert_eq!(q.evaluate(&v).unwrap().iter().map(|x|x.as_str().unwrap()).collect::<Vec<_>>(),vec!["a"]);} #[test] fn rejects_and_bounds(){assert_eq!(Query::compile("$..x",Limits::default()).unwrap_err().code,"UNSUPPORTED");let v:Value=serde_json::from_str("[1,2,3]").unwrap();let q=Query::compile("$[*]",Limits{max_results:2,..Limits::default()}).unwrap();assert_eq!(q.evaluate(&v).unwrap_err().code,"RESULT_LIMIT");} }
+fn charge_work(work: &mut usize, limit: usize) -> Result<(), Diagnostic> {
+    *work = work.saturating_add(1);
+    if *work > limit {
+        return Err(error(
+            "TRAVERSAL_LIMIT",
+            "query traversal exceeds configured work",
+            0,
+        ));
+    }
+    Ok(())
+}
+
+fn compare(left: &Value, operation: Compare, right: &Value) -> bool {
+    let ordering = match (left, right) {
+        (Value::Number(a), Value::Number(b)) => match compare_numbers(a, b) {
+            Some(ordering) => ordering,
+            None => return false,
+        },
+        (Value::String(a), Value::String(b)) => a.cmp(b),
+        _ => {
+            return match operation {
+                Compare::Eq => left == right,
+                Compare::Ne => left != right,
+                _ => false,
+            }
+        }
+    };
+    match operation {
+        Compare::Eq => ordering.is_eq(),
+        Compare::Ne => !ordering.is_eq(),
+        Compare::Gt => ordering.is_gt(),
+        Compare::Ge => !ordering.is_lt(),
+        Compare::Lt => ordering.is_lt(),
+        Compare::Le => !ordering.is_gt(),
+    }
+}
+
+fn compare_numbers(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    match (left.as_i64(), left.as_u64(), right.as_i64(), right.as_u64()) {
+        (Some(a), _, Some(b), _) => Some(a.cmp(&b)),
+        (_, Some(a), _, Some(b)) => Some(a.cmp(&b)),
+        (Some(a), _, _, Some(b)) => Some(if a < 0 {
+            Ordering::Less
+        } else {
+            (a as u64).cmp(&b)
+        }),
+        (_, Some(a), Some(b), _) => Some(if b < 0 {
+            Ordering::Greater
+        } else {
+            a.cmp(&(b as u64))
+        }),
+        _ => left.as_f64()?.partial_cmp(&right.as_f64()?),
+    }
+}
+
+fn parse_filter(source: &str, offset: usize) -> Result<Step, Diagnostic> {
+    let source = source
+        .trim()
+        .strip_prefix('@')
+        .ok_or_else(|| error("UNSUPPORTED", "filter must begin with @", offset))?;
+    let source = source
+        .strip_prefix('.')
+        .ok_or_else(|| error("UNSUPPORTED", "filter requires a direct property", offset))?;
+    let operators = [
+        (">=", Compare::Ge),
+        ("<=", Compare::Le),
+        ("==", Compare::Eq),
+        ("!=", Compare::Ne),
+        (">", Compare::Gt),
+        ("<", Compare::Lt),
+    ];
+    for (symbol, operation) in operators {
+        if let Some(position) = source.find(symbol) {
+            let key = source[..position].trim();
+            let literal = source[position + symbol.len()..].trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            {
+                return Err(error(
+                    "UNSUPPORTED",
+                    "filter property must be a simple name",
+                    offset,
+                ));
+            }
+            let value: Value = serde_json::from_str(literal).map_err(|_| {
+                error(
+                    "UNSUPPORTED",
+                    "filter literal must be a JSON scalar",
+                    offset + position + symbol.len(),
+                )
+            })?;
+            if value.is_array() || value.is_object() {
+                return Err(error(
+                    "UNSUPPORTED",
+                    "filter literal must be a JSON scalar",
+                    offset,
+                ));
+            }
+            return Ok(Step::Filter(key.to_owned(), operation, value));
+        }
+    }
+    Err(error(
+        "UNSUPPORTED",
+        "unsupported filter expression",
+        offset,
+    ))
+}
+
+fn error(code: &'static str, message: &str, offset: usize) -> Diagnostic {
+    Diagnostic {
+        code,
+        message: message.to_owned(),
+        offset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(source: &str) -> Value {
+        serde_json::from_str(source).unwrap()
+    }
+    fn query(expression: &str) -> Query {
+        Query::compile(expression, Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn supports_paths_filters_and_stable_wildcard_order() {
+        let document = value(
+            r#"{"users":[{"name":"b","age":9},{"name":"a","age":20}],"object":{"z":1,"a":2}}"#,
+        );
+        let names = query("$.users[?(@.age >= 18)].name")
+            .evaluate(&document)
+            .unwrap();
+        assert_eq!(names, vec![&value(r#""a""#)]);
+        let ordered = query("$.object.*").evaluate(&document).unwrap();
+        assert_eq!(ordered, vec![&value("2"), &value("1")]);
+    }
+
+    #[test]
+    fn compares_large_numbers_without_float_rounding() {
+        let document = value(r#"{"n":9007199254740993}"#);
+        assert_eq!(
+            query("$[?(@.n > 9007199254740992)]")
+                .evaluate(&value(&format!("[{}]", document)))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_syntax_with_offsets_and_enforces_compile_bounds() {
+        assert_eq!(
+            Query::compile("$..x", Limits::default()).unwrap_err().code,
+            "UNSUPPORTED"
+        );
+        assert_eq!(
+            Query::compile(
+                "$.a.b",
+                Limits {
+                    max_depth: 1,
+                    ..Limits::default()
+                }
+            )
+            .unwrap_err()
+            .code,
+            "DEPTH_LIMIT"
+        );
+        assert_eq!(
+            Query::compile("$.a[", Limits::default())
+                .unwrap_err()
+                .offset,
+            3
+        );
+    }
+
+    #[test]
+    fn enforces_work_and_result_bounds() {
+        let document = value("[1,2,3]");
+        let result_limited = Query::compile(
+            "$[*]",
+            Limits {
+                max_results: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result_limited.evaluate(&document).unwrap_err().code,
+            "RESULT_LIMIT"
+        );
+        let work_limited = Query::compile(
+            "$[*]",
+            Limits {
+                max_steps: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            work_limited.evaluate(&document).unwrap_err().code,
+            "TRAVERSAL_LIMIT"
+        );
+    }
+}
