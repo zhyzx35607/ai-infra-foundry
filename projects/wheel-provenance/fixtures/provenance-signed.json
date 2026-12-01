@@ -1,0 +1,7 @@
+{
+  "builder": "ci",
+  "key_id": "fixture-key",
+  "sha256": "ab424af0b7362a35cf22942f0bf938d17d9ea9a4e4acc9e2db3c2b0c1a63eb21",
+  "signature": "VqWOjzTLAy6eiKgO019xlPVptm-ViLQ2wB4iK550ZkH_dKDbdYN6AydS3rZSF3bDHY-4X9BXliQ4_dYVRT9uAg",
+  "subject": "demo==1.0"
+}

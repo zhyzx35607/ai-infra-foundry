@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ed25519_dalek::{Signer, SigningKey};
 use flate2::{write::DeflateEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -49,6 +50,7 @@ fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 fn main() {
     let dir = PathBuf::from(env::args_os().nth(1).unwrap_or_else(|| "fixtures".into()));
     fs::create_dir_all(&dir).unwrap();
+    let signing = SigningKey::from_bytes(&[7; 32]);
     let metadata = b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n".to_vec();
     let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&metadata));
     let record = format!(
@@ -89,6 +91,29 @@ fn main() {
         } else {
             name
         };
-        fs::write(dir.join(output), zip(&e)).unwrap();
+        let wheel = zip(&e);
+        fs::write(dir.join(output), &wheel).unwrap();
+        if index == 0 {
+            let digest = format!("{:x}", Sha256::digest(&wheel));
+            let claims = serde_json::json!({
+                "subject":"demo==1.0", "sha256":digest, "builder":"ci", "key_id":"fixture-key",
+                "signature": URL_SAFE_NO_PAD.encode(signing.sign(format!("demo==1.0\n{digest}\nci").as_bytes()).to_bytes())
+            });
+            fs::write(
+                dir.join("provenance-signed.json"),
+                serde_json::to_vec_pretty(&claims).unwrap(),
+            )
+            .unwrap();
+            let mut invalid = claims.clone();
+            invalid["signature"] = serde_json::json!(
+                URL_SAFE_NO_PAD.encode(signing.sign(b"invalid-signature-fixture").to_bytes())
+            );
+            fs::write(
+                dir.join("provenance-invalid-signature.json"),
+                serde_json::to_vec_pretty(&invalid).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("trust-store.json"), serde_json::to_vec_pretty(&serde_json::json!({"fixture-key": URL_SAFE_NO_PAD.encode(signing.verifying_key().to_bytes())})).unwrap()).unwrap();
+        }
     }
 }

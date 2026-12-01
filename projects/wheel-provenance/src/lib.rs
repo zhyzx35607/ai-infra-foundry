@@ -1,3 +1,4 @@
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -225,6 +226,8 @@ pub struct ProvenanceInput {
     pub sha256: Option<String>,
     pub builder: Option<String>,
     pub signature: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Claims {
@@ -239,6 +242,75 @@ pub trait ProvenanceVerifier {
         expected_subject: &str,
         expected_sha256: &str,
     ) -> Vec<Finding>;
+}
+/// Supplies trusted Ed25519 public keys indexed by provenance key ID.
+pub trait TrustStore {
+    fn key(&self, key_id: &str) -> Option<[u8; 32]>;
+}
+#[derive(Default)]
+pub struct NoTrustStore;
+impl TrustStore for NoTrustStore {
+    fn key(&self, _: &str) -> Option<[u8; 32]> {
+        None
+    }
+}
+pub struct Ed25519Verifier<'a, T: TrustStore> {
+    pub trust_store: &'a T,
+}
+impl<T: TrustStore> ProvenanceVerifier for Ed25519Verifier<'_, T> {
+    fn verify(&self, p: &ProvenanceInput, subject: &str, digest: &str) -> Vec<Finding> {
+        let mut findings = StructuralVerifier.verify(p, subject, digest);
+        if findings.iter().any(|f| {
+            matches!(
+                f.code.as_str(),
+                "PROVENANCE_MISSING" | "PROVENANCE_MALFORMED" | "PROVENANCE_MISMATCH"
+            )
+        }) {
+            return findings;
+        }
+        let (Some(key_id), Some(encoded)) = (&p.key_id, &p.signature) else {
+            return findings;
+        };
+        let decoded =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, encoded);
+        let signature = decoded
+            .ok()
+            .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
+        if signature.is_none() {
+            findings.push(finding(
+                "PROVENANCE_MALFORMED",
+                "signature must be a base64url-encoded 64-byte Ed25519 signature",
+                None,
+            ));
+            return findings;
+        }
+        let key_bytes = self.trust_store.key(key_id);
+        let valid = signature
+            .zip(key_bytes)
+            .and_then(|(sig, key)| {
+                VerifyingKey::from_bytes(&key)
+                    .ok()
+                    .map(|k| (k, Signature::from_bytes(&sig)))
+            })
+            .is_some_and(|(key, sig)| key.verify(&signed_claims(p), &sig).is_ok());
+        if !valid {
+            findings.push(finding(
+                "PROVENANCE_SIGNATURE_INVALID",
+                "signature is invalid or key is not trusted",
+                None,
+            ));
+        }
+        findings
+    }
+}
+fn signed_claims(p: &ProvenanceInput) -> Vec<u8> {
+    format!(
+        "{}\n{}\n{}",
+        p.subject.as_deref().unwrap_or(""),
+        p.sha256.as_deref().unwrap_or(""),
+        p.builder.as_deref().unwrap_or("")
+    )
+    .into_bytes()
 }
 #[derive(Default)]
 pub struct StructuralVerifier;
@@ -327,6 +399,15 @@ pub fn audit(
     data: &[u8],
     limits: &Limits,
     provenance: Option<&ProvenanceInput>,
+) -> Report {
+    audit_with_verifier(filename, data, limits, provenance, &StructuralVerifier)
+}
+pub fn audit_with_verifier(
+    filename: &str,
+    data: &[u8],
+    limits: &Limits,
+    provenance: Option<&ProvenanceInput>,
+    verifier: &dyn ProvenanceVerifier,
 ) -> Report {
     let mut findings = Vec::new();
     let parts: Vec<_> = filename
@@ -443,7 +524,7 @@ pub fn audit(
     }
     if let Some(p) = provenance {
         let subject = format!("{}=={}", dist_name, version);
-        findings.extend(StructuralVerifier.verify(p, &subject, &sha256(data)));
+        findings.extend(verifier.verify(p, &subject, &sha256(data)));
     }
     findings.sort_by(|a, b| (&a.code, &a.path, &a.message).cmp(&(&b.code, &b.path, &b.message)));
     Report {
@@ -456,6 +537,14 @@ pub fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+    struct TestStore([u8; 32]);
+    impl TrustStore for TestStore {
+        fn key(&self, id: &str) -> Option<[u8; 32]> {
+            (id == "fixture-key").then_some(self.0)
+        }
+    }
     #[test]
     fn rejects_non_zip_and_distinguishes_provenance_claim_states() {
         assert_eq!(
@@ -469,6 +558,7 @@ mod tests {
             sha256: None,
             builder: None,
             signature: None,
+            key_id: None,
         };
         assert_eq!(
             StructuralVerifier
@@ -481,6 +571,7 @@ mod tests {
             sha256: Some("bad".into()),
             builder: Some("ci".into()),
             signature: Some("sig".into()),
+            key_id: None,
         };
         assert!(StructuralVerifier
             .verify(&malformed, "other==1", &"00".repeat(32))
@@ -490,5 +581,31 @@ mod tests {
             .verify(&malformed, "other==1", &"00".repeat(32))
             .iter()
             .any(|f| f.code == "PROVENANCE_MISMATCH"));
+    }
+
+    #[test]
+    fn verifies_trusted_signature_and_reports_tampering_separately() {
+        let signing = SigningKey::from_bytes(&[7; 32]);
+        let store = TestStore(signing.verifying_key().to_bytes());
+        let verifier = Ed25519Verifier {
+            trust_store: &store,
+        };
+        let mut claims = ProvenanceInput {
+            subject: Some("demo==1".into()),
+            sha256: Some("00".repeat(32)),
+            builder: Some("ci".into()),
+            signature: None,
+            key_id: Some("fixture-key".into()),
+        };
+        claims.signature =
+            Some(URL_SAFE_NO_PAD.encode(signing.sign(&signed_claims(&claims)).to_bytes()));
+        assert!(verifier
+            .verify(&claims, "demo==1", &"00".repeat(32))
+            .is_empty());
+        claims.signature = Some(URL_SAFE_NO_PAD.encode(signing.sign(b"tampered").to_bytes()));
+        assert!(verifier
+            .verify(&claims, "demo==1", &"00".repeat(32))
+            .iter()
+            .any(|f| f.code == "PROVENANCE_SIGNATURE_INVALID"));
     }
 }
