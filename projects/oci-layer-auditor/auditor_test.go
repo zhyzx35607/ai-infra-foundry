@@ -202,3 +202,65 @@ func TestAuditPlatformSelection(t *testing.T) {
 		t.Fatal("expected missing platform error")
 	}
 }
+
+func TestAuditReportsUnsafePathAndRejectsDigestMismatch(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	var idx fullIndex
+	if err := readJSON(filepath.Join(root, "index.json"), 1<<20, &idx); err != nil {
+		t.Fatal(err)
+	}
+	var man manifest
+	manifestBytes, err := readBlob(root, idx.Manifests[0].descriptor, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(manifestBytes, &man); err != nil {
+		t.Fatal(err)
+	}
+	// Rebuild the first layer with a traversal member, preserving a valid descriptor.
+	layer := tarBytes(t, []tarItem{{"../../outside", []byte("x"), tar.TypeReg}})
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err = gz.Write(layer); err != nil {
+		t.Fatal(err)
+	}
+	if err = gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	man.Layers[0] = putBlob(t, root, compressed.Bytes())
+	man.Layers[0].MediaType = OCIGzipLayer
+	newManifest := putBlob(t, root, mustJSON(t, man))
+	newManifest.MediaType = OCIManifest
+	idx.Manifests[0].descriptor = newManifest
+	if err = os.WriteFile(filepath.Join(root, "index.json"), mustJSON(t, idx), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Audit(root, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Diagnostics) != 1 || report.Diagnostics[0].Code != "unsafe_path" {
+		t.Fatalf("unexpected diagnostics: %+v", report.Diagnostics)
+	}
+	blobPath, err := digestPath(root, man.Layers[0].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(blobPath, []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Audit(root, DefaultLimits()); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("expected digest blob integrity failure, got %v", err)
+	}
+}
+
+func TestAuditRejectsOversizedMemberStream(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	limits := DefaultLimits()
+	limits.MaxLayerBytes = 16
+	if _, err := Audit(root, limits); err == nil || !strings.Contains(err.Error(), "expanded layer") {
+		t.Fatalf("expected expanded layer limit failure, got %v", err)
+	}
+}

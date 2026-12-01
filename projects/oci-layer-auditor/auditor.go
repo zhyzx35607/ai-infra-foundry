@@ -55,8 +55,15 @@ type LayerReport struct {
 
 type Report struct {
 	ManifestDigest string        `json:"manifest_digest"`
+	Diagnostics    []Diagnostic  `json:"diagnostics"`
 	Layers         []LayerReport `json:"layers"`
 	Findings       []Finding     `json:"findings"`
+}
+type Diagnostic struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Layer   int    `json:"layer,omitempty"`
+	Path    string `json:"path,omitempty"`
 }
 type Platform struct {
 	OS           string `json:"os"`
@@ -121,6 +128,9 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 	if idx.SchemaVersion != 2 || len(idx.Manifests) == 0 {
 		return Report{}, errors.New("index.json: schemaVersion 2 and at least one manifest are required")
 	}
+	if (options.Platform.OS == "") != (options.Platform.Architecture == "") {
+		return Report{}, errors.New("platform selection requires both OS and architecture")
+	}
 	selected := -1
 	for i, candidate := range idx.Manifests {
 		if candidate.MediaType != "" && candidate.MediaType != OCIManifest {
@@ -151,20 +161,23 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 	if err = json.Unmarshal(mb, &man); err != nil {
 		return Report{}, fmt.Errorf("manifest JSON: %w", err)
 	}
-	if man.SchemaVersion != 2 {
+	if man.SchemaVersion != 2 || (man.MediaType != "" && man.MediaType != OCIManifest) {
 		return Report{}, errors.New("manifest: schemaVersion must be 2")
 	}
 	if _, err = readBlob(layoutDir, man.Config, limits.MaxBlobBytes); err != nil {
 		return Report{}, fmt.Errorf("config: %w", err)
 	}
-	report := Report{ManifestDigest: md.Digest, Layers: make([]LayerReport, 0, len(man.Layers)), Findings: []Finding{}}
+	report := Report{ManifestDigest: md.Digest, Layers: make([]LayerReport, 0, len(man.Layers)), Findings: []Finding{}, Diagnostics: []Diagnostic{}}
 	state := map[string]fileState{}
 	for li, d := range man.Layers {
 		if d.MediaType != OCILayer && d.MediaType != OCIGzipLayer {
 			return Report{}, fmt.Errorf("layer %d: unsupported media type %q", li, d.MediaType)
 		}
-		if d.Size < 0 || d.Size > limits.MaxBlobBytes {
-			return Report{}, fmt.Errorf("layer %d: declared size exceeds limit", li)
+		if d.Size < 0 {
+			return Report{}, fmt.Errorf("layer %d: negative declared size", li)
+		}
+		if d.Size > limits.MaxBlobBytes {
+			return Report{}, fmt.Errorf("layer %d: stored blob exceeds limit", li)
 		}
 		f, err := openBlob(layoutDir, d)
 		if err != nil {
@@ -207,10 +220,17 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 			name, bad := safePath(h.Name)
 			if bad {
 				report.Findings = append(report.Findings, Finding{Kind: "suspicious_path", Path: h.Name, Layer: li, Message: "archive path is absolute or escapes the image root"})
+				report.Diagnostics = append(report.Diagnostics, Diagnostic{Code: "unsafe_path", Layer: li, Path: h.Name, Message: "archive member path is absolute, contains NUL, or escapes the image root"})
 				if _, er := io.CopyN(io.Discard, tr, h.Size); er != nil {
 					return Report{}, fmt.Errorf("layer %d suspicious entry %q: %w", li, h.Name, er)
 				}
 				continue
+			}
+			if h.Size < 0 {
+				return Report{}, fmt.Errorf("layer %d entry %q: negative size", li, h.Name)
+			}
+			if h.Mode < 0 || h.Mode&^07777 != 0 || h.Mode&06000 != 0 {
+				report.Findings = append(report.Findings, Finding{Kind: "suspicious_metadata", Path: name, Layer: li, Message: "entry has set-id bits or permission bits outside the conventional mode range"})
 			}
 			for _, rule := range options.SensitivePaths {
 				rule = strings.Trim(strings.TrimSpace(rule), "/")
@@ -251,9 +271,6 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 					}
 				}
 				continue
-			}
-			if h.Size < 0 {
-				return Report{}, fmt.Errorf("layer %d file %q: negative size", li, name)
 			}
 			if h.Size > counting.limit-counting.n {
 				return Report{}, fmt.Errorf("layer %d: expanded layer exceeds limit", li)
@@ -311,6 +328,16 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 		}
 		report.Layers = append(report.Layers, lr)
 	}
+	sort.Slice(report.Diagnostics, func(i, j int) bool {
+		a, b := report.Diagnostics[i], report.Diagnostics[j]
+		if a.Layer != b.Layer {
+			return a.Layer < b.Layer
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return a.Code < b.Code
+	})
 	for p, s := range state {
 		report.Findings = append(report.Findings, Finding{Kind: "layer_size_attribution", Path: p, Layer: s.layer, Size: s.size, Provenance: s.digest, Message: "final file bytes are attributed to the layer that supplied the payload"})
 	}
