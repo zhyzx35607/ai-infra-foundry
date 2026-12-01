@@ -136,7 +136,7 @@ impl Scheduler {
             Some(RejectReason::DuplicateId)
         } else if req.prompt_tokens == 0 || req.max_new_tokens == 0 {
             Some(RejectReason::InvalidLength)
-        } else if req.prompt_tokens.checked_add(req.max_new_tokens).map_or(true, |n| {
+        } else if req.prompt_tokens.checked_add(req.max_new_tokens).is_none_or(|n| {
             n > self.config.kv_capacity || self.reserved.saturating_add(n) > self.config.kv_capacity
         })
         {
@@ -425,17 +425,19 @@ mod tests {
     #[test]
     fn deadline_and_duplicate_are_explicit() {
         let mut s = Scheduler::new(Config::default());
-        let mut r = request("x", 2, 2);
-        r.deadline = 0;
+        let r = request("x", 2, 2);
         assert!(matches!(s.submit(r.clone()), Decision::Admitted { .. }));
         assert!(matches!(
-            s.submit(r),
+            s.submit(r.clone()),
             Decision::Rejected {
                 reason: RejectReason::DuplicateId,
                 ..
             }
         ));
-        assert!(matches!(s.tick(), Decision::Batch { expired, .. } if expired == vec!["x"]));
+        let mut expiring = request("y", 2, 2);
+        expiring.deadline = 1;
+        assert!(matches!(s.submit(expiring), Decision::Admitted { .. }));
+        assert!(matches!(s.tick(), Decision::Batch { expired, .. } if expired == vec!["y"]));
         assert_eq!(s.counters().deadline_misses, 1);
     }
 }
