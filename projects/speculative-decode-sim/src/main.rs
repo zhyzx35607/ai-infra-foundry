@@ -25,20 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let input: Input = serde_json::from_reader(std::fs::File::open(path)?)?;
         let workloads = match input {
             Input::Workload(w) => vec![w],
-            Input::Sweep(s) => s
-                .draft_lengths
-                .iter()
-                .flat_map(|&length| {
-                    s.acceptance_probabilities.iter().map(move |&p| {
-                        let mut w = s.base.clone();
-                        w.strategies = vec![speculative_decode_sim::Strategy {
-                            draft_length: length,
-                            acceptance_probability: p,
-                        }];
-                        w
-                    })
-                })
-                .collect(),
+            Input::Sweep(s) => expand_sweep(s),
         };
         for w in workloads {
             println!("{}", serde_json::to_string(&simulate_workload(w)?)?);
@@ -54,20 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let input: Input = serde_json::from_str(&line)?;
             let workloads = match input {
                 Input::Workload(w) => vec![w],
-                Input::Sweep(s) => s
-                    .draft_lengths
-                    .iter()
-                    .flat_map(|&n| {
-                        s.acceptance_probabilities.iter().map(move |&p| {
-                            let mut w = s.base.clone();
-                            w.strategies = vec![speculative_decode_sim::Strategy {
-                                draft_length: n,
-                                acceptance_probability: p,
-                            }];
-                            w
-                        })
-                    })
-                    .collect(),
+                Input::Sweep(s) => expand_sweep(s),
             };
             for w in workloads {
                 println!("{}", serde_json::to_string(&simulate_workload(w)?)?);
@@ -97,4 +71,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("{}", serde_json::to_string(&simulate_workload(workload)?)?);
     Ok(())
+}
+
+fn expand_sweep(sweep: Sweep) -> Vec<Workload> {
+    let mut workloads = Vec::with_capacity(
+        sweep.draft_lengths.len() * sweep.acceptance_probabilities.len(),
+    );
+    for draft_length in sweep.draft_lengths {
+        for &acceptance_probability in &sweep.acceptance_probabilities {
+            let mut workload = sweep.base.clone();
+            workload.strategies = vec![speculative_decode_sim::Strategy {
+                draft_length,
+                acceptance_probability,
+            }];
+            workloads.push(workload);
+        }
+    }
+    workloads
 }
