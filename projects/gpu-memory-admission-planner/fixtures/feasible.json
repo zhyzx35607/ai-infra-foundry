@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "operation": "plan",
+  "devices": [
+    { "id": "gpu-a", "memory_bytes": 17179869184, "overhead_bytes": 536870912, "safety_margin_bytes": 1073741824 },
+    { "id": "gpu-b", "memory_bytes": 17179869184, "overhead_bytes": 536870912, "safety_margin_bytes": 1073741824 }
+  ],
+  "replicas": [
+    { "id": "chat-small", "model": { "weights_bytes": 4294967296, "layers": 32, "kv_heads": 8, "head_dimension": 128, "cache_precision": "fp16" }, "concurrency": 8, "max_sequence_length": 4096, "kv_block_tokens": 128, "workspace_bytes": 536870912 },
+    { "id": "embedder", "model": { "weights_bytes": 2147483648, "layers": 24, "kv_heads": 8, "head_dimension": 128, "cache_precision": "bf16" }, "concurrency": 4, "max_sequence_length": 2048, "kv_block_tokens": 128, "workspace_bytes": 268435456 }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "operation": "plan",
+  "devices": [{ "id": "gpu-a", "memory_bytes": 8589934592, "overhead_bytes": 536870912, "safety_margin_bytes": 536870912 }],
+  "replicas": [
+    { "id": "large-chat", "model": { "weights_bytes": 7516192768, "layers": 80, "kv_heads": 8, "head_dimension": 128, "cache_precision": "fp16" }, "concurrency": 16, "max_sequence_length": 8192, "kv_block_tokens": 128, "workspace_bytes": 1073741824 }
+  ]
+}
