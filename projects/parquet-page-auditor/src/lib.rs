@@ -399,6 +399,9 @@ fn parse_column(
                 ulen = Some(b.1)
             }
             4..=7 => {
+                if t != Ty::I64 {
+                    return Err("page index reference has wrong type".into());
+                }
                 let v = c.i64()?;
                 if v < 0 {
                     return Err("negative page index reference".into());
@@ -410,15 +413,13 @@ fn parse_column(
     }
     let start = off.unwrap_or(0);
     let len = clen.unwrap_or(0);
-    let end = start
-        .checked_add(len)
-        .ok_or("column chunk range overflow")?;
-    if end > size {
+    let end = start.checked_add(len);
+    if end.is_none() || end.is_some_and(|end| end > size) {
         out.diagnostics.push(diag(
             "PARQUET_CHUNK_OUT_OF_BOUNDS",
-            "column chunk exceeds file size",
+            "column chunk range overflows or exceeds file size",
             start,
-            end,
+            end.unwrap_or(u64::MAX),
         ))
     }
     if let (Some(a), Some(b)) = (ulen, clen) {
@@ -427,23 +428,47 @@ fn parse_column(
                 "PARQUET_INVALID_COLUMN_SIZE",
                 "compressed data exists with zero uncompressed size",
                 start,
-                end,
+                end.unwrap_or(u64::MAX),
             ))
         }
     }
-    for (id, at) in indexes {
-        if at >= size {
+    let mut index_offsets = std::collections::HashMap::new();
+    let mut index_lengths = std::collections::HashMap::new();
+    for (id, value) in indexes {
+        if id == 4 || id == 6 {
+            index_offsets.insert(id, value);
+        } else {
+            index_lengths.insert(id, value);
+        }
+    }
+    for (offset_id, length_id) in [(4, 5), (6, 7)] {
+        if let Some(&at) = index_offsets.get(&offset_id) {
+            let index_len = index_lengths.get(&length_id).copied().unwrap_or(1);
+            match at.checked_add(index_len) {
+                Some(end) if at > base && end <= size => {}
+                Some(end) => out.diagnostics.push(diag(
+                    "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS",
+                    "page index range overlaps footer or exceeds file size",
+                    at,
+                    end,
+                )),
+                None => out.diagnostics.push(diag(
+                    "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS",
+                    "page index range overflows file offsets",
+                    at,
+                    u64::MAX,
+                )),
+            }
+        } else if index_lengths.contains_key(&length_id) {
             out.diagnostics.push(diag(
-                "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS",
-                "page index offset exceeds file size",
-                at,
-                at.saturating_add(1),
-            ))
-        } else if id == 5 || id == 7 { /* length fields checked with companion offset where available */
+                "PARQUET_PAGE_INDEX_INVALID_RANGE",
+                "page index length is present without an offset",
+                0,
+                0,
+            ));
         }
     }
-    let _ = base;
-    Ok((start, end))
+    Ok((start, end.unwrap_or(u64::MAX)))
 }
 type ColumnMeta = (u64, u64);
 fn parse_column_meta(c: &mut Compact<'_>) -> Result<(u64, ColumnMeta), String> {

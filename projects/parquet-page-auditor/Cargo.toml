@@ -14,3 +14,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "parquet-page-auditor"
 path = "src/main.rs"
+
+[[bin]]
+name = "fixture-gen"
+path = "src/bin/fixture-gen.rs"
