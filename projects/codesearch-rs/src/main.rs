@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use codesearch_rs::{index_path, parse_query, Index};
 use std::{fs, path::PathBuf, thread, time::Duration};
@@ -58,7 +58,8 @@ fn main() -> Result<()> {
         Command::Serve { port, root } => {
             let path = index_path(&root);
             let mut idx = load(&root)?;
-            let server = tiny_http::Server::http(("0.0.0.0", port)).context("bind HTTP server")?;
+            let server = tiny_http::Server::http(("0.0.0.0", port))
+                .map_err(|e| anyhow::anyhow!("bind HTTP server: {e}"))?;
             eprintln!("listening on http://0.0.0.0:{port}");
             for request in server.incoming_requests() {
                 let url = request.url().to_string();
@@ -73,7 +74,11 @@ fn main() -> Result<()> {
                             &idx.search(&q, 100),
                         )?)
                         .with_header(
-                            "Content-Type: application/json".parse::<tiny_http::Header>()?,
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Type"[..],
+                                &b"application/json"[..],
+                            )
+                            .map_err(|_| anyhow::anyhow!("invalid content type header"))?,
                         ),
                         Err(e) => {
                             tiny_http::Response::from_string(e.to_string()).with_status_code(400)

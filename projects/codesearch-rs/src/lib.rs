@@ -2,14 +2,14 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
@@ -17,7 +17,7 @@ pub struct Document {
     pub language: String,
     pub content: String,
     pub symbols: Vec<String>,
-    pub modified: u64,
+    pub modified: u128,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Posting {
@@ -28,7 +28,7 @@ pub struct Posting {
 pub struct Index {
     version: u32,
     pub documents: Vec<Document>,
-    pub postings: HashMap<String, Vec<Posting>>,
+    pub postings: BTreeMap<String, Vec<Posting>>,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Query {
@@ -50,12 +50,18 @@ pub struct SearchResult {
     pub symbols: Vec<String>,
 }
 
-fn trigrams(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
-    chars.windows(3).map(|w| w.iter().collect()).collect()
+fn trigrams(s: &str) -> Vec<String> {
+    let c: Vec<char> = s.to_lowercase().chars().collect();
+    c.windows(3).map(|w| w.iter().collect()).collect()
 }
 fn language(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "rs" => "rust",
         "py" => "python",
         "go" => "go",
@@ -80,7 +86,7 @@ fn symbols(content: &str, lang: &str) -> Vec<String> {
         _ => return Vec::new(),
     };
     Regex::new(pattern)
-        .unwrap()
+        .expect("valid symbol pattern")
         .captures_iter(content)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
         .collect()
@@ -90,13 +96,17 @@ impl Index {
         Self {
             version: INDEX_VERSION,
             documents: Vec::new(),
-            postings: HashMap::new(),
+            postings: BTreeMap::new(),
         }
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let index: Self = serde_json::from_reader(BufReader::new(
-            File::open(path).with_context(|| format!("open {}", path.display()))?,
-        ))?;
+        let mut f =
+            BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
+        let mut magic = [0u8; 8];
+        use std::io::Read;
+        f.read_exact(&mut magic)?;
+        anyhow::ensure!(&magic == b"CSIDX002", "unsupported index format");
+        let index: Self = serde_json::from_reader(f)?;
         anyhow::ensure!(
             index.version == INDEX_VERSION,
             "unsupported index version {}",
@@ -109,13 +119,18 @@ impl Index {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("tmp");
-        serde_json::to_writer(BufWriter::new(File::create(&tmp)?), self)?;
+        use std::io::Write;
+        let mut out = BufWriter::new(File::create(&tmp)?);
+        out.write_all(b"CSIDX002")?;
+        serde_json::to_writer(&mut out, self)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
         fs::rename(tmp, path)?;
         Ok(())
     }
     pub fn update(&mut self, root: &Path) -> Result<usize> {
         let root = fs::canonicalize(root)?;
-        let mut fresh = Vec::new();
+        let mut fresh = HashMap::new();
         for entry in ignore::WalkBuilder::new(&root)
             .hidden(false)
             .git_ignore(true)
@@ -125,53 +140,52 @@ impl Index {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
-            let p = entry.path();
-            let lang = language(p);
+            let path = entry.path();
+            let lang = language(path);
             if lang == "text" {
                 continue;
             }
-            let metadata = fs::metadata(p)?;
-            let modified = metadata
+            let meta = fs::metadata(path)?;
+            let modified = meta
                 .modified()
                 .unwrap_or(SystemTime::UNIX_EPOCH)
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs();
-            let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
-            fresh.push((rel, p.to_path_buf(), lang, modified));
+                .as_nanos();
+            let rel = path
+                .strip_prefix(&root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            fresh.insert(rel, (path.to_path_buf(), lang, modified));
         }
-        let present: HashSet<String> = fresh.iter().map(|f| f.0.clone()).collect();
-        self.documents.retain(|d| present.contains(&d.path));
-        let existing: HashMap<String, (u64, usize)> = self
-            .documents
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (d.path.clone(), (d.modified, i)))
-            .collect();
         let mut changed = 0;
-        for (rel, path, lang, modified) in fresh {
-            if existing
-                .get(&rel)
-                .is_some_and(|(stamp, _)| *stamp == modified)
+        let mut next = Vec::with_capacity(fresh.len());
+        for (rel, (path, lang, modified)) in fresh {
+            if let Some(old) = self
+                .documents
+                .iter()
+                .find(|d| d.path == rel && d.modified == modified)
             {
+                next.push(old.clone());
                 continue;
             }
             let content =
                 fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let doc = Document {
+            next.push(Document {
                 path: rel,
                 language: lang.to_string(),
                 symbols: symbols(&content, lang),
                 content,
                 modified,
-            };
-            if let Some(&(_, idx)) = existing.get(&doc.path) {
-                self.documents[idx] = doc;
-            } else {
-                self.documents.push(doc);
-            }
+            });
             changed += 1;
         }
+        let old_count = self.documents.len();
+        let new_count = next.len();
+        if new_count < old_count {
+            changed += old_count - new_count;
+        }
+        self.documents = next;
         self.rebuild();
         Ok(changed)
     }
@@ -191,126 +205,125 @@ impl Index {
         }
     }
     pub fn search(&self, q: &Query, limit: usize) -> Vec<SearchResult> {
-        let query_text = q.phrase.as_deref().unwrap_or("");
-        let mut query_grams: Vec<String> = q.terms.iter().flat_map(|t| trigrams(t)).collect();
-        query_grams.extend(trigrams(query_text));
-        query_grams.sort();
-        query_grams.dedup();
-        let mut candidates: HashSet<usize> = if query_grams.is_empty() {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut required: Vec<String> = q.terms.iter().flat_map(|t| trigrams(t)).collect();
+        if let Some(p) = &q.phrase {
+            required.extend(trigrams(p));
+        }
+        required.sort();
+        required.dedup();
+        let mut candidates: HashSet<usize> = if required.is_empty() {
             (0..self.documents.len()).collect()
         } else {
-            let lists: Vec<&Vec<Posting>> = query_grams
+            let Some(mut lists) = required
                 .iter()
-                .filter_map(|g| self.postings.get(g))
-                .collect();
-            if lists.is_empty() {
-                HashSet::new()
-            } else {
-                let mut lists = lists;
-                lists.sort_by_key(|l| l.len());
-                let mut ids: HashSet<usize> = lists[0].iter().map(|p| p.document).collect();
-                for list in lists.iter().skip(1) {
-                    let found: HashSet<usize> = list.iter().map(|p| p.document).collect();
-                    ids.retain(|id| found.contains(id));
-                }
-                ids
+                .map(|g| self.postings.get(g))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Vec::new();
+            };
+            lists.sort_by_key(|l| l.len());
+            let mut ids: HashSet<usize> = lists[0].iter().map(|p| p.document).collect();
+            for list in lists.iter().skip(1) {
+                let found: HashSet<usize> = list.iter().map(|p| p.document).collect();
+                ids.retain(|id| found.contains(id));
             }
+            ids
         };
-        for (id, doc) in self.documents.iter().enumerate() {
+        let n = self.documents.len() as f64;
+        let mut results = Vec::new();
+        for id in candidates.drain() {
+            let d = &self.documents[id];
+            let lower = d.content.to_lowercase();
             if q.language
                 .as_ref()
-                .is_some_and(|v| !doc.language.eq_ignore_ascii_case(v))
-                || q.path.as_ref().is_some_and(|v| !doc.path.contains(v))
-                || q.symbol
-                    .as_ref()
-                    .is_some_and(|v| !doc.symbols.iter().any(|s| s.contains(v)))
+                .is_some_and(|v| !d.language.eq_ignore_ascii_case(v))
+                || q.path.as_ref().is_some_and(|v| !d.path.contains(v))
+                || q.symbol.as_ref().is_some_and(|v| {
+                    !d.symbols
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&v.to_lowercase()))
+                })
             {
-                candidates.remove(&id);
                 continue;
             }
-            let lower = doc.content.to_lowercase();
             if q.phrase
                 .as_ref()
                 .is_some_and(|p| !lower.contains(&p.to_lowercase()))
                 || q.terms.iter().any(|t| !lower.contains(&t.to_lowercase()))
                 || q.excluded.iter().any(|t| lower.contains(&t.to_lowercase()))
+                || q.regex.as_ref().is_some_and(|r| !r.is_match(&d.content))
             {
-                candidates.remove(&id);
                 continue;
             }
-            if let Some(re) = &q.regex {
-                if !re.is_match(&doc.content) {
-                    candidates.remove(&id);
-                }
-            }
-        }
-        if !q.alternatives.is_empty() {
-            candidates.retain(|id| {
-                let text = self.documents[*id].content.to_lowercase();
-                q.alternatives
+            if !q.alternatives.is_empty()
+                && !q
+                    .alternatives
                     .iter()
-                    .any(|group| group.iter().all(|term| text.contains(&term.to_lowercase())))
+                    .any(|g| g.iter().all(|t| lower.contains(&t.to_lowercase())))
+            {
+                continue;
+            }
+            let length = d.content.split_whitespace().count().max(1) as f64;
+            let avg = self
+                .documents
+                .iter()
+                .map(|x| x.content.split_whitespace().count().max(1) as f64)
+                .sum::<f64>()
+                / n.max(1.0);
+            let mut score = 0.0;
+            for term in &q.terms {
+                let term = term.to_lowercase();
+                let tf = lower.matches(&term).count() as f64;
+                if tf == 0.0 {
+                    continue;
+                }
+                let df = self
+                    .documents
+                    .iter()
+                    .filter(|x| x.content.to_lowercase().contains(&term))
+                    .count() as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / avg.max(1.0)));
+            }
+            if q.phrase
+                .as_ref()
+                .is_some_and(|p| lower.contains(&p.to_lowercase()))
+            {
+                score += 2.0;
+            }
+            if q.symbol.as_ref().is_some_and(|s| {
+                d.symbols
+                    .iter()
+                    .any(|x| x.to_lowercase().contains(&s.to_lowercase()))
+            }) {
+                score += 5.0;
+            }
+            if q.path.as_ref().is_some_and(|p| d.path.contains(p)) {
+                score += 1.5;
+            }
+            let (line, excerpt) = d
+                .content
+                .lines()
+                .enumerate()
+                .find(|(_, l)| {
+                    q.terms
+                        .iter()
+                        .any(|t| l.to_lowercase().contains(&t.to_lowercase()))
+                        || q.regex.as_ref().is_some_and(|r| r.is_match(l))
+                })
+                .map(|(i, l)| (i + 1, l.to_string()))
+                .unwrap_or((1, d.content.lines().next().unwrap_or("").to_string()));
+            results.push(SearchResult {
+                path: d.path.clone(),
+                score,
+                line,
+                text: excerpt,
+                symbols: d.symbols.clone(),
             });
         }
-        let n = self.documents.len() as f64;
-        let mut results: Vec<SearchResult> = candidates
-            .into_iter()
-            .map(|id| {
-                let d = &self.documents[id];
-                let text = d.content.to_lowercase();
-                let avg = (d.content.split_whitespace().count().max(1)) as f64;
-                let mut score = 0.0;
-                for term in &q.terms {
-                    let tf = text.matches(&term.to_lowercase()).count() as f64;
-                    let df = self
-                        .documents
-                        .iter()
-                        .filter(|x| x.content.to_lowercase().contains(&term.to_lowercase()))
-                        .count() as f64;
-                    if tf > 0.0 {
-                        score += ((n - df + 0.5) / (df + 0.5) + 1.0).ln() * tf * 2.2
-                            / (tf + 1.2 * (0.25 + 0.75 * avg / avg));
-                    }
-                }
-                if let Some(p) = &q.phrase {
-                    if text.contains(&p.to_lowercase()) {
-                        score += 2.0;
-                    }
-                }
-                if let Some(s) = &q.symbol {
-                    if d.symbols
-                        .iter()
-                        .any(|x| x.to_lowercase().contains(&s.to_lowercase()))
-                    {
-                        score += 5.0;
-                    }
-                }
-                if let Some(p) = &q.path {
-                    if d.path.contains(p) {
-                        score += 1.5;
-                    }
-                }
-                let (line, excerpt) = d
-                    .content
-                    .lines()
-                    .enumerate()
-                    .find(|(_, l)| {
-                        q.terms
-                            .iter()
-                            .any(|t| l.to_lowercase().contains(&t.to_lowercase()))
-                            || q.regex.as_ref().is_some_and(|r| r.is_match(l))
-                    })
-                    .map(|(i, l)| (i + 1, l.to_string()))
-                    .unwrap_or((1, d.content.lines().next().unwrap_or("").to_string()));
-                SearchResult {
-                    path: d.path.clone(),
-                    score,
-                    line,
-                    text: excerpt,
-                    symbols: d.symbols.clone(),
-                }
-            })
-            .collect();
         results.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -320,19 +333,18 @@ impl Index {
         results
     }
 }
+
 pub fn parse_query(input: &str) -> Result<Query> {
     let mut q = Query::default();
-    let mut terms = Vec::new();
-    let mut alternatives = Vec::new();
-    let mut current = Vec::new();
+    let mut groups = vec![Vec::new()];
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
         i += 1;
         if token.eq_ignore_ascii_case("OR") {
-            if !current.is_empty() {
-                alternatives.push(std::mem::take(&mut current));
+            if !groups.last().unwrap().is_empty() {
+                groups.push(Vec::new());
             }
             continue;
         }
@@ -340,10 +352,9 @@ pub fn parse_query(input: &str) -> Result<Query> {
             continue;
         }
         if token.eq_ignore_ascii_case("NOT") {
-            if i < tokens.len() {
-                q.excluded.push(tokens[i].trim_matches('"').to_string());
-                i += 1;
-            }
+            anyhow::ensure!(i < tokens.len(), "NOT requires a term");
+            q.excluded.push(tokens[i].trim_matches('"').to_string());
+            i += 1;
             continue;
         }
         if let Some(v) = token.strip_prefix("lang:") {
@@ -362,27 +373,90 @@ pub fn parse_query(input: &str) -> Result<Query> {
             q.regex = Some(Regex::new(v.trim_matches('/'))?);
             continue;
         }
-        if token.starts_with('"') {
-            let phrase = token.trim_matches('"').to_string();
-            q.phrase = Some(phrase.clone());
-            terms.extend(phrase.split_whitespace().map(str::to_string));
-            continue;
-        }
-        let term = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-        if !term.is_empty() {
-            terms.push(term.to_string());
-            current.push(term.to_string());
+        let value = if token.starts_with('"') {
+            let mut v = token.trim_start_matches('"').to_string();
+            while !token.ends_with('"') && i < tokens.len() {
+                let next = tokens[i];
+                i += 1;
+                v.push(' ');
+                v.push_str(next.trim_end_matches('"'));
+                if next.ends_with('"') {
+                    break;
+                }
+            }
+            q.phrase = Some(v.clone());
+            v
+        } else {
+            token
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_string()
+        };
+        if !value.is_empty() {
+            for part in value.split_whitespace() {
+                q.terms.push(part.to_string());
+                groups.last_mut().unwrap().push(part.to_string());
+            }
         }
     }
-    if !current.is_empty() {
-        alternatives.push(current);
-    }
-    q.terms = terms;
-    if alternatives.len() > 1 {
-        q.alternatives = alternatives;
+    groups.retain(|g| !g.is_empty());
+    if groups.len() > 1 {
+        q.alternatives = groups;
     }
     Ok(q)
 }
 pub fn index_path(root: &Path) -> PathBuf {
-    root.join(".codesearch/index.json")
+    root.join(".codesearch/index.bin")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn multilingual_index_query_and_incremental_removal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("lib.rs"),
+            "pub fn LookupEngine() { trigram_search(); }\n",
+        )?;
+        fs::write(
+            root.path().join("tool.py"),
+            "class LookupEngine:\n    pass\n",
+        )?;
+        fs::write(
+            root.path().join("main.go"),
+            "func LookupEngine() { trigramSearch() }\n",
+        )?;
+        fs::write(
+            root.path().join("app.ts"),
+            "export function LookupEngine() { trigramSearch(); }\n",
+        )?;
+        let mut idx = Index::empty();
+        assert_eq!(idx.update(root.path())?, 4);
+        assert_eq!(
+            idx.search(&parse_query("sym:LookupEngine lang:rust")?, 10)
+                .len(),
+            1
+        );
+        assert_eq!(
+            idx.search(&parse_query("trigram_search OR trigramSearch")?, 10)
+                .len(),
+            2
+        );
+        let path = index_path(root.path());
+        idx.save(&path)?;
+        let loaded = Index::load(&path)?;
+        assert_eq!(loaded.documents.len(), 4);
+        fs::remove_file(root.path().join("tool.py"))?;
+        assert_eq!(idx.update(root.path())?, 1);
+        assert_eq!(idx.documents.len(), 3);
+        Ok(())
+    }
+    #[test]
+    fn parser_handles_phrases_regex_and_negation() -> Result<()> {
+        let q = parse_query("\"alpha beta\" re:/gamma/ NOT delta")?;
+        assert_eq!(q.phrase.as_deref(), Some("alpha beta"));
+        assert_eq!(q.excluded, vec!["delta"]);
+        assert!(q.regex.unwrap().is_match("gamma"));
+        Ok(())
+    }
 }
