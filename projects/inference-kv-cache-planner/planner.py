@@ -36,6 +36,13 @@ class Request:
     tokens: int
     allocation: dict[str, int]
     target_blocks: int
+    next_growth: int
+    completion: int
+    admitted_at: int
+    block_tokens: int
+    generation: int = 0
+    latency_ms: float = 0.0
+    recompute_tokens: int = 0
 
 
 def validate(workload: dict[str, Any]) -> None:
@@ -107,66 +114,123 @@ def simulate(workload: dict[str, Any], strategy: str) -> dict[str, Any]:
     growth_ms = workload.get("growth_ms_per_token", 0.02)
     recompute_ms = workload.get("recompute_ms_per_token", 0.05)
     budget = workload["latency_budget_ms"]
-    for arrival in sorted(workload["trace"], key=lambda item: (item["at"], item["id"])):
-        for request_id in [rid for rid, req in active.items() if req.done <= arrival["at"]]:
-            _release(active.pop(request_id), pools)
-        model = workload["models"][arrival["model"]]
-        block_tokens = model["block_tokens"]
-        prompt = arrival["prompt_tokens"]
-        total_tokens = prompt + arrival["output_tokens"]
-        initial_blocks = math.ceil(prompt / block_tokens)
-        target_blocks = math.ceil(total_tokens / block_tokens)
-        allocation: dict[str, int] = {}
-        if strategy == "best_fit_priority":
-            while not any(pool.free >= initial_blocks for pool in pools):
-                victims = [r for r in active.values() if r.priority < arrival.get("priority", 0)]
-                if not victims:
-                    break
-                victim = min(victims, key=lambda r: (r.priority, r.arrival, r.id))
-                _release(active.pop(victim.id), pools)
-                recomputed += victim.tokens
-                preemptions += 1
-        if not _place(pools, allocation, initial_blocks, strategy):
-            free = sum(pool.free for pool in pools)
-            reason = "capacity" if free < initial_blocks else "fragmentation"
-            failures[reason] = failures.get(reason, 0) + 1
-            rejected += 1
-            continue
-        for pool in pools:
-            if "@pending" in pool.used:
-                pool.used[arrival["id"]] = pool.used.pop("@pending")
-        request = Request(arrival["id"], arrival["model"], block_tokens, arrival.get("priority", 0), arrival["at"], arrival["at"] + max(total_tokens, 1), prompt, allocation, target_blocks)
-        active[request.id] = request
-        admitted += 1
-        # Model output growth block by block. A failed growth preempts lower-priority
-        # requests under the priority policy, or records an explicit growth failure.
-        for _ in range(target_blocks - initial_blocks):
-            if not _place(pools, request.allocation, 1, strategy):
-                if strategy == "best_fit_priority":
-                    victims = sorted((r for r in active.values() if r.id != request.id and r.priority < request.priority), key=lambda r: (r.priority, r.arrival, r.id))
-                    if victims:
-                        victim = victims[0]
-                        _release(active.pop(victim.id), pools)
-                        recomputed += victim.tokens
-                        preemptions += 1
-                if not _place(pools, request.allocation, 1, strategy):
-                    free = sum(pool.free for pool in pools)
-                    reason = "capacity" if free == 0 else "fragmentation"
-                    growth_failures += 1
-                    break
-            for pool in pools:
-                pending = pool.used.pop("@pending", 0)
-                if pending:
-                    pool.used[request.id] = pool.used.get(request.id, 0) + pending
-        latency = total_tokens * growth_ms + prompt * recompute_ms
-        latency_total += latency
-        violations += latency > budget
+    arrivals = sorted(workload["trace"], key=lambda item: (item["at"], item["id"]))
+    arrival_index = 0
+    now = 0
+    completed: set[str] = set()
+    outcomes = 0
+
+    def evict_for(need: int, priority: int, at: float, exclude: str | None = None) -> bool:
+        nonlocal recomputed, preemptions, latency_total, violations, outcomes
+        while not any(pool.free >= need for pool in pools):
+            candidates = [r for r in active.values()
+                          if r.id != exclude and r.priority < priority]
+            if not candidates:
+                return False
+            victim = min(candidates, key=lambda r: (r.priority, r.arrival, r.id))
+            active.pop(victim.id)
+            _release(victim, pools)
+            elapsed_tokens = math.floor((at - victim.admitted_at) / growth_ms) if growth_ms else 0
+            lost_tokens = min(victim.blocks * victim.block_tokens, victim.tokens + elapsed_tokens)
+            recomputed += lost_tokens
+            preemptions += 1
+            latency = max(0, at - victim.admitted_at) + (victim.tokens + lost_tokens) * recompute_ms
+            latency_total += latency
+            violations += latency > budget
+            outcomes += 1
+        return True
+
+    def collect(now_at: float) -> None:
+        nonlocal latency_total, violations, peak, frag_total, samples, outcomes
+        for rid in [rid for rid, req in active.items() if req.completion <= now_at]:
+            req = active.pop(rid)
+            latency = max(0.0, req.completion - req.admitted_at) + req.tokens * recompute_ms + req.recompute_tokens * recompute_ms
+            req.latency_ms = latency
+            latency_total += latency
+            violations += latency > budget
+            completed.add(rid)
+            outcomes += 1
+            _release(req, pools)
         occupied = pinned + sum(pool.blocks - pool.pinned - pool.free for pool in pools)
         peak = max(peak, occupied)
         total_free = sum(pool.free for pool in pools)
         largest_pool = max((pool.free for pool in pools), default=0)
         frag_total += 0.0 if total_free == 0 else 1.0 - largest_pool / total_free
         samples += 1
+
+    while arrival_index < len(arrivals) or active:
+        next_arrival = arrivals[arrival_index]["at"] if arrival_index < len(arrivals) else math.inf
+        next_completion = min((r.completion for r in active.values()), default=math.inf)
+        next_growth = min((r.next_growth for r in active.values()
+                           if growth_ms > 0 and r.blocks < r.target_blocks and r.next_growth < r.completion), default=math.inf)
+        now = min(next_arrival, next_completion, next_growth)
+        if now == math.inf:
+            break
+        collect(now)
+
+        # Advance each live decode by one token block at its scheduled step.
+        for req in sorted(list(active.values()), key=lambda r: (-r.priority, r.arrival, r.id)):
+            if req.next_growth != now or req.blocks >= req.target_blocks or req.next_growth >= req.completion:
+                continue
+            if not _place(pools, req.allocation, 1, strategy):
+                if strategy == "best_fit_priority":
+                    evict_for(1, req.priority, now, req.id)
+                if not _place(pools, req.allocation, 1, strategy):
+                    growth_failures += 1
+                    # A request that cannot grow is evicted; its consumed work is
+                    # charged as recomputation if it is later restarted.
+                    active.pop(req.id, None)
+                    _release(req, pools)
+                    elapsed_tokens = math.floor((now - req.admitted_at) / growth_ms) if growth_ms else req.tokens
+                    lost_tokens = min(req.blocks * req.block_tokens, req.tokens + elapsed_tokens)
+                    recomputed += lost_tokens
+                    latency = max(0, now - req.admitted_at) + (req.tokens + lost_tokens) * recompute_ms
+                    latency_total += latency
+                    violations += latency > budget
+                    outcomes += 1
+                    continue
+            for pool in pools:
+                pending = pool.used.pop("@pending", 0)
+                if pending:
+                    pool.used[req.id] = pool.used.get(req.id, 0) + pending
+            req.blocks += 1
+            req.next_growth += req.block_tokens * growth_ms
+
+        # Process all arrivals at this timestamp after existing sequences grow.
+        while arrival_index < len(arrivals) and arrivals[arrival_index]["at"] == now:
+            arrival = arrivals[arrival_index]
+            arrival_index += 1
+            model = workload["models"][arrival["model"]]
+            block_tokens = model["block_tokens"]
+            prompt = arrival["prompt_tokens"]
+            initial_blocks = math.ceil(prompt / block_tokens)
+            target_blocks = math.ceil((prompt + arrival["output_tokens"]) / block_tokens)
+            allocation: dict[str, int] = {}
+            priority = arrival.get("priority", 0)
+            if strategy == "best_fit_priority":
+                evict_for(initial_blocks, priority, float(now))
+            if not _place(pools, allocation, initial_blocks, strategy):
+                free = sum(pool.free for pool in pools)
+                reason = "capacity" if free < initial_blocks else "fragmentation"
+                failures[reason] = failures.get(reason, 0) + 1
+                rejected += 1
+                continue
+            for pool in pools:
+                if "@pending" in pool.used:
+                    pool.used[arrival["id"]] = pool.used.pop("@pending")
+            # Decode one token per millisecond; block growth occurs at each block
+            # boundary, while completion uses the requested output length.
+            completion = arrival["at"] + arrival["output_tokens"] * growth_ms
+            next_growth = arrival["at"] + max(block_tokens - prompt % block_tokens, 1) * growth_ms
+            if arrival["output_tokens"] == 0:
+                completion = arrival["at"]
+            elif growth_ms == 0:
+                target_blocks = initial_blocks
+            request = Request(arrival["id"], arrival["model"], initial_blocks, priority, arrival["at"], completion, prompt, allocation, target_blocks,
+                              next_growth, completion, arrival["at"], block_tokens)
+            active[request.id] = request
+            admitted += 1
+    collect(now) if now != math.inf else None
     allocated = sum(sum(pool.used.values()) for pool in pools)
     return {
         "policy": strategy, "requests": len(workload["trace"]), "admitted": admitted,
@@ -176,7 +240,7 @@ def simulate(workload: dict[str, Any], strategy: str) -> dict[str, Any]:
         "peak_utilization": peak / capacity if capacity else 0.0,
         "mean_fragmentation": frag_total / samples if samples else 0.0,
         "recomputed_tokens": recomputed, "recomputation_ms": recomputed * recompute_ms,
-        "mean_latency_ms": latency_total / admitted if admitted else 0.0,
+        "mean_latency_ms": latency_total / outcomes if outcomes else 0.0,
         "latency_violations": violations,
     }
 

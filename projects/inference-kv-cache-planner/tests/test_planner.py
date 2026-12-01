@@ -39,6 +39,27 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result["failures"], {"capacity": 1})
         self.assertEqual(result["allocated_blocks"], 0)
 
+    def test_growth_pressure_preempts_and_charges_recomputation(self):
+        pressure = {
+            "pools": [{"id": "gpu", "blocks": 3}],
+            "models": {"m": {"block_tokens": 2}},
+            "latency_budget_ms": 1,
+            "growth_ms_per_token": 1,
+            "recompute_ms_per_token": 1,
+            "trace": [
+                {"at": 0, "id": "low", "model": "m", "prompt_tokens": 2,
+                 "output_tokens": 6, "priority": 1},
+                {"at": 1, "id": "high", "model": "m", "prompt_tokens": 2,
+                 "output_tokens": 4, "priority": 9},
+            ],
+        }
+        result = planner.simulate(pressure, "best_fit_priority")
+        self.assertEqual(result["preemptions"], 1)
+        self.assertGreater(result["recomputed_tokens"], 0)
+        self.assertEqual(result["recomputation_ms"], result["recomputed_tokens"])
+        self.assertGreaterEqual(result["latency_violations"], 1)
+        self.assertLessEqual(result["allocated_blocks"], result["capacity_blocks"])
+
 
 if __name__ == "__main__":
     unittest.main()
