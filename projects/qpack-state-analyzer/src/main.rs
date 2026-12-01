@@ -1,0 +1,3 @@
+use qpack_state_analyzer::{analyze,parse};
+use std::io::{self,BufRead,Write};
+fn main(){let stdin=io::stdin();let mut out=io::BufWriter::new(io::stdout().lock());for(i,line)in stdin.lock().lines().enumerate(){let line=match line{Ok(v)=>v,Err(e)=>{eprintln!("read error: {e}");std::process::exit(2)}};if line.trim().is_empty(){continue}let result=match parse(&line){Ok(j)=>analyze(&j).json(),Err(e)=>format!("{{\"version\":1,\"id\":null,\"diagnostics\":[{{\"event\":0,\"code\":\"malformed_json\",\"message\":{}}}]}}",qpack_state_analyzer::escape(&format!("line {}: {}",i+1,e)))};if writeln!(out,"{result}").is_err(){std::process::exit(2)}}}

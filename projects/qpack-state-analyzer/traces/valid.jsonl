@@ -1,0 +1,1 @@
+{"version":1,"id":"valid-transition","limits":{"max_capacity":256},"events":[{"op":"set_capacity","capacity":128},{"op":"insert","name":"x-a","value":"one"},{"op":"insert","name":"x-b","value":"two"},{"op":"header_block","stream":1,"required_insert_count":2,"refs":[{"kind":"absolute","index":1},{"kind":"relative","index":0}]},{"op":"insert_count_increment","increment":2}]}

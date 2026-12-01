@@ -1,0 +1,6 @@
+[package]
+name = "qpack-state-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded analyzer for QPACK dynamic-table state and references"
+license = "MIT"
