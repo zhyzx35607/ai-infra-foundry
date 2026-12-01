@@ -18,7 +18,7 @@ impl Drop for Gateway {
 async fn forwards_and_caches_real_http_upstream_response() {
     let upstream = StdListener::bind("127.0.0.1:0").unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
-    let mock = tokio::spawn(async move {
+    let hits = {
         use axum::{routing::post, Json, Router};
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -28,11 +28,9 @@ async fn forwards_and_caches_real_http_upstream_response() {
         let handler_hits = hits.clone();
         let app=Router::new().route("/v1/chat/completions",post(move |Json(_):Json<Value>|{handler_hits.fetch_add(1,Ordering::SeqCst);async{Json(json!({"id":"r1","model":"mock","choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}))}}));
         let listener = tokio::net::TcpListener::from_std(upstream).unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         hits
-    });
+    };
     let gateway = StdListener::bind("127.0.0.1:0").unwrap();
     let gateway_addr = gateway.local_addr().unwrap();
     drop(gateway);
@@ -68,6 +66,5 @@ async fn forwards_and_caches_real_http_upstream_response() {
         .await
         .unwrap();
     assert_eq!(cached["id"], "r1");
-    let hits = mock.await.unwrap();
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
