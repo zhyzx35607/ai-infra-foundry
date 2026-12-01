@@ -1,0 +1,12 @@
+{"type":"submit","request":{"id":"alpha","prompt_tokens":8,"max_new_tokens":5,"priority":2,"deadline":24}}
+{"type":"submit","request":{"id":"beta","prompt_tokens":12,"max_new_tokens":4,"priority":1,"deadline":18}}
+{"type":"submit","request":{"id":"gamma","prompt_tokens":6,"max_new_tokens":6,"priority":0,"deadline":30}}
+{"type":"tick"}
+{"type":"submit","request":{"id":"delta","prompt_tokens":10,"max_new_tokens":3,"priority":3,"deadline":22}}
+{"type":"tick"}
+{"type":"cancel","id":"gamma"}
+{"type":"submit","request":{"id":"epsilon","prompt_tokens":5,"max_new_tokens":4,"priority":1,"deadline":28}}
+{"type":"tick"}
+{"type":"tick"}
+{"type":"tick"}
+{"type":"tick"}
