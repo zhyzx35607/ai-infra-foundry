@@ -1,0 +1,20 @@
+{
+  "seed": 162,
+  "pools": [
+    { "id": "gpu-a", "blocks": 48, "pinned_blocks": 4 },
+    { "id": "gpu-b", "blocks": 32, "pinned_blocks": 2 }
+  ],
+  "models": { "small": { "block_tokens": 8 }, "large": { "block_tokens": 16 } },
+  "latency_budget_ms": 40.0,
+  "growth_ms_per_token": 0.025,
+  "recompute_ms_per_token": 0.08,
+  "trace": [
+    { "at": 0, "id": "req-1", "model": "small", "prompt_tokens": 32, "output_tokens": 96, "priority": 1 },
+    { "at": 2, "id": "req-2", "model": "large", "prompt_tokens": 64, "output_tokens": 128, "priority": 2 },
+    { "at": 4, "id": "req-3", "model": "small", "prompt_tokens": 48, "output_tokens": 80, "priority": 3 },
+    { "at": 6, "id": "req-4", "model": "large", "prompt_tokens": 32, "output_tokens": 96, "priority": 8 },
+    { "at": 8, "id": "req-5", "model": "small", "prompt_tokens": 24, "output_tokens": 64, "priority": 4 },
+    { "at": 10, "id": "req-6", "model": "large", "prompt_tokens": 80, "output_tokens": 112, "priority": 9 },
+    { "at": 12, "id": "req-7", "model": "small", "prompt_tokens": 40, "output_tokens": 120, "priority": 5 }
+  ]
+}
