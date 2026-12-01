@@ -1,0 +1,20 @@
+[package]
+name = "wasm-fuel-meter"
+version = "0.1.0"
+edition = "2021"
+description = "Static fuel and resource risk analysis for WebAssembly binaries"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "wasm-fuel-meter"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
