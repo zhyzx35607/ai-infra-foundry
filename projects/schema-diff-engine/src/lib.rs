@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Schema {
@@ -92,7 +92,7 @@ fn resolve_value(
     }
 }
 
-fn resolve_pointer(root: &Value, reference: &str) -> Option<&Value> {
+fn resolve_pointer<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     if reference == "#" {
         return Some(root);
     }
@@ -263,11 +263,7 @@ fn compare_node(
                 } else {
                     Severity::Safe
                 },
-                if required {
-                    Direction::Backward
-                } else {
-                    Direction::Backward
-                },
+                Direction::Backward,
                 if required {
                     "required field added"
                 } else {
@@ -379,17 +375,17 @@ fn compare_enum(
 }
 
 fn compare_bounds(old: &Value, new: &Value, path: &str, changes: &mut Vec<Change>) {
-    for (key, tightened) in [
-        ("minimum", |a: f64, b: f64| b > a),
-        ("exclusiveMinimum", |a: f64, b: f64| b > a),
-        ("maximum", |a: f64, b: f64| b < a),
-        ("exclusiveMaximum", |a: f64, b: f64| b < a),
+    for (key, is_minimum) in [
+        ("minimum", true),
+        ("exclusiveMinimum", true),
+        ("maximum", false),
+        ("exclusiveMaximum", false),
     ] {
         if let (Some(a), Some(b)) = (
             old.get(key).and_then(Value::as_f64),
             new.get(key).and_then(Value::as_f64),
         ) {
-            if tightened(a, b) {
+            if (is_minimum && b > a) || (!is_minimum && b < a) {
                 emit(
                     changes,
                     path,
