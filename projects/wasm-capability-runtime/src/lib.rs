@@ -108,7 +108,12 @@ pub fn invoke(
         });
     }
     for (key, value) in &manifest.environment {
-        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+        if key.is_empty()
+            || key.contains('=')
+            || key.contains('\0')
+            || value.contains('\0')
+            || key.starts_with("WASI_")
+        {
             return Err(Failure::InvalidInput {
                 message: format!("invalid environment variable name: {key:?}"),
             });
@@ -134,10 +139,13 @@ pub fn invoke(
                 ),
             });
         }
-        let metadata =
-            std::fs::metadata(&grant.host_path).map_err(|e| Failure::CapabilityDenied {
+        let host_path =
+            std::fs::canonicalize(&grant.host_path).map_err(|e| Failure::CapabilityDenied {
                 capability: format!("filesystem:{} ({e})", grant.host_path.display()),
             })?;
+        let metadata = std::fs::metadata(&host_path).map_err(|e| Failure::CapabilityDenied {
+            capability: format!("filesystem:{} ({e})", grant.host_path.display()),
+        })?;
         if !metadata.is_dir() {
             return Err(Failure::CapabilityDenied {
                 capability: format!(
@@ -164,7 +172,7 @@ pub fn invoke(
         })?;
         wasi.preopened_dir(
             dir,
-            &grant.host_path,
+            &host_path,
             &grant.guest_path,
             if grant.writable {
                 wasmtime_wasi::DirPerms::all()
