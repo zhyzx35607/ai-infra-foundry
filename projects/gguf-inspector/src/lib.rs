@@ -12,6 +12,9 @@ pub struct Limits {
     pub max_metadata_entries: u64,
     pub max_nesting: usize,
     pub max_tensors: u64,
+    pub max_string_bytes: u64,
+    pub max_dimensions: u32,
+    pub max_array_items: u64,
 }
 
 impl Default for Limits {
@@ -21,6 +24,9 @@ impl Default for Limits {
             max_metadata_entries: MAX_METADATA_ENTRIES,
             max_nesting: 32,
             max_tensors: MAX_ARRAY_ITEMS,
+            max_string_bytes: MAX_STRING,
+            max_dimensions: 4,
+            max_array_items: MAX_ARRAY_ITEMS,
         }
     }
 }
@@ -106,20 +112,22 @@ impl<R: Read + Seek> Reader<R> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self, max_string_bytes: u64) -> Result<String> {
+        let length_offset = self.pos;
         let n = self.u64()?;
-        if n > MAX_STRING {
+        if n > max_string_bytes {
             return Err(Error::Invalid(format!(
-                "string length {n} exceeds limit {MAX_STRING}"
+                "string length {n} at byte {length_offset} exceeds limit {max_string_bytes}"
             )));
         }
         String::from_utf8(self.bytes(n as usize)?)
             .map_err(|_| Error::Invalid("invalid UTF-8 string".into()))
     }
-    fn value(&mut self, ty: u32, depth: usize, max_nesting: usize) -> Result<serde_json::Value> {
-        if depth > max_nesting {
+    fn value(&mut self, ty: u32, depth: usize, limits: &Limits) -> Result<serde_json::Value> {
+        if depth > limits.max_nesting {
             return Err(Error::Invalid(format!(
-                "metadata array nesting exceeds {max_nesting}"
+                "metadata array nesting exceeds {} at byte {}",
+                limits.max_nesting, self.pos
             )));
         }
         macro_rules! num {
@@ -146,7 +154,7 @@ impl<R: Read + Seek> Reader<R> {
                 1 => true.into(),
                 _ => return Err(Error::Invalid("boolean metadata must be 0 or 1".into())),
             },
-            8 => self.string()?.into(),
+            8 => self.string(limits.max_string_bytes)?.into(),
             9 => {
                 let elem = self.u32()?;
                 if elem == 9 || elem > 12 {
@@ -163,17 +171,18 @@ impl<R: Read + Seek> Reader<R> {
                     10..=12 => 8,
                     _ => unreachable!(),
                 };
-                if n > MAX_ARRAY_ITEMS
+                if n > limits.max_array_items
                     || n.checked_mul(minimum_element_size)
                         .is_none_or(|bytes| bytes > self.len.saturating_sub(self.pos))
                 {
                     return Err(Error::Invalid(format!(
-                        "array length {n} exceeds file bounds or limit {MAX_ARRAY_ITEMS}"
+                        "array length {n} at byte {} exceeds file bounds or limit {}",
+                        self.pos, limits.max_array_items
                     )));
                 }
                 let mut a = Vec::with_capacity(n.min(1_000_000) as usize);
                 for _ in 0..n {
-                    a.push(self.value(elem, depth + 1, max_nesting)?);
+                    a.push(self.value(elem, depth + 1, limits)?);
                 }
                 a.into()
             }
@@ -318,12 +327,12 @@ pub fn inspect_with_limits<R: Read + Seek>(source: R, limits: &Limits) -> Result
     let mut alignment = 32u32;
     let mut architecture = None;
     for _ in 0..metadata_count {
-        let key = r.string()?;
+        let key = r.string(limits.max_string_bytes)?;
         if !keys.insert(key.clone()) {
             return Err(Error::Invalid(format!("duplicate metadata key {key:?}")));
         }
         let ty = r.u32()?;
-        let value = r.value(ty, 0, limits.max_nesting)?;
+        let value = r.value(ty, 0, limits)?;
         if key == "general.alignment" {
             let a = value.as_u64().ok_or_else(|| {
                 Error::Invalid("general.alignment must be an unsigned integer".into())
@@ -347,14 +356,16 @@ pub fn inspect_with_limits<R: Read + Seek>(source: R, limits: &Limits) -> Result
     let mut tensors = Vec::with_capacity(tensor_count.min(100_000) as usize);
     let mut names = HashSet::new();
     for _ in 0..tensor_count {
-        let name = r.string()?;
+        let name = r.string(limits.max_string_bytes)?;
         if !names.insert(name.clone()) {
             return Err(Error::Invalid(format!("duplicate tensor name {name:?}")));
         }
         let ndim = r.u32()?;
-        if !(1..=4).contains(&ndim) {
+        if ndim == 0 || ndim > limits.max_dimensions || ndim > 4 {
             return Err(Error::Invalid(format!(
-                "tensor {name:?} has invalid dimension count {ndim}"
+                "tensor {name:?} has invalid dimension count {ndim} at byte {} (limit {})",
+                r.pos - 4,
+                limits.max_dimensions.min(4)
             )));
         }
         let mut dims = Vec::with_capacity(ndim as usize);
@@ -363,12 +374,16 @@ pub fn inspect_with_limits<R: Read + Seek>(source: R, limits: &Limits) -> Result
             let d = r.u64()?;
             if d == 0 {
                 return Err(Error::Invalid(format!(
-                    "tensor {name:?} has zero dimension"
+                    "tensor {name:?} has zero dimension at byte {}",
+                    r.pos - 8
                 )));
             }
-            elements = elements
-                .checked_mul(d)
-                .ok_or_else(|| Error::Invalid(format!("tensor {name:?} element count overflow")))?;
+            elements = elements.checked_mul(d).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "tensor {name:?} element count overflow at byte {}",
+                    r.pos - 8
+                ))
+            })?;
             dims.push(d);
         }
         let ty = r.u32()?;

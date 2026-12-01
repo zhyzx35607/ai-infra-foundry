@@ -31,6 +31,12 @@ fn run() -> Result<(), String> {
             "--max-metadata-entries" => limits.max_metadata_entries = number(&mut args, &arg)?,
             "--max-nesting" => limits.max_nesting = number(&mut args, &arg)? as usize,
             "--max-tensors" => limits.max_tensors = number(&mut args, &arg)?,
+            "--max-string-bytes" => limits.max_string_bytes = number(&mut args, &arg)?,
+            "--max-dimensions" => {
+                limits.max_dimensions = u32::try_from(number(&mut args, &arg)?)
+                    .map_err(|_| format!("invalid number for {arg}"))?
+            }
+            "--max-array-items" => limits.max_array_items = number(&mut args, &arg)?,
             _ => return Err(format!("unknown option {arg:?}\n{}", usage())),
         }
     }
@@ -88,5 +94,5 @@ fn number(args: &mut impl Iterator<Item = String>, option: &str) -> Result<u64, 
 }
 
 fn usage() -> String {
-    "usage: gguf-inspector <inspect|verify> <file.gguf> [--json] [--max-file-size N] [--max-metadata-entries N] [--max-nesting N] [--max-tensors N]".into()
+    "usage: gguf-inspector <inspect|verify> <file.gguf> [--json] [--max-file-size N] [--max-metadata-entries N] [--max-nesting N] [--max-tensors N] [--max-string-bytes N] [--max-dimensions N] [--max-array-items N]".into()
 }

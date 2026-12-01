@@ -190,6 +190,38 @@ fn configurable_limits_reject_oversized_file_and_counts() {
 }
 
 #[test]
+fn configurable_string_and_dimension_limits_include_offsets() {
+    let bytes = fixture(0);
+    let limits = Limits {
+        max_string_bytes: 3,
+        ..Limits::default()
+    };
+    let error = inspect_with_limits(Cursor::new(bytes), &limits)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("string length"));
+    assert!(error.contains("byte"));
+
+    let mut bytes = fixture(0);
+    // The tensor descriptor's dimension count follows the tensor name.
+    let name_start = bytes
+        .windows(9)
+        .rposition(|w| w == [1, 0, 0, 0, 0, 0, 0, 0, b'x'])
+        .unwrap();
+    let ndim_position = name_start + 9;
+    bytes[ndim_position..ndim_position + 4].copy_from_slice(&2u32.to_le_bytes());
+    let limits = Limits {
+        max_dimensions: 1,
+        ..Limits::default()
+    };
+    let error = inspect_with_limits(Cursor::new(bytes), &limits)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("dimension count"));
+    assert!(error.contains("byte"));
+}
+
+#[test]
 fn inspects_sparse_file_without_reading_tensor_payload() {
     use std::fs::{remove_file, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
