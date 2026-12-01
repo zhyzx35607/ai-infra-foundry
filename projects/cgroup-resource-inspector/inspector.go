@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxFileSize = 1 << 20
@@ -322,4 +323,29 @@ func Discover(root, procCgroup string) (Snapshot, error) {
 	leaf.CPU.EffectiveCores = quota
 	leaf.Memory.Max = mem
 	return Snapshot{Version: 1, Cgroup: cg, Scopes: scopes}, nil
+}
+
+// Sample takes two snapshots separated by interval and adds the leaf CPU
+// throttling counter delta when both readings are available.
+func Sample(root, procCgroup string, interval time.Duration) (Snapshot, error) {
+	before, err := Discover(root, procCgroup)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if interval > 0 {
+		time.Sleep(interval)
+	}
+	after, err := Discover(root, procCgroup)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if len(before.Scopes) != 0 && len(after.Scopes) != 0 {
+		b := before.Scopes[len(before.Scopes)-1].CPU.ThrottledUsec
+		a := after.Scopes[len(after.Scopes)-1].CPU.ThrottledUsec
+		if b != nil && a != nil && *a >= *b {
+			delta := *a - *b
+			after.Scopes[len(after.Scopes)-1].CPU.ThrottlingDeltaUsec = &delta
+		}
+	}
+	return after, nil
 }
