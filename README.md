@@ -1,2 +1,9 @@
-# ai-infra-foundry
-From-scratch hardcore Rust, Go, and Python implementations of modern AI infrastructure: LLM gateway, code search, mini-vLLM, MCP sandbox, CLI coding agent, and DeepResearch.
+# AI Infrastructure Foundry
+
+Production-oriented implementations of core AI infrastructure systems in Rust, Go, and Python.
+
+## Projects
+
+| Project | Description | Language |
+| --- | --- | --- |
+| [Astra Gateway](projects/astra-gateway/) | Async OpenAI and Anthropic-compatible LLM proxy with retries, weighted upstream selection, caching, rate limits, circuit breaking, and usage accounting. | Rust |
