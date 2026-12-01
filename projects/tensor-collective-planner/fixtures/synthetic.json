@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "topology": {
+    "devices": [
+      {
+        "id": "gpu0"
+      },
+      {
+        "id": "gpu1"
+      },
+      {
+        "id": "gpu2"
+      },
+      {
+        "id": "gpu3"
+      },
+      {
+        "id": "isolated"
+      }
+    ],
+    "links": [
+      {
+        "from": "gpu0",
+        "to": "gpu1",
+        "bandwidth_bytes_per_sec": 200000000000.0,
+        "latency_us": 2.0
+      },
+      {
+        "from": "gpu1",
+        "to": "gpu0",
+        "bandwidth_bytes_per_sec": 200000000000.0,
+        "latency_us": 2.0
+      },
+      {
+        "from": "gpu2",
+        "to": "gpu3",
+        "bandwidth_bytes_per_sec": 200000000000.0,
+        "latency_us": 2.0
+      },
+      {
+        "from": "gpu3",
+        "to": "gpu2",
+        "bandwidth_bytes_per_sec": 200000000000.0,
+        "latency_us": 2.0
+      },
+      {
+        "from": "gpu1",
+        "to": "gpu2",
+        "bandwidth_bytes_per_sec": 25000000000.0,
+        "latency_us": 15.0
+      },
+      {
+        "from": "gpu2",
+        "to": "gpu1",
+        "bandwidth_bytes_per_sec": 25000000000.0,
+        "latency_us": 15.0
+      }
+    ]
+  },
+  "operations": [
+    {
+      "id": "small_all_reduce",
+      "kind": "all_reduce",
+      "tensor_bytes": 4096,
+      "participants": [
+        "gpu0",
+        "gpu1",
+        "gpu2",
+        "gpu3"
+      ]
+    },
+    {
+      "id": "large_all_reduce",
+      "kind": "all_reduce",
+      "tensor_bytes": 67108864,
+      "participants": [
+        "gpu0",
+        "gpu1",
+        "gpu2",
+        "gpu3"
+      ]
+    },
+    {
+      "id": "parameter_all_gather",
+      "kind": "all_gather",
+      "tensor_bytes": 16777216,
+      "participants": [
+        "gpu0",
+        "gpu1",
+        "gpu2",
+        "gpu3"
+      ]
+    },
+    {
+      "id": "gradient_reduce_scatter",
+      "kind": "reduce_scatter",
+      "tensor_bytes": 16777216,
+      "participants": [
+        "gpu0",
+        "gpu1",
+        "gpu2",
+        "gpu3"
+      ]
+    },
+    {
+      "id": "disconnected_all_reduce",
+      "kind": "all_reduce",
+      "tensor_bytes": 1048576,
+      "participants": [
+        "gpu0",
+        "gpu1",
+        "isolated"
+      ]
+    }
+  ]
+}
