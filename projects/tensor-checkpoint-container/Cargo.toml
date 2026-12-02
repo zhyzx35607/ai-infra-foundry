@@ -1,0 +1,14 @@
+[package]
+name = "tensor-checkpoint-container"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded streaming tensor checkpoint container"
+license = "Apache-2.0"
+
+[lib]
+name = "tensor_checkpoint_container"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tensor-checkpoint"
+path = "src/main.rs"
