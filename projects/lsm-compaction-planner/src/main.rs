@@ -2,7 +2,7 @@ use lsm_compaction_planner::{plan, synthetic, Config, Metadata, Policy};
 use std::{env, fs, process};
 
 fn usage() -> ! {
-    eprintln!("usage: lsm-compaction-planner benchmark <seed> <segments> | plan <metadata.json> <config.json> <policy>");
+    eprintln!("usage: lsm-compaction-planner benchmark|compare <seed> <segments> | plan <metadata.json> <config.json> <policy>");
     process::exit(2);
 }
 fn parse_policy(value: &str) -> Policy {
@@ -22,9 +22,13 @@ fn emit<T: serde::Serialize>(value: &T) {
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("benchmark") if args.len() == 4 => {
+        Some("benchmark" | "compare") if args.len() == 4 => {
             let seed = args[2].parse().unwrap_or_else(|_| usage());
             let count = args[3].parse().unwrap_or_else(|_| usage());
+            if count > 10_000 {
+                eprintln!("segments must be at most 10000");
+                process::exit(2);
+            }
             let metadata = synthetic(seed, count);
             let config = Config {
                 byte_budget: 500_000,
@@ -35,7 +39,7 @@ fn main() {
                 level_capacities: Default::default(),
             };
             let mut results = Vec::new();
-            for policy in [Policy::Leveled, Policy::TombstoneFirst] {
+            for policy in [Policy::Leveled, Policy::SizeTiered, Policy::TombstoneFirst] {
                 results
                     .push(plan(&metadata, &config, policy).expect("generated metadata is valid"));
             }

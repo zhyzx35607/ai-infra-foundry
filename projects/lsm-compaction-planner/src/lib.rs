@@ -115,6 +115,7 @@ pub struct Decision {
     pub input_bytes: u64,
     pub overlap_bytes: u64,
     pub estimated_read_bytes: u64,
+    pub estimated_written_bytes: u64,
     pub temporary_space_bytes: u64,
     pub score: u128,
     pub predicted_read_amplification_delta: f64,
@@ -134,6 +135,8 @@ pub struct Plan {
     pub space_amplification: f64,
     pub temporary_space_bytes: u64,
     pub estimated_read_bytes: u64,
+    pub estimated_written_bytes: u64,
+    pub resulting_levels: Vec<Level>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,14 +176,15 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
     if config.tombstone_reclaim_percent > 100 {
         return Err("tombstone_reclaim_percent must be at most 100".into());
     }
-    let by_level: BTreeMap<u32, &Level> = metadata.levels.iter().map(|l| (l.number, l)).collect();
+    let mut layout = metadata.clone();
+    layout.levels.sort_by_key(|l| l.number);
     let mut candidates = Vec::new();
-    for level in &metadata.levels {
+    for level in &layout.levels {
         if level.segments.is_empty() {
             continue;
         }
         let target_num = level.number.checked_add(1).ok_or("level number overflow")?;
-        let target = by_level.get(&target_num).copied();
+        let target = layout.levels.iter().find(|l| l.number == target_num);
         let mut ordered = level.segments.clone();
         ordered.sort_by(|a, b| (a.min_key, a.max_key, &a.id).cmp(&(b.min_key, b.max_key, &b.id)));
         let batch_size = if policy == Policy::SizeTiered {
@@ -212,12 +216,9 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             if bytes > config.byte_budget {
                 continue;
             }
-            let overlap_bytes: u64 = overlap.iter().map(|s| s.bytes).sum();
-            let target_bytes: u64 = target
-                .into_iter()
-                .flat_map(|l| &l.segments)
-                .map(|s| s.bytes)
-                .sum();
+            let overlap_bytes = sum_bytes(overlap.iter()).ok_or("overlap byte count overflow")?;
+            let target_bytes = sum_bytes(target.into_iter().flat_map(|l| l.segments.iter()))
+                .ok_or("target byte count overflow")?;
             if config
                 .level_capacities
                 .get(&target_num)
@@ -230,7 +231,6 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             {
                 continue;
             }
-            let overlap_bytes = sum_bytes(overlap.iter()).ok_or("overlap byte count overflow")?;
             let tombstones = inputs
                 .iter()
                 .try_fold(0u64, |sum, s| sum.checked_add(s.tombstone_bytes))
@@ -271,9 +271,50 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
     let mut used = BTreeSet::new();
     let mut decisions = Vec::new();
     let mut bytes_scheduled = 0u64;
-    for candidate in candidates {
+    for mut candidate in candidates {
         if decisions.len() >= config.max_concurrent {
             break;
+        }
+        let source_segments = layout
+            .levels
+            .iter()
+            .find(|l| l.number == candidate.source)
+            .map(|l| {
+                l.segments
+                    .iter()
+                    .filter(|s| candidate.inputs.iter().any(|i| i.id == s.id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if source_segments.is_empty() {
+            continue;
+        }
+        let range_min = source_segments.iter().map(|s| s.min_key).min().unwrap();
+        let range_max = source_segments.iter().map(|s| s.max_key).max().unwrap();
+        let overlaps = layout
+            .levels
+            .iter()
+            .find(|l| l.number == candidate.target)
+            .into_iter()
+            .flat_map(|l| l.segments.iter())
+            .filter(|s| range_min <= s.max_key && s.min_key <= range_max)
+            .cloned()
+            .collect::<Vec<_>>();
+        candidate.overlap_bytes =
+            sum_bytes(overlaps.iter()).ok_or("overlap byte count overflow")?;
+        candidate.tombstones = source_segments
+            .iter()
+            .chain(overlaps.iter())
+            .try_fold(0u64, |sum, s| sum.checked_add(s.tombstone_bytes))
+            .ok_or("tombstone count overflow")?;
+        candidate.bytes = sum_bytes(source_segments.iter().chain(overlaps.iter()))
+            .ok_or("candidate byte count overflow")?;
+        candidate.overlap = overlaps;
+        candidate.inputs = source_segments;
+        candidate.inputs.extend(candidate.overlap.iter().cloned());
+        if candidate.bytes > config.byte_budget {
+            continue;
         }
         if candidate.inputs.iter().any(|s| used.contains(&s.id)) {
             continue;
@@ -281,6 +322,35 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         if bytes_scheduled
             .checked_add(candidate.bytes)
             .is_none_or(|total| total > config.byte_budget)
+        {
+            continue;
+        }
+        let current_target_bytes = sum_bytes(
+            layout
+                .levels
+                .iter()
+                .find(|l| l.number == candidate.target)
+                .into_iter()
+                .flat_map(|l| l.segments.iter()),
+        )
+        .ok_or("target byte count overflow")?;
+        let target_after = current_target_bytes
+            .checked_sub(candidate.overlap_bytes)
+            .and_then(|n| {
+                n.checked_add(
+                    candidate.bytes.saturating_sub(
+                        candidate
+                            .tombstones
+                            .saturating_mul(config.tombstone_reclaim_percent as u64)
+                            / 100,
+                    ),
+                )
+            })
+            .ok_or("target capacity accounting overflow")?;
+        if config
+            .level_capacities
+            .get(&candidate.target)
+            .is_some_and(|limit| target_after > *limit)
         {
             continue;
         }
@@ -297,14 +367,86 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         } else {
             1.0 / (candidate.overlap.len() as f64 + 1.0)
         };
-        let source_bytes: u64 = candidate
-            .inputs
-            .iter()
-            .filter(|s| s.id.starts_with(&format!("l{}-", candidate.source)))
-            .map(|s| s.bytes)
-            .sum();
-        let write_amp = candidate.bytes as f64 / source_bytes.max(1) as f64;
+        let source_bytes = sum_bytes(candidate.inputs.iter().filter(|s| {
+            layout
+                .levels
+                .iter()
+                .find(|l| l.number == candidate.source)
+                .is_some_and(|l| l.segments.iter().any(|current| current.id == s.id))
+        }))
+        .ok_or("source byte count overflow")?;
         let estimated_read_bytes = candidate.bytes;
+        let estimated_written_bytes = candidate.bytes.saturating_sub(reclaimed);
+        let write_amp = estimated_written_bytes as f64 / source_bytes.max(1) as f64;
+        // Apply each selected operation to the simulated layout, assigning a stable id.
+        for level in &mut layout.levels {
+            if level.number == candidate.source || level.number == candidate.target {
+                level
+                    .segments
+                    .retain(|s| !candidate.inputs.iter().any(|i| i.id == s.id));
+            }
+        }
+        let mut min_key = u64::MAX;
+        let mut max_key = 0;
+        for s in &candidate.inputs {
+            min_key = min_key.min(s.min_key);
+            max_key = max_key.max(s.max_key);
+        }
+        let mut output_id = format!(
+            "compact-{}-{}-{:04}",
+            candidate.source,
+            candidate.target,
+            decisions.len()
+        );
+        let mut suffix = 0usize;
+        while layout
+            .levels
+            .iter()
+            .flat_map(|level| &level.segments)
+            .any(|segment| segment.id == output_id)
+        {
+            suffix += 1;
+            output_id = format!(
+                "compact-{}-{}-{:04}-{}",
+                candidate.source,
+                candidate.target,
+                decisions.len(),
+                suffix
+            );
+        }
+        let output = if estimated_written_bytes == 0 {
+            None
+        } else {
+            Some(Segment {
+                id: output_id,
+                min_key,
+                max_key,
+                bytes: estimated_written_bytes,
+                tombstone_bytes: candidate.tombstones.saturating_sub(reclaimed),
+                age: 0,
+            })
+        };
+        if !layout.levels.iter().any(|l| l.number == candidate.target) {
+            layout.levels.push(Level {
+                number: candidate.target,
+                segments: Vec::new(),
+            });
+            layout.levels.sort_by_key(|l| l.number);
+        }
+        if let Some(output) = output {
+            layout
+                .levels
+                .iter_mut()
+                .find(|l| l.number == candidate.target)
+                .unwrap()
+                .segments
+                .push(output);
+        }
+        for level in &mut layout.levels {
+            level
+                .segments
+                .sort_by(|a, b| (a.min_key, a.max_key, &a.id).cmp(&(b.min_key, b.max_key, &b.id)));
+        }
         let mut ids: Vec<_> = candidate.inputs.iter().map(|s| s.id.clone()).collect();
         ids.sort();
         let explanation = format!("policy {:?} score {}; {} overlapping target bytes, {} tombstone bytes, starvation age {} capped at {}", policy, candidate.score, candidate.overlap_bytes, candidate.tombstones, candidate.inputs[0].age, config.starvation_limit);
@@ -315,7 +457,8 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             input_bytes: candidate.bytes,
             overlap_bytes: candidate.overlap_bytes,
             estimated_read_bytes,
-            temporary_space_bytes: candidate.bytes,
+            estimated_written_bytes,
+            temporary_space_bytes: estimated_written_bytes,
             score: candidate.score,
             predicted_read_amplification_delta: read_delta,
             predicted_write_amplification: write_amp,
@@ -323,29 +466,53 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             explanation,
         });
     }
-    let n = decisions.len().max(1) as f64;
     let read_amplification_delta = decisions
         .iter()
         .map(|d| d.predicted_read_amplification_delta)
         .sum();
-    let write_amplification = decisions
+    let reclaimed_bytes = decisions
         .iter()
-        .map(|d| d.predicted_write_amplification)
-        .sum::<f64>()
-        / n;
-    let reclaimed_bytes = decisions.iter().map(|d| d.reclaimed_bytes).sum();
-    let estimated_read_bytes = decisions.iter().map(|d| d.estimated_read_bytes).sum();
+        .try_fold(0u64, |s, d| s.checked_add(d.reclaimed_bytes))
+        .ok_or("reclaimed byte count overflow")?;
+    let estimated_read_bytes = decisions
+        .iter()
+        .try_fold(0u64, |s, d| s.checked_add(d.estimated_read_bytes))
+        .ok_or("read byte count overflow")?;
+    let estimated_written_bytes = decisions
+        .iter()
+        .try_fold(0u64, |s, d| s.checked_add(d.estimated_written_bytes))
+        .ok_or("written byte count overflow")?;
+    let original_source_bytes = decisions
+        .iter()
+        .try_fold(0u64, |sum, d| {
+            let source = metadata
+                .levels
+                .iter()
+                .find(|l| l.number == d.source_level)?;
+            let bytes = source
+                .segments
+                .iter()
+                .filter(|s| d.input_segments.contains(&s.id))
+                .try_fold(0u64, |a, s| a.checked_add(s.bytes))?;
+            sum.checked_add(bytes)
+        })
+        .ok_or("source byte count overflow")?;
+    let write_amplification = if original_source_bytes == 0 {
+        0.0
+    } else {
+        estimated_written_bytes as f64 / original_source_bytes as f64
+    };
     let temporary_space_bytes = decisions
         .iter()
         .map(|d| d.temporary_space_bytes)
         .max()
         .unwrap_or(0);
-    let live_bytes: u64 = metadata
+    let live_bytes = metadata
         .levels
         .iter()
-        .flat_map(|l| &l.segments)
-        .map(|s| s.bytes)
-        .sum();
+        .flat_map(|l| l.segments.iter())
+        .try_fold(0u64, |sum, s| sum.checked_add(s.bytes))
+        .ok_or("live byte count overflow")?;
     Ok(Plan {
         policy,
         decisions,
@@ -357,6 +524,8 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             / live_bytes.saturating_sub(reclaimed_bytes).max(1) as f64,
         temporary_space_bytes,
         estimated_read_bytes,
+        estimated_written_bytes,
+        resulting_levels: layout.levels,
     })
 }
 
@@ -377,7 +546,7 @@ pub fn synthetic(seed: u64, segment_count: usize) -> Metadata {
         l0.push(Segment {
             id: format!("l0-{i:04}"),
             min_key: start,
-            max_key: start + 149,
+            max_key: start.saturating_add(149),
             bytes,
             tombstone_bytes,
             age: next() % 100,
@@ -388,7 +557,7 @@ pub fn synthetic(seed: u64, segment_count: usize) -> Metadata {
         l1.push(Segment {
             id: format!("l1-{i:04}"),
             min_key: target_start,
-            max_key: target_start + 199,
+            max_key: target_start.saturating_add(199),
             bytes: target_bytes,
             tombstone_bytes: target_tombstones,
             age: next() % 100,
@@ -487,5 +656,60 @@ mod tests {
             serde_json::to_string(&b).unwrap()
         );
         assert!(a.decisions[0].score < u128::MAX);
+    }
+
+    #[test]
+    fn seeded_scenarios_reconcile_amplification_and_layout() {
+        for seed in [1, 42, 9_999] {
+            let workload = synthetic(seed, 24);
+            workload.validate().unwrap();
+            for policy in [Policy::Leveled, Policy::SizeTiered, Policy::TombstoneFirst] {
+                let p = plan(&workload, &config(500_000), policy).unwrap();
+                let again = plan(&workload, &config(500_000), policy).unwrap();
+                assert_eq!(p, again);
+                assert!(p.temporary_space_bytes <= p.bytes_scheduled);
+                assert_eq!(
+                    p.estimated_read_bytes,
+                    p.decisions
+                        .iter()
+                        .map(|d| d.estimated_read_bytes)
+                        .sum::<u64>()
+                );
+                assert_eq!(
+                    p.estimated_written_bytes,
+                    p.decisions
+                        .iter()
+                        .map(|d| d.estimated_written_bytes)
+                        .sum::<u64>()
+                );
+                let source_bytes: u64 = p
+                    .decisions
+                    .iter()
+                    .map(|d| {
+                        workload
+                            .levels
+                            .iter()
+                            .find(|l| l.number == d.source_level)
+                            .unwrap()
+                            .segments
+                            .iter()
+                            .filter(|s| d.input_segments.contains(&s.id))
+                            .map(|s| s.bytes)
+                            .sum::<u64>()
+                    })
+                    .sum();
+                let expected = if source_bytes == 0 {
+                    0.0
+                } else {
+                    p.estimated_written_bytes as f64 / source_bytes as f64
+                };
+                assert!((p.write_amplification - expected).abs() < f64::EPSILON);
+                assert!(p
+                    .resulting_levels
+                    .iter()
+                    .flat_map(|l| &l.segments)
+                    .all(|s| s.bytes > 0 && s.tombstone_bytes <= s.bytes));
+            }
+        }
     }
 }
