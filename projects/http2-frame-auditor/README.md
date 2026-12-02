@@ -1,14 +1,5 @@
-# HTTP/2 Frame Auditor
+# HTTP/2 frame auditor
 
-A dependency-light offline auditor for HTTP/2 frame byte streams. It incrementally decodes the 9-byte frame header and bounded payload, then checks stream-ID rules, reserved stream bits, selected control-frame lengths, initial SETTINGS, CONTINUATION sequencing, and frames following GOAWAY. It does not need a live server or decode HPACK.
+A bounded Rust decoder and state auditor for one direction of an HTTP/2 byte stream. The decoder accepts fragmented input, checks the 24-bit length before retaining payload bytes, enforces an input budget, and reports stable JSONL diagnostics with offsets and stream IDs. The analyzer checks core stream IDs/lifecycle and control-frame shape constraints. Unknown extension frame types are retained and counted without interpretation.
 
-Input can be binary from a file/stdin or whitespace/colon-separated hexadecimal (`--hex`). Output is deterministic JSON Lines: a `frame` object includes the absolute byte offset and header fields, each `diagnostic` carries its stable offset and code, and the final `summary` reports counts. Decoder limits are configurable with `--max-frame`, `--max-input`, and `--max-diagnostics`.
-
-Built-in reproducible captures: `valid`, `truncated`, `oversized`, `stream-id`, `control-length`, `sequence`, and `reserved-bit`.
-
-```sh
-cargo run --manifest-path projects/http2-frame-auditor/Cargo.toml -- --generate valid
-cargo run --manifest-path projects/http2-frame-auditor/Cargo.toml -- --generate sequence
-cargo test --manifest-path projects/http2-frame-auditor/Cargo.toml
-cargo clippy --manifest-path projects/http2-frame-auditor/Cargo.toml --all-targets --all-features -- -D warnings
-```
+Run `cargo run --manifest-path projects/http2-frame-auditor/Cargo.toml -- --jsonl capture.bin`; omit the file to read stdin. Limits can be set with `--max-frame`, `--max-input`, and `--max-streams`. Output records are `frame`, `finding`, then one aggregate `summary` record. The reserved stream-ID bit is masked for reporting and separately diagnosed. This intentionally models a single observed direction; peer-initiated even streams cannot be distinguished without endpoint role configuration.
