@@ -1,0 +1,1 @@
+{"schema_version":1,"version":"2.1","interfaces":[{"name":"demo:api","capabilities":[],"imports":[],"exports":[{"name":"close","capabilities":[],"params":[{"name":"file","ty":{"kind":"resource","name":"file","ownership":"owned"}}],"results":[]}]}]}

@@ -1,0 +1,1 @@
+{"schema_version":1,"version":"2.1","interfaces":[{"name":"demo:api","capabilities":["storage"],"imports":[],"exports":[{"name":"read","capabilities":["storage"],"params":[{"name":"request","ty":{"kind":"record","fields":{"id":{"kind":"u32"}}}}],"results":[{"kind":"variant","cases":{"ok":{"kind":"string"},"missing":null}}]}]}]}
