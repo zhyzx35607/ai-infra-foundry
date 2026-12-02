@@ -1,7 +1,7 @@
-use pg_wire_session_inspector::{inspect, Limits};
+use pg_wire_session_inspector::{Inspector, Limits};
 use std::env;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::ExitCode;
 
 fn run() -> Result<(), String> {
@@ -26,39 +26,45 @@ fn run() -> Result<(), String> {
     }
     if direction != "frontend" && direction != "backend" { return Err("--direction must be frontend or backend".into()); }
     let reader: Box<dyn Read> = if path == "-" { Box::new(io::stdin()) } else { Box::new(File::open(path).map_err(|e| e.to_string())?) };
-    let report = inspect(JsonlCapture::new(reader, direction), limits).map_err(|e| e.to_string())?;
+    let report = inspect_jsonl(reader, direction, limits).map_err(|e| e.to_string())?;
     for message in report.messages { println!("{}", serde_json::json!({"type":"message", "message":message})); }
     for diagnostic in report.diagnostics { println!("{}", serde_json::json!({"type":"diagnostic", "diagnostic":diagnostic})); }
     println!("{}", serde_json::json!({"type":"summary", "schema_version":report.schema_version, "bytes_seen":report.bytes_seen, "bytes_retained_peak":report.bytes_retained_peak, "final_state":report.final_state}));
     Ok(())
 }
 
-struct JsonlCapture<R> { reader: R, direction: String, buffer: Vec<u8> }
-impl<R: Read> JsonlCapture<R> { fn new(reader: R, direction: String) -> Self { Self { reader, direction, buffer: Vec::new() } } }
-impl<R: Read> Read for JsonlCapture<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if !self.buffer.is_empty() { let count = out.len().min(self.buffer.len()); out[..count].copy_from_slice(&self.buffer[..count]); self.buffer.drain(..count); return Ok(count); }
-            let mut line = Vec::new(); let mut byte = [0u8; 1];
-            loop { let n = self.reader.read(&mut byte)?; if n == 0 { if line.is_empty() { return Ok(0); } break; }
-                if byte[0] == b'\n' { break; } line.push(byte[0]); }
-            let value: serde_json::Value = serde_json::from_slice(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if let Some(dir) = value.get("direction").and_then(serde_json::Value::as_str) { self.direction = dir.to_string(); }
-            let encoded = value.get("data").and_then(serde_json::Value::as_str).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "each JSONL line requires base64 data"))?;
-            self.buffer = decode_base64(encoded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid base64 capture data"))?;
+fn inspect_jsonl<R: Read>(reader: R, default_direction: String, limits: Limits) -> io::Result<pg_wire_session_inspector::Report> {
+    let mut lines = BufReader::new(reader).take(limits.max_stream_bytes.saturating_mul(2).saturating_add(1));
+    let mut inspector = Inspector::new(limits);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = (&mut lines).read_until(b'\n', &mut line)?;
+        if count == 0 { break; }
+        if line.len() > limits.max_frame_bytes as usize * 2 + 4096 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "JSONL record exceeds configured input bound"));
         }
+        let value: serde_json::Value = serde_json::from_slice(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let direction = value.get("direction").and_then(serde_json::Value::as_str).unwrap_or(&default_direction);
+        let encoded = value.get("data").and_then(serde_json::Value::as_str).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "each JSONL line requires base64 data"))?;
+        let decoded = decode_base64(encoded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid base64 capture data"))?;
+        inspector.feed_direction(direction, &decoded);
     }
+    Ok(inspector.finish())
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 4 != 0 { return None; }
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut accumulator = 0u32; let mut bits = 0u8;
-    for byte in input.bytes() {
-        if byte == b'=' { break; }
+    let mut accumulator = 0u32; let mut bits = 0u8; let mut padding = false;
+    for (index, byte) in input.bytes().enumerate() {
+        if byte == b'=' { padding = true; if index < input.len().saturating_sub(2) { return None; } continue; }
+        if padding { return None; }
         let value = match byte { b'A'..=b'Z' => byte - b'A', b'a'..=b'z' => byte - b'a' + 26, b'0'..=b'9' => byte - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None };
         accumulator = (accumulator << 6) | u32::from(value); bits += 6;
         if bits >= 8 { bits -= 8; out.push((accumulator >> bits) as u8); }
     }
+    if input.ends_with("==") && bits != 4 || input.ends_with('=') && !input.ends_with("==") && bits != 2 { return None; }
     Some(out)
 }
 

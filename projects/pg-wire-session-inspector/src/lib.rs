@@ -69,54 +69,53 @@ pub struct Inspector {
     pending: Option<Pending>,
     offset: u64,
     state: State,
-    startup_seen: bool,
     startup_header: bool,
-    startup_packet_pending: bool,
+    startup_seen: bool,
+    header_target: usize,
     stopped: bool,
+    direction: String,
 }
 
 impl Inspector {
     pub fn new(limits: Limits) -> Self {
-        Self { limits, report: Report { schema_version: 1, bytes_seen: 0, bytes_retained_peak: 0, messages: Vec::new(), diagnostics: Vec::new(), final_state: "startup".into() }, header: Vec::with_capacity(5), pending: None, offset: 0, state: State::Startup, startup_seen: false, startup_header: true, startup_packet_pending: false, stopped: false }
+        Self { limits, report: Report { schema_version: 1, bytes_seen: 0, bytes_retained_peak: 0, messages: Vec::new(), diagnostics: Vec::new(), final_state: "startup".into() }, header: Vec::with_capacity(5), pending: None, offset: 0, state: State::Startup, startup_header: true, startup_seen: false, header_target: 4, stopped: false, direction: "frontend".into() }
     }
 
-    pub fn feed(&mut self, mut bytes: &[u8]) {
+    pub fn new_with_startup(limits: Limits) -> Self { Self::new(limits) }
+
+    pub fn feed(&mut self, bytes: &[u8]) { self.feed_direction("frontend", bytes); }
+
+    pub fn feed_direction(&mut self, direction: &str, mut bytes: &[u8]) {
         if self.stopped { return; }
-        if self.limits.max_messages == 0 {
-            self.diagnostic("message_limit_exceeded", 0, "configured message count limit is zero");
-            self.stopped = true;
-            return;
-        }
+        if direction != "frontend" && direction != "backend" { self.diagnostic("invalid_direction", self.offset, "direction must be frontend or backend"); self.stopped = true; return; }
+        self.direction = direction.to_string();
+        if direction == "backend" && self.offset == 0 && self.header.is_empty() { self.startup_header = false; self.header_target = 5; }
+        if self.limits.max_messages == 0 { self.diagnostic("message_limit_exceeded", 0, "configured message count limit is zero"); self.stopped = true; return; }
         while !bytes.is_empty() && !self.stopped {
-            let available = self.limits.max_stream_bytes.saturating_sub(self.offset);
-            if available == 0 {
-                self.diagnostic("stream_limit_exceeded", self.offset, "configured stream byte limit reached");
-                self.stopped = true;
-                break;
-            }
-            let n = bytes.len().min(available.min(usize::MAX as u64) as usize);
-            let mut input = &bytes[..n];
+            let remaining = self.limits.max_stream_bytes.saturating_sub(self.offset);
+            if remaining == 0 { self.diagnostic("stream_limit_exceeded", self.offset, "configured stream byte limit reached"); self.stopped = true; break; }
+            let count = bytes.len().min(remaining.min(usize::MAX as u64) as usize);
+            let mut input = &bytes[..count];
             while !input.is_empty() && !self.stopped {
-                if let Some(p) = self.pending.as_mut() {
-                    if p.kind == "startup" { self.startup_header = false; }
-                    let take = (p.length as u64 - p.received).min(input.len() as u64) as usize;
-                    if p.kind == "startup" && self.startup_packet_pending { p.prefix.extend_from_slice(&input[..take.min(8usize.saturating_sub(p.prefix.len()))]); }
-                    if p.kind != "startup" { p.retained = p.retained.saturating_add(take.min(self.limits.max_retained_bytes.saturating_sub(p.retained))); }
-                    p.received += take as u64;
+                if let Some(pending) = self.pending.as_mut() {
+                    let take = (pending.length as u64 - pending.received).min(input.len() as u64) as usize;
+                    if pending.kind == "startup" { pending.prefix.extend_from_slice(&input[..take.min(8usize.saturating_sub(pending.prefix.len()))]); }
+                    pending.retained = pending.retained.saturating_add(take.min(self.limits.max_retained_bytes.saturating_sub(pending.retained)));
+                    pending.received += take as u64;
                     self.offset += take as u64;
                     input = &input[take..];
-                    if p.received == p.length as u64 { self.complete_pending(); }
+                    if pending.received == pending.length as u64 { self.complete_pending(); }
                     continue;
                 }
-                let header_size = if self.startup_header { 4 } else { 5 };
-                let take = (header_size - self.header.len()).min(input.len());
+                if self.header.is_empty() && self.offset == 0 && self.startup_header && self.direction == "frontend" { self.header_target = 4; }
+                else if self.header.is_empty() { self.header_target = 5; }
+                let take = (self.header_target - self.header.len()).min(input.len());
                 self.header.extend_from_slice(&input[..take]);
                 self.offset += take as u64;
                 input = &input[take..];
-                if self.header.len() == header_size { self.parse_header(header_size); }
+                if self.header.len() == self.header_target { self.parse_header(self.header_target); }
             }
-            bytes = &bytes[n..];
-            if n == 0 { break; }
+            bytes = &bytes[count..];
         }
         self.report.bytes_seen = self.offset;
         self.report.bytes_retained_peak = self.report.bytes_retained_peak.max(self.header.len() + self.pending.as_ref().map_or(0, |p| p.retained));
@@ -124,90 +123,66 @@ impl Inspector {
 
     fn parse_header(&mut self, header_size: usize) {
         let offset = self.offset - header_size as u64;
-        if self.startup_header {
-            let length = u32::from_be_bytes(self.header[..4].try_into().expect("four-byte header"));
+        if !self.startup_seen && self.startup_header && self.direction == "frontend" && header_size == 4 {
+            let length = u32::from_be_bytes(self.header[..4].try_into().expect("startup length"));
             self.header.clear();
-            self.startup_header = false;
-            self.startup_packet_pending = true;
-            self.pending = Some(Pending { offset, direction: "frontend".into(), kind: "startup".into(), length: length.saturating_sub(4), received: 0, retained: 0, prefix: Vec::new() });
             if length < 8 { self.invalid_length(offset, "startup packet length must be at least 8", length); return; }
             if length > self.limits.max_frame_bytes { self.oversize(offset, length); return; }
+            self.pending = Some(Pending { offset, direction: self.direction.clone(), kind: "startup".into(), length: length - 4, received: 0, retained: 0, prefix: Vec::new() });
+            self.startup_seen = true;
+            self.header_target = 5;
             if length == 8 { self.complete_pending(); }
             return;
         }
-        let (direction, kind, length, body_length) = {
-            let tag = self.header[0];
-            let length = u32::from_be_bytes(self.header[1..5].try_into().expect("four-byte length"));
-            self.header.clear();
-            let kind = message_kind(tag).to_string();
-            let direction = match tag { b'Q' | b'P' | b'B' | b'D' | b'X' | b's' | b'c' | b'e' => "frontend", _ => "backend" };
-            (direction.to_string(), kind, length, length.saturating_sub(4))
-        };
-        self.startup_packet_pending = false;
-        if length < 4 {
-            self.invalid_length(offset, "typed message length must include its four-byte length field", length);
-            return;
-        }
+        self.startup_header = false;
+        self.startup_seen = true;
+        let tag = self.header[0];
+        let length = u32::from_be_bytes(self.header[1..5].try_into().expect("typed length"));
+        self.header.clear();
+        self.header_target = 5;
+        if length < 4 { self.invalid_length(offset, "typed message length must include its four-byte length field", length); return; }
         if length > self.limits.max_frame_bytes { self.oversize(offset, length); return; }
-        self.pending = Some(Pending { offset, direction, kind, length: body_length, received: 0, retained: 0, prefix: Vec::new() });
-        if body_length == 0 { self.complete_pending(); }
+        self.pending = Some(Pending { offset, direction: self.direction.clone(), kind: message_kind(tag).into(), length: length - 4, received: 0, retained: 0, prefix: Vec::new() });
+        if length == 4 { self.complete_pending(); }
     }
 
-    fn invalid_length(&mut self, offset: u64, text: &str, length: u32) {
-        self.diagnostic("invalid_length", offset, format!("{text}: {length}"));
-        self.stopped = true;
+    fn parse_typed_fallback(&mut self, offset: u64, first_word: u32) {
+        let tag = (first_word >> 24) as u8;
+        let length = first_word & 0x00ff_ffff;
+        self.startup_header = false;
+        if length < 4 { self.invalid_length(offset, "typed message length must include its four-byte length field", length); return; }
+        if length > self.limits.max_frame_bytes { self.oversize(offset, length); return; }
+        self.pending = Some(Pending { offset, direction: self.direction.clone(), kind: message_kind(tag).into(), length: length - 3, received: 0, retained: 0, prefix: Vec::new() });
     }
-    fn oversize(&mut self, offset: u64, length: u32) {
-        self.diagnostic("frame_limit_exceeded", offset, format!("declared length {length} exceeds limit {}", self.limits.max_frame_bytes));
-        self.stopped = true;
-    }
-    fn diagnostic(&mut self, class: &str, offset: u64, message: impl Into<String>) {
-        self.report.diagnostics.push(Diagnostic { classification: class.into(), offset, message: message.into() });
-    }
+
+    fn invalid_length(&mut self, offset: u64, text: &str, length: u32) { self.diagnostic("invalid_length", offset, format!("{text}: {length}")); self.stopped = true; }
+    fn oversize(&mut self, offset: u64, length: u32) { self.diagnostic("frame_limit_exceeded", offset, format!("declared length {length} exceeds limit {}", self.limits.max_frame_bytes)); self.stopped = true; }
+    fn diagnostic(&mut self, class: &str, offset: u64, message: impl Into<String>) { self.report.diagnostics.push(Diagnostic { classification: class.into(), offset, message: message.into() }); }
 
     fn complete_pending(&mut self) {
-        let p = self.pending.take().expect("completed message");
-        if self.report.messages.len() >= self.limits.max_messages {
-            self.diagnostic("message_limit_exceeded", p.offset, "configured message count limit reached");
-            self.stopped = true;
-            return;
-        }
-        let startup_code = if p.kind == "startup" && p.prefix.len() >= 4 { Some(u32::from_be_bytes(p.prefix[..4].try_into().expect("startup code"))) } else { None };
-        self.report.messages.push(Message { index: self.report.messages.len(), offset: p.offset, direction: p.direction, kind: p.kind.clone(), declared_length: p.length.saturating_add(4), total_size: p.length as u64 + 4, status: "complete".into() });
-        if p.kind == "startup" {
-            self.startup_packet_pending = false;
+        let pending = self.pending.take().expect("completed message");
+        if self.report.messages.len() >= self.limits.max_messages { self.diagnostic("message_limit_exceeded", pending.offset, "configured message count limit reached"); self.stopped = true; return; }
+        let startup_code = if pending.kind == "startup" && pending.prefix.len() >= 4 { Some(u32::from_be_bytes(pending.prefix[..4].try_into().expect("startup code"))) } else { None };
+        self.report.messages.push(Message { index: self.report.messages.len(), offset: pending.offset, direction: pending.direction.clone(), kind: pending.kind.clone(), declared_length: pending.length.saturating_add(4), total_size: pending.length as u64 + 4, status: "complete".into() });
+        if pending.kind == "startup" {
             self.startup_header = false;
-            if let Some(code) = startup_code {
-                match code {
-                    STARTUP_PROTOCOL => self.state = State::Authentication,
-                    SSL_REQUEST | GSSENC_REQUEST | CANCEL_REQUEST => self.state = State::Startup,
-                    _ => { self.diagnostic("unsupported_startup_code", p.offset, format!("startup code {code} is not recognized")); self.state = State::Authentication; }
-                }
-            } else {
-                self.state = State::Authentication;
-            }
             self.startup_seen = true;
-            self.startup_header = false;
-            self.report.final_state = state_name(self.state).into();
-            return;
-        }
-        if p.kind == "startup" { self.startup_header = false; self.state = State::Authentication; self.report.final_state = state_name(self.state).into(); return; }
-        self.transition(&p.kind, &p.prefix, p.offset);
+            match startup_code { Some(STARTUP_PROTOCOL) | None => self.state = State::Authentication, Some(SSL_REQUEST | GSSENC_REQUEST | CANCEL_REQUEST) => self.state = State::Startup, Some(code) => { self.diagnostic("unsupported_startup_code", pending.offset, format!("startup code {code} is not recognized")); self.state = State::Authentication; } }
+        } else { self.transition(&pending.kind, &pending.prefix, pending.offset, &pending.direction); }
         self.report.final_state = state_name(self.state).into();
     }
 
-    fn transition(&mut self, kind: &str, body: &[u8], offset: u64) {
+    fn transition(&mut self, kind: &str, body: &[u8], offset: u64, direction: &str) {
+        let frontend = matches!(kind, "query" | "parse" | "bind" | "describe" | "execute" | "close" | "sync" | "terminate");
+        if direction != if frontend { "frontend" } else { "backend" } { self.diagnostic("protocol_state_violation", offset, format!("{kind} is invalid in {direction} direction")); return; }
         let violation = match (self.state, kind) {
             (State::Authentication, "authentication_ok") => { self.state = State::Ready; None }
             (State::Authentication, "authentication_request" | "backend_key" | "parameter_status" | "error_response" | "notice_response" | "ready_for_query") => None,
             (State::Ready, "query") => { self.state = State::Query; None }
-            (State::Ready, "parse" | "bind" | "describe" | "execute" | "close" | "sync" | "terminate") => {
-                if kind == "terminate" { self.state = State::Terminated; }
-                None
-            }
-            (State::Query, "command_complete" | "data_row" | "row_description" | "empty_query") => None,
+            (State::Ready, "parse" | "bind" | "describe" | "execute" | "close" | "sync") => None,
+            (State::Ready, "terminate") => { self.state = State::Terminated; None }
+            (State::Query, "command_complete" | "data_row" | "row_description" | "empty_query" | "error_response") => None,
             (State::Query, "ready_for_query") => { self.state = State::Ready; None }
-            (State::Query, "error_response") => None,
             (State::Terminated, _) => Some("message received after termination"),
             (State::Startup, _) => Some("typed message received before startup completed"),
             (State::Authentication, "query" | "parse" | "bind" | "execute") => Some("frontend operation received before authentication completed"),
@@ -215,19 +190,14 @@ impl Inspector {
             _ => None,
         };
         if let Some(message) = violation { self.diagnostic("protocol_state_violation", offset, message); }
-        if kind == "authentication_request" && body.len() >= 4 {
-            let method = u32::from_be_bytes(body[..4].try_into().expect("authentication method"));
-            if method == 0 { self.state = State::Ready; }
-        }
+        if kind == "authentication_request" && body.len() >= 4 && u32::from_be_bytes(body[..4].try_into().expect("authentication method")) == 0 { self.state = State::Ready; }
     }
 
     pub fn finish(mut self) -> Report {
-        if let Some(p) = self.pending.take() {
-            self.report.messages.push(Message { index: self.report.messages.len(), offset: p.offset, direction: p.direction, kind: p.kind, declared_length: p.length.saturating_add(4), total_size: p.length as u64 + 4, status: "truncated_body".into() });
-            self.diagnostic("truncated_frame", p.offset, format!("received {} of {} body bytes", p.received, p.length));
-        } else if !self.header.is_empty() {
-            self.diagnostic("truncated_header", self.offset - self.header.len() as u64, format!("received {} of 5 header bytes", self.header.len()));
-        }
+        if let Some(pending) = self.pending.take() {
+            self.report.messages.push(Message { index: self.report.messages.len(), offset: pending.offset, direction: pending.direction, kind: pending.kind, declared_length: pending.length.saturating_add(4), total_size: pending.length as u64 + 4, status: "truncated_body".into() });
+            self.diagnostic("truncated_frame", pending.offset, format!("received {} of {} body bytes", pending.received, pending.length));
+        } else if !self.header.is_empty() { self.diagnostic("truncated_header", self.offset - self.header.len() as u64, format!("received {} of {} header bytes", self.header.len(), self.header_target)); }
         self.report.bytes_seen = self.offset;
         self.report.final_state = state_name(self.state).into();
         self.report
@@ -248,7 +218,12 @@ fn message_kind(tag: u8) -> &'static str {
 pub fn inspect<R: Read>(mut reader: R, limits: Limits) -> io::Result<Report> {
     let mut inspector = Inspector::new(limits);
     let mut buffer = [0u8; 8192];
-    loop { let n = reader.read(&mut buffer)?; if n == 0 { break; } inspector.feed(&buffer[..n]); }
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 { break; }
+        let chunk = &buffer[..n];
+        inspector.feed(chunk);
+    }
     Ok(inspector.finish())
 }
 
