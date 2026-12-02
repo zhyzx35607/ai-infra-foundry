@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "model": "synthetic/tiny",
+  "shards": [
+    {"id":"missing-a", "path":"missing-a.bin", "size":4, "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mirrors":["https://a.example/a", "https://b.example/a"]},
+    {"id":"corrupt-b", "path":"corrupt-b.bin", "size":4, "sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mirrors":["https://a.example/b"]},
+    {"id":"missing-c", "path":"missing-c.bin", "size":6, "sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "mirrors":["https://c.example/c"]}
+  ]
+}
