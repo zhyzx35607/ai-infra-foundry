@@ -339,6 +339,8 @@ pub struct Limits {
     pub max_input_bytes: usize,
     pub max_depth: usize,
     pub max_results: usize,
+    pub max_query_bytes: usize,
+    pub max_query_steps: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -346,6 +348,8 @@ impl Default for Limits {
             max_input_bytes: 16 * 1024 * 1024,
             max_depth: 256,
             max_results: 10_000,
+            max_query_bytes: 16 * 1024,
+            max_query_steps: 256,
         }
     }
 }
@@ -361,6 +365,8 @@ pub struct EngineError {
     pub message: String,
     pub start: Option<usize>,
     pub end: Option<usize>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
 }
 impl From<QueryError> for EngineError {
     fn from(e: QueryError) -> Self {
@@ -369,15 +375,28 @@ impl From<QueryError> for EngineError {
             message: e.message,
             start: Some(e.start),
             end: Some(e.end),
+            line: None,
+            column: None,
         }
     }
 }
 
 pub fn evaluate<R: Read>(mut input: R, query: &str, limits: &Limits) -> Outcome {
+    if query.len() > limits.max_query_bytes {
+        return failure(
+            "query_limit",
+            "query byte limit exceeded",
+            Some((limits.max_query_bytes, query.len())),
+        );
+    }
     let parsed = match parse(query) {
         Ok(q) => q,
         Err(e) => return Outcome::Error { error: e.into() },
     };
+    if parsed.steps.len() > limits.max_query_steps {
+        let span = parsed.spans.get(limits.max_query_steps).copied();
+        return failure("query_limit", "query step limit exceeded", span);
+    }
     let limited = input
         .by_ref()
         .take(limits.max_input_bytes.saturating_add(1) as u64);
@@ -459,12 +478,25 @@ pub fn evaluate<R: Read>(mut input: R, query: &str, limits: &Limits) -> Outcome 
     Outcome::Ok { results }
 }
 fn failure(code: &str, msg: impl Into<String>, span: Option<(usize, usize)>) -> Outcome {
+    let message = msg.into();
+    let line = message
+        .split("line ")
+        .nth(1)
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok());
+    let column = message
+        .split("column ")
+        .nth(1)
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok());
     Outcome::Error {
         error: EngineError {
             code: code.into(),
-            message: msg.into(),
+            message,
             start: span.map(|x| x.0),
             end: span.map(|x| x.1),
+            line,
+            column,
         },
     }
 }

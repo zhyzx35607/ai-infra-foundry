@@ -14,6 +14,8 @@ struct LimitsIn {
     max_input_bytes: Option<usize>,
     max_depth: Option<usize>,
     max_results: Option<usize>,
+    max_query_bytes: Option<usize>,
+    max_query_steps: Option<usize>,
 }
 
 fn main() {
@@ -26,11 +28,15 @@ fn main() {
                         max_input_bytes: None,
                         max_depth: None,
                         max_results: None,
+                        max_query_bytes: None,
+                        max_query_steps: None,
                     });
                     let limits = Limits {
                         max_input_bytes: l.max_input_bytes.unwrap_or(defaults.max_input_bytes),
                         max_depth: l.max_depth.unwrap_or(defaults.max_depth),
                         max_results: l.max_results.unwrap_or(defaults.max_results),
+                        max_query_bytes: l.max_query_bytes.unwrap_or(defaults.max_query_bytes),
+                        max_query_steps: l.max_query_steps.unwrap_or(defaults.max_query_steps),
                     };
                     evaluate(req.json.as_bytes(), &req.query, &limits)
                 }
@@ -40,6 +46,8 @@ fn main() {
                         message: e.to_string(),
                         start: None,
                         end: None,
+                        line: None,
+                        column: None,
                     },
                 },
             },
@@ -49,6 +57,8 @@ fn main() {
                     message: e.to_string(),
                     start: None,
                     end: None,
+                    line: None,
+                    column: None,
                 },
             },
         };

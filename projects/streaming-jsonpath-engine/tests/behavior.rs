@@ -23,6 +23,7 @@ fn stable_query_spans_and_budgets() {
         max_input_bytes: 1024,
         max_depth: 8,
         max_results: 1,
+        ..Limits::default()
     };
     assert!(
         matches!(run(r#"{"a":[1,2]}"#,"$.a[*]",lim.clone()),Outcome::Error{error} if error.code=="result_limit")
@@ -39,4 +40,21 @@ fn malformed_and_depth_exhaustion() {
     assert!(
         matches!(run(r#"{"a":{"b":1}}"#,"$",Limits{max_depth:1,..Limits::default()}),Outcome::Error{error} if error.code=="depth_limit")
     );
+}
+
+#[test]
+fn query_budgets_and_input_error_locations_are_reported() {
+    let limits = Limits {
+        max_query_bytes: 2,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        evaluate("{}".as_bytes(), "$.a", &limits),
+        Outcome::Error { error } if error.code == "query_limit" && error.start == Some(2)
+    ));
+
+    assert!(matches!(
+        evaluate("{\"a\":}".as_bytes(), "$", &Limits::default()),
+        Outcome::Error { error } if error.code == "invalid_json" && error.line == Some(1) && error.column.is_some()
+    ));
 }
