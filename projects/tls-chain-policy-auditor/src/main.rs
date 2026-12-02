@@ -13,7 +13,7 @@ struct Args {
     intermediate: Vec<PathBuf>,
     #[arg(long)]
     hostname: String,
-    #[arg(long, default_value = "2030-01-01T00:00:00Z")]
+    #[arg(long)]
     at: String,
     #[arg(long, default_value_t = 128)]
     max_certificates: usize,
