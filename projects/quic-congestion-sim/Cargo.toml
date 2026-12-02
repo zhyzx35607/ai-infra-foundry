@@ -1,0 +1,18 @@
+[package]
+name = "quic-congestion-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic packet-level QUIC congestion-control simulator"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "quic_congestion_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quic-congestion-sim"
+path = "src/main.rs"
