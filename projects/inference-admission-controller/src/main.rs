@@ -1,7 +1,12 @@
-use inference_admission_controller::*;
-use std::{collections::BTreeMap, io::{self,BufRead}};
+use inference_admission_controller::{replay, Config, Request};
 use serde::Deserialize;
-#[derive(Deserialize)] struct Input { budgets:BTreeMap<String,TenantBudget>, capacity:Capacity, #[serde(default="default_policy")] policy:QueuePolicy, requests:Vec<Request> }
-fn default_policy()->QueuePolicy{QueuePolicy::Queue}
-fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(2)}}
-fn run()->Result<(),Box<dyn std::error::Error>>{let stdin=io::stdin();let mut lines=stdin.lock().lines();let input:Input=serde_json::from_str(&lines.next().ok_or("missing workload header")??)?;let ctl=Controller::new(input.budgets,input.capacity,input.policy);let mut outcomes=Vec::new();for r in input.requests{let request_id=r.id.clone();let decision=ctl.admit(r);outcomes.push(serde_json::json!({"request_id":request_id,"outcome":decision}));}for line in lines{let line=line?;if line.trim().is_empty(){continue}let op:serde_json::Value=serde_json::from_str(&line)?;let id=op["reservation_id"].as_u64().ok_or("reservation_id required")?;let result=match op["op"].as_str().ok_or("op required")? {"cancel"=>ctl.cancel(id),"complete"=>ctl.complete(id,op["generated_tokens"].as_u64().unwrap_or(0)),_=>return Err("unknown operation".into())};outcomes.push(serde_json::json!({"reservation_id":id,"transitioned":result}));}let mut out=io::BufWriter::new(io::stdout().lock());for row in outcomes{serde_json::to_writer(&mut out,&row)?;use std::io::Write;writeln!(out)?;}use std::io::Write;writeln!(out,"{}",serde_json::json!({"utilization":ctl.utilization()}))?;Ok(())}
+use std::{io::{self, BufRead}, process};
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Row { Config { config: Config }, Request { request: Request } }
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let stdin=io::stdin(); let mut config=None; let mut requests=Vec::new();
+    for (index,line) in stdin.lock().lines().enumerate() { let line=line?; if line.trim().is_empty(){continue} let row:Row=serde_json::from_str(&line).map_err(|e|format!("line {}: {e}",index+1))?; match row {Row::Config{config:c} if config.is_none()=>config=Some(c),Row::Config{..}=>return Err("duplicate config".into()),Row::Request{request}=>requests.push(request)} }
+    let report=replay(&config.ok_or("missing config")?,&requests)?; serde_json::to_writer(io::stdout().lock(),&report)?; Ok(())
+}
+fn main(){if let Err(e)=run(){eprintln!("{e}");process::exit(2)}}
