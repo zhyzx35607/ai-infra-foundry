@@ -2,61 +2,611 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 const MAX_SECTIONS: usize = 65_536;
-const MAX_SYMBOLS: usize = 1_000_000;
-const MAX_RELOCS: usize = 2_000_000;
+const MAX_DEFAULT_RECORDS: usize = 2_000_000;
 
-#[derive(Clone, Copy)] enum Endian { Little, Big }
-impl Endian {
-    fn u16(self, b: &[u8]) -> u16 { match self { Self::Little => u16::from_le_bytes([b[0], b[1]]), Self::Big => u16::from_be_bytes([b[0], b[1]]) } }
-    fn u32(self, b: &[u8]) -> u32 { let a=[b[0],b[1],b[2],b[3]]; match self { Self::Little => u32::from_le_bytes(a), Self::Big => u32::from_be_bytes(a) } }
-    fn u64(self, b: &[u8]) -> u64 { let a=[b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]; match self { Self::Little => u64::from_le_bytes(a), Self::Big => u64::from_be_bytes(a) } }
+#[derive(Clone, Copy)]
+enum Endian {
+    Little,
+    Big,
 }
-fn range(data: &[u8], off: u64, len: u64) -> Option<&[u8]> { let start=usize::try_from(off).ok()?; let n=usize::try_from(len).ok()?; data.get(start..start.checked_add(n)?) }
-#[derive(Serialize)] pub struct Diagnostic { pub code: &'static str, pub message: String, pub section: Option<usize>, pub offset: Option<u64> }
-#[derive(Serialize)] pub struct Section { pub index: usize, pub name: String, pub section_type: u32, pub offset: u64, pub size: u64 }
-#[derive(Serialize)] pub struct Symbol { pub table_section: usize, pub index: usize, pub name: String, pub value: u64, pub size: u64, pub binding: u8, pub symbol_type: u8, pub section_index: u16 }
-#[derive(Serialize)] pub struct Relocation { pub section: usize, pub offset: u64, pub relocation_type: u32, pub symbol_index: usize, pub symbol: Option<String>, pub resolved: bool, pub architecture: String, pub kind: String }
-#[derive(Serialize)] pub struct Report { pub class: String, pub endian: String, pub machine: u16, pub sections: Vec<Section>, pub symbols: Vec<Symbol>, pub relocations: Vec<Relocation>, pub diagnostics: Vec<Diagnostic> }
-fn diag(out: &mut Vec<Diagnostic>, code: &'static str, message: impl Into<String>, section: Option<usize>, offset: Option<u64>) { out.push(Diagnostic{code,message:message.into(),section,offset}); }
-fn cstr(data: &[u8], off: usize) -> String { let Some(t)=data.get(off..) else{return String::new()}; let end=t.iter().position(|x| *x==0).unwrap_or(t.len()); String::from_utf8_lossy(&t[..end]).into_owned() }
-#[derive(Clone)] struct Sh { name:u32, typ:u32, off:u64, size:u64, link:u32, entsize:u64 }
+impl Endian {
+    fn u16(self, b: &[u8]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes([b[0], b[1]]),
+            Self::Big => u16::from_be_bytes([b[0], b[1]]),
+        }
+    }
+    fn u32(self, b: &[u8]) -> u32 {
+        let a = [b[0], b[1], b[2], b[3]];
+        match self {
+            Self::Little => u32::from_le_bytes(a),
+            Self::Big => u32::from_be_bytes(a),
+        }
+    }
+    fn u64(self, b: &[u8]) -> u64 {
+        let a = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        match self {
+            Self::Little => u64::from_le_bytes(a),
+            Self::Big => u64::from_be_bytes(a),
+        }
+    }
+}
+fn range(data: &[u8], off: u64, len: u64) -> Option<&[u8]> {
+    let start = usize::try_from(off).ok()?;
+    let n = usize::try_from(len).ok()?;
+    data.get(start..start.checked_add(n)?)
+}
+#[derive(Serialize)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub message: String,
+    pub section: Option<usize>,
+    pub offset: Option<u64>,
+}
+#[derive(Serialize)]
+pub struct Section {
+    pub index: usize,
+    pub name: String,
+    pub section_type: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+#[derive(Serialize)]
+pub struct Symbol {
+    pub table_section: usize,
+    pub index: usize,
+    pub name: String,
+    pub value: u64,
+    pub size: u64,
+    pub binding: u8,
+    pub symbol_type: u8,
+    pub section_index: u16,
+}
+#[derive(Serialize)]
+pub struct Relocation {
+    pub section: usize,
+    pub offset: u64,
+    pub relocation_type: u32,
+    pub symbol_index: usize,
+    pub symbol: Option<String>,
+    pub resolved: bool,
+    pub architecture: String,
+    pub kind: String,
+}
+#[derive(Serialize)]
+pub struct Report {
+    pub class: String,
+    pub endian: String,
+    pub machine: u16,
+    pub sections: Vec<Section>,
+    pub symbols: Vec<Symbol>,
+    pub relocations: Vec<Relocation>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+fn diag(
+    out: &mut Vec<Diagnostic>,
+    code: &'static str,
+    message: impl Into<String>,
+    section: Option<usize>,
+    offset: Option<u64>,
+) {
+    out.push(Diagnostic {
+        code,
+        message: message.into(),
+        section,
+        offset,
+    });
+}
+fn cstr(data: &[u8], off: usize) -> String {
+    let Some(t) = data.get(off..) else {
+        return String::new();
+    };
+    let end = t.iter().position(|x| *x == 0).unwrap_or(t.len());
+    String::from_utf8_lossy(&t[..end]).into_owned()
+}
+#[derive(Clone)]
+struct Sh {
+    name: u32,
+    typ: u32,
+    off: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    entsize: u64,
+}
 
 pub fn inspect(data: &[u8]) -> Report {
-    let mut diagnostics=Vec::new();
-    let empty=||Report{class:"unknown".into(),endian:"unknown".into(),machine:0,sections:vec![],symbols:vec![],relocations:vec![],diagnostics:vec![]};
-    if data.len()<4 { diag(&mut diagnostics,"truncated_header","ELF identification is truncated",None,Some(data.len() as u64)); let mut r=empty();r.diagnostics=diagnostics;return r; }
-    if &data[..4]!=b"\x7fELF" { diag(&mut diagnostics,"invalid_magic","input is not an ELF file",None,None); let mut r=empty(); r.diagnostics=diagnostics; return r; }
-    if data.len()<16 {diag(&mut diagnostics,"truncated_header","ELF identification is truncated",None,Some(data.len() as u64));let mut r=empty();r.diagnostics=diagnostics;return r;}
-    let class=data[4]; let endian=match data[5]{1=>Endian::Little,2=>Endian::Big,_=>{diag(&mut diagnostics,"invalid_encoding","unsupported ELF byte order",None,Some(5)); let mut r=empty();r.diagnostics=diagnostics;return r}};
-    if !matches!(class,1|2) {diag(&mut diagnostics,"invalid_class","unsupported ELF class",None,Some(4));let mut r=empty();r.diagnostics=diagnostics;return r;}
-    let is64=class==2; let hdr=if is64{64}else{52};
-    if data.len()<hdr {diag(&mut diagnostics,"truncated_header","ELF header is truncated",None,Some(data.len() as u64));let mut r=empty();r.class=if is64{"ELF64"}else{"ELF32"}.into();r.diagnostics=diagnostics;return r;}
-    let u16at=|o:usize|endian.u16(&data[o..o+2]); let machine=u16at(18);
-    let (shoff,shentsize,shnum,shstrndx)=if is64{(endian.u64(&data[40..48]),u16at(58),u16at(60),u16at(62))}else{(u64::from(endian.u32(&data[32..36])),u16at(46),u16at(48),u16at(50))};
-    let minsh=if is64{64}else{40};
-    if shnum as usize > MAX_SECTIONS || (shentsize as usize) < minsh || (shnum > 0 && range(data,shoff,u64::from(shentsize)*u64::from(shnum)).is_none()) {
-        diag(&mut diagnostics,"invalid_section_table","section table is out of range or has invalid dimensions",None,Some(shoff));let mut r=empty();r.class=if is64{"ELF64"}else{"ELF32"}.into();r.endian=if matches!(endian,Endian::Little){"little"}else{"big"}.into();r.machine=machine;r.diagnostics=diagnostics;return r;
-    }
-    let mut raw=Vec::new();
-    for i in 0..shnum as usize { let o=shoff as usize+i*shentsize as usize; let b=&data[o..o+shentsize as usize]; let (name,typ,off,size,link,ent)=if is64{(endian.u32(&b[0..4]),endian.u32(&b[4..8]),endian.u64(&b[24..32]),endian.u64(&b[32..40]),endian.u32(&b[40..44]),endian.u64(&b[56..64]))}else{(endian.u32(&b[0..4]),endian.u32(&b[4..8]),u64::from(endian.u32(&b[16..20])),u64::from(endian.u32(&b[20..24])),endian.u32(&b[24..28]),u64::from(endian.u32(&b[36..40])))}; raw.push(Sh{name,typ,off,size,link,entsize:ent}); }
-    let strings=raw.get(shstrndx as usize).and_then(|s|range(data,s.off,s.size)).unwrap_or(&[]);
-    if shstrndx as usize>=raw.len() {diag(&mut diagnostics,"invalid_string_table_index","section-name string table index is invalid",None,None);}
-    let mut sections=Vec::new();
-    for (i,s) in raw.iter().enumerate(){if s.typ!=8&&range(data,s.off,s.size).is_none(){diag(&mut diagnostics,"section_out_of_range","section data exceeds file bounds",Some(i),Some(s.off));} sections.push(Section{index:i,name:cstr(strings,s.name as usize),section_type:s.typ,offset:s.off,size:s.size});}
-    let mut symbols=Vec::new(); let mut sym_lookup:HashMap<(usize,usize),String>=HashMap::new();
-    for (ti,t) in raw.iter().enumerate().filter(|(_,s)|s.typ==2||s.typ==11){let min=if is64{24}else{16}; if t.entsize<min as u64||t.entsize==0||t.size%t.entsize!=0||t.size/t.entsize>MAX_SYMBOLS as u64 {diag(&mut diagnostics,"invalid_symbol_table","symbol table entry size or count is invalid",Some(ti),Some(t.off));continue;} let Some(bytes)=range(data,t.off,t.size) else {diag(&mut diagnostics,"symbol_table_out_of_range","symbol table exceeds file bounds",Some(ti),Some(t.off));continue}; let Some(strsec)=raw.get(t.link as usize) else {diag(&mut diagnostics,"invalid_symbol_string_index","symbol table links to an invalid string table",Some(ti),None);continue}; let Some(names)=range(data,strsec.off,strsec.size) else {diag(&mut diagnostics,"symbol_string_table_out_of_range","symbol names exceed file bounds",Some(t.link as usize),Some(strsec.off));continue};
-        for (si,b) in bytes.chunks_exact(t.entsize as usize).enumerate(){let (no,info,shndx,value,size)=if is64{(endian.u32(&b[0..4]),b[4],endian.u16(&b[6..8]),endian.u64(&b[8..16]),endian.u64(&b[16..24]))}else{(endian.u32(&b[0..4]),b[12],endian.u16(&b[14..16]),u64::from(endian.u32(&b[4..8])),u64::from(endian.u32(&b[8..12])))};let name=cstr(names,no as usize);sym_lookup.insert((ti,si),name.clone());symbols.push(Symbol{table_section:ti,index:si,name,value,size,binding:info>>4,symbol_type:info&15,section_index:shndx});}
-    }
-    let mut relocations=Vec::new();
-    for (ri,rel) in raw.iter().enumerate().filter(|(_,s)|s.typ==4||s.typ==9){let min=if is64{if rel.typ==4{24}else{16}}else if rel.typ==4{12}else{8}; if rel.entsize<min||rel.entsize==0||rel.size%rel.entsize!=0||rel.size/rel.entsize>MAX_RELOCS as u64 {diag(&mut diagnostics,"invalid_relocation_table","relocation entry size or count is invalid",Some(ri),Some(rel.off));continue;} let Some(bytes)=range(data,rel.off,rel.size)else{diag(&mut diagnostics,"relocation_table_out_of_range","relocation table exceeds file bounds",Some(ri),Some(rel.off));continue};let symtab=rel.link as usize;
-        for b in bytes.chunks_exact(rel.entsize as usize){let (off,info)=if is64{(endian.u64(&b[0..8]),endian.u64(&b[8..16]))}else{(u64::from(endian.u32(&b[0..4])),u64::from(endian.u32(&b[4..8])))};let (si,ty)=if is64{((info>>32) as usize,info as u32)}else{((info>>8) as usize,(info&255)as u32)}; let name=sym_lookup.get(&(symtab,si)).cloned(); if name.is_none(){diag(&mut diagnostics,"unresolved_symbol","relocation references a missing symbol",Some(ri),Some(off));}else if name.as_deref()==Some(""){diag(&mut diagnostics,"unresolved_symbol","relocation references an unnamed symbol",Some(ri),Some(off));}
-            let (arch,kind)=reloc_kind(machine,ty);if kind=="unknown"{diag(&mut diagnostics,"unsupported_relocation","relocation type is not in the supported initial set",Some(ri),Some(off));} relocations.push(Relocation{section:ri,offset:off,relocation_type:ty,symbol_index:si,symbol:name.clone(),resolved:name.as_ref().is_some_and(|x|!x.is_empty()),architecture:arch.into(),kind:kind.into()}); }
-    }
-    let mut spans:Vec<(u64,u64,usize)>=raw.iter().enumerate().filter(|(_,s)|s.typ!=8&&s.size>0).filter_map(|(i,s)|s.off.checked_add(s.size).map(|end|(s.off,end,i))).collect(); spans.sort_unstable(); for w in spans.windows(2){if w[1].0<w[0].1{diag(&mut diagnostics,"overlapping_sections",format!("sections {} and {} overlap",w[0].2,w[1].2),Some(w[1].2),Some(w[1].0));}}
-    Report{class:if is64{"ELF64"}else{"ELF32"}.into(),endian:if matches!(endian,Endian::Little){"little"}else{"big"}.into(),machine,sections,symbols,relocations,diagnostics}
+    inspect_with_limits(data, MAX_DEFAULT_RECORDS)
 }
-fn reloc_kind(machine:u16,ty:u32)->(&'static str,&'static str){match (machine,ty){(3,1)=> ("x86","R_386_32"),(3,2)=>("x86","R_386_PC32"),(3,6)=>("x86","R_386_GLOB_DAT"),(3,7)=>("x86","R_386_JUMP_SLOT"),(62,1)=>("x86_64","R_X86_64_64"),(62,2)=>("x86_64","R_X86_64_PC32"),(62,4)=>("x86_64","R_X86_64_PLT32"),(62,6)=>("x86_64","R_X86_64_GLOB_DAT"),(62,7)=>("x86_64","R_X86_64_JUMP_SLOT"),(62,8)=>("x86_64","R_X86_64_RELATIVE"),(183,257)=>("aarch64","R_AARCH64_ABS64"),(183,258)=>("aarch64","R_AARCH64_ABS32"),(183,260)=>("aarch64","R_AARCH64_PREL64"),(183,1025)=>("aarch64","R_AARCH64_GLOB_DAT"),(183,1026)=>("aarch64","R_AARCH64_JUMP_SLOT"),_=> ("unknown","unknown")}}
 
+pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
+    let mut diagnostics = Vec::new();
+    let empty = || Report {
+        class: "unknown".into(),
+        endian: "unknown".into(),
+        machine: 0,
+        sections: vec![],
+        symbols: vec![],
+        relocations: vec![],
+        diagnostics: vec![],
+    };
+    if data.len() < 4 {
+        diag(
+            &mut diagnostics,
+            "truncated_header",
+            "ELF identification is truncated",
+            None,
+            Some(data.len() as u64),
+        );
+        let mut r = empty();
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    if &data[..4] != b"\x7fELF" {
+        diag(
+            &mut diagnostics,
+            "invalid_magic",
+            "input is not an ELF file",
+            None,
+            None,
+        );
+        let mut r = empty();
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    if data.len() < 16 {
+        diag(
+            &mut diagnostics,
+            "truncated_header",
+            "ELF identification is truncated",
+            None,
+            Some(data.len() as u64),
+        );
+        let mut r = empty();
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    let class = data[4];
+    let endian = match data[5] {
+        1 => Endian::Little,
+        2 => Endian::Big,
+        _ => {
+            diag(
+                &mut diagnostics,
+                "invalid_encoding",
+                "unsupported ELF byte order",
+                None,
+                Some(5),
+            );
+            let mut r = empty();
+            r.diagnostics = diagnostics;
+            return r;
+        }
+    };
+    if !matches!(class, 1 | 2) {
+        diag(
+            &mut diagnostics,
+            "invalid_class",
+            "unsupported ELF class",
+            None,
+            Some(4),
+        );
+        let mut r = empty();
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    let is64 = class == 2;
+    let hdr = if is64 { 64 } else { 52 };
+    if data.len() < hdr {
+        diag(
+            &mut diagnostics,
+            "truncated_header",
+            "ELF header is truncated",
+            None,
+            Some(data.len() as u64),
+        );
+        let mut r = empty();
+        r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    let u16at = |o: usize| endian.u16(&data[o..o + 2]);
+    let machine = u16at(18);
+    let (shoff, shentsize, shnum, shstrndx) = if is64 {
+        (endian.u64(&data[40..48]), u16at(58), u16at(60), u16at(62))
+    } else {
+        (
+            u64::from(endian.u32(&data[32..36])),
+            u16at(46),
+            u16at(48),
+            u16at(50),
+        )
+    };
+    let minsh = if is64 { 64 } else { 40 };
+    if shnum as usize > MAX_SECTIONS
+        || (shentsize as usize) < minsh
+        || (shnum > 0 && range(data, shoff, u64::from(shentsize) * u64::from(shnum)).is_none())
+    {
+        diag(
+            &mut diagnostics,
+            "invalid_section_table",
+            "section table is out of range or has invalid dimensions",
+            None,
+            Some(shoff),
+        );
+        let mut r = empty();
+        r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+        r.endian = if matches!(endian, Endian::Little) {
+            "little"
+        } else {
+            "big"
+        }
+        .into();
+        r.machine = machine;
+        r.diagnostics = diagnostics;
+        return r;
+    }
+    let mut raw = Vec::new();
+    for i in 0..shnum as usize {
+        let o = shoff as usize + i * shentsize as usize;
+        let b = &data[o..o + shentsize as usize];
+        let (name, typ, off, size, link, info, ent) = if is64 {
+            (
+                endian.u32(&b[0..4]),
+                endian.u32(&b[4..8]),
+                endian.u64(&b[24..32]),
+                endian.u64(&b[32..40]),
+                endian.u32(&b[40..44]),
+                endian.u32(&b[44..48]),
+                endian.u64(&b[56..64]),
+            )
+        } else {
+            (
+                endian.u32(&b[0..4]),
+                endian.u32(&b[4..8]),
+                u64::from(endian.u32(&b[16..20])),
+                u64::from(endian.u32(&b[20..24])),
+                endian.u32(&b[24..28]),
+                endian.u32(&b[28..32]),
+                u64::from(endian.u32(&b[36..40])),
+            )
+        };
+        raw.push(Sh {
+            name,
+            typ,
+            off,
+            size,
+            link,
+            info,
+            entsize: ent,
+        });
+    }
+    let strings = raw
+        .get(shstrndx as usize)
+        .filter(|s| s.typ == 3)
+        .and_then(|s| range(data, s.off, s.size))
+        .unwrap_or(&[]);
+    if shstrndx as usize >= raw.len() {
+        diag(
+            &mut diagnostics,
+            "invalid_string_table_index",
+            "section-name string table index is invalid",
+            None,
+            None,
+        );
+    }
+    let mut sections = Vec::new();
+    for (i, s) in raw.iter().enumerate() {
+        if s.typ != 8 && range(data, s.off, s.size).is_none() {
+            diag(
+                &mut diagnostics,
+                "section_out_of_range",
+                "section data exceeds file bounds",
+                Some(i),
+                Some(s.off),
+            );
+        }
+        sections.push(Section {
+            index: i,
+            name: cstr(strings, s.name as usize),
+            section_type: s.typ,
+            offset: s.off,
+            size: s.size,
+        });
+    }
+    let mut symbols = Vec::new();
+    let mut sym_lookup: HashMap<(usize, usize), String> = HashMap::new();
+    let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
+    for (ti, t) in raw
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.typ == 2 || s.typ == 11)
+    {
+        let min = if is64 { 24 } else { 16 };
+        if t.entsize < min as u64
+            || t.entsize == 0
+            || t.size % t.entsize != 0
+            || t.size / t.entsize > max_records as u64
+        {
+            diag(
+                &mut diagnostics,
+                "invalid_symbol_table",
+                "symbol table entry size or count is invalid",
+                Some(ti),
+                Some(t.off),
+            );
+            continue;
+        }
+        let Some(bytes) = range(data, t.off, t.size) else {
+            diag(
+                &mut diagnostics,
+                "symbol_table_out_of_range",
+                "symbol table exceeds file bounds",
+                Some(ti),
+                Some(t.off),
+            );
+            continue;
+        };
+        let Some(strsec) = raw.get(t.link as usize) else {
+            diag(
+                &mut diagnostics,
+                "invalid_symbol_string_index",
+                "symbol table links to an invalid string table",
+                Some(ti),
+                None,
+            );
+            continue;
+        };
+        if strsec.typ != 3 {
+            diag(
+                &mut diagnostics,
+                "invalid_symbol_string_index",
+                "symbol table link does not name a string table",
+                Some(ti),
+                None,
+            );
+            continue;
+        }
+        let Some(names) = range(data, strsec.off, strsec.size) else {
+            diag(
+                &mut diagnostics,
+                "symbol_string_table_out_of_range",
+                "symbol names exceed file bounds",
+                Some(t.link as usize),
+                Some(strsec.off),
+            );
+            continue;
+        };
+        for (si, b) in bytes.chunks_exact(t.entsize as usize).enumerate() {
+            let (no, info, shndx, value, size) = if is64 {
+                (
+                    endian.u32(&b[0..4]),
+                    b[4],
+                    endian.u16(&b[6..8]),
+                    endian.u64(&b[8..16]),
+                    endian.u64(&b[16..24]),
+                )
+            } else {
+                (
+                    endian.u32(&b[0..4]),
+                    b[12],
+                    endian.u16(&b[14..16]),
+                    u64::from(endian.u32(&b[4..8])),
+                    u64::from(endian.u32(&b[8..12])),
+                )
+            };
+            let name = cstr(names, no as usize);
+            sym_lookup.insert((ti, si), name.clone());
+            if shndx != 0 && shndx < 0xff00 && usize::from(shndx) >= raw.len() {
+                diag(
+                    &mut diagnostics,
+                    "invalid_symbol_section_index",
+                    "symbol references an invalid section index",
+                    Some(ti),
+                    None,
+                );
+            }
+            if !name.is_empty() && shndx != 0 && shndx < 0xff00 && info >> 4 != 0 {
+                if let Some((ot, oi)) = definitions.insert(name.clone(), (ti, si)) {
+                    diag(
+                        &mut diagnostics,
+                        "duplicate_definition",
+                        format!("symbol {name:?} is defined in tables {ot}:{oi} and {ti}:{si}"),
+                        Some(ti),
+                        None,
+                    );
+                }
+            }
+            symbols.push(Symbol {
+                table_section: ti,
+                index: si,
+                name,
+                value,
+                size,
+                binding: info >> 4,
+                symbol_type: info & 15,
+                section_index: shndx,
+            });
+        }
+    }
+    let mut relocations = Vec::new();
+    for (ri, rel) in raw
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.typ == 4 || s.typ == 9)
+    {
+        let min = if is64 {
+            if rel.typ == 4 {
+                24
+            } else {
+                16
+            }
+        } else if rel.typ == 4 {
+            12
+        } else {
+            8
+        };
+        if rel.entsize < min
+            || rel.entsize == 0
+            || rel.size % rel.entsize != 0
+            || rel.size / rel.entsize > max_records as u64
+        {
+            diag(
+                &mut diagnostics,
+                "invalid_relocation_table",
+                "relocation entry size or count is invalid",
+                Some(ri),
+                Some(rel.off),
+            );
+            continue;
+        }
+        let Some(bytes) = range(data, rel.off, rel.size) else {
+            diag(
+                &mut diagnostics,
+                "relocation_table_out_of_range",
+                "relocation table exceeds file bounds",
+                Some(ri),
+                Some(rel.off),
+            );
+            continue;
+        };
+        let symtab = rel.link as usize;
+        if raw.get(symtab).is_none_or(|s| s.typ != 2 && s.typ != 11) {
+            diag(
+                &mut diagnostics,
+                "invalid_relocation_symbol_table",
+                "relocation section links to an invalid symbol table",
+                Some(ri),
+                None,
+            );
+            continue;
+        }
+        if rel.link as usize >= raw.len() {
+            diag(
+                &mut diagnostics,
+                "invalid_relocation_symbol_table",
+                "relocation section links to an invalid symbol table",
+                Some(ri),
+                None,
+            );
+            continue;
+        }
+        if rel.info as usize >= raw.len() {
+            diag(
+                &mut diagnostics,
+                "invalid_relocation_target_section",
+                "relocation section targets an invalid section",
+                Some(ri),
+                None,
+            );
+        }
+        for b in bytes.chunks_exact(rel.entsize as usize) {
+            let (off, info) = if is64 {
+                (endian.u64(&b[0..8]), endian.u64(&b[8..16]))
+            } else {
+                (
+                    u64::from(endian.u32(&b[0..4])),
+                    u64::from(endian.u32(&b[4..8])),
+                )
+            };
+            let (si, ty) = if is64 {
+                ((info >> 32) as usize, info as u32)
+            } else {
+                ((info >> 8) as usize, (info & 255) as u32)
+            };
+            let name = sym_lookup.get(&(symtab, si)).cloned();
+            if name.is_none() {
+                diag(
+                    &mut diagnostics,
+                    "unresolved_symbol",
+                    "relocation references a missing symbol",
+                    Some(ri),
+                    Some(off),
+                );
+            } else if name.as_deref() == Some("") {
+                diag(
+                    &mut diagnostics,
+                    "unresolved_symbol",
+                    "relocation references an unnamed symbol",
+                    Some(ri),
+                    Some(off),
+                );
+            }
+            let (arch, kind) = reloc_kind(machine, ty);
+            if kind == "unknown" {
+                diag(
+                    &mut diagnostics,
+                    "unsupported_relocation",
+                    "relocation type is not in the supported initial set",
+                    Some(ri),
+                    Some(off),
+                );
+            }
+            relocations.push(Relocation {
+                section: ri,
+                offset: off,
+                relocation_type: ty,
+                symbol_index: si,
+                symbol: name.clone(),
+                resolved: name.as_ref().is_some_and(|x| !x.is_empty()),
+                architecture: arch.into(),
+                kind: kind.into(),
+            });
+        }
+    }
+    let mut spans: Vec<(u64, u64, usize)> = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.typ != 8 && s.size > 0)
+        .filter_map(|(i, s)| s.off.checked_add(s.size).map(|end| (s.off, end, i)))
+        .collect();
+    spans.sort_unstable();
+    for w in spans.windows(2) {
+        if w[1].0 < w[0].1 {
+            diag(
+                &mut diagnostics,
+                "overlapping_sections",
+                format!("sections {} and {} overlap", w[0].2, w[1].2),
+                Some(w[1].2),
+                Some(w[1].0),
+            );
+        }
+    }
+    Report {
+        class: if is64 { "ELF64" } else { "ELF32" }.into(),
+        endian: if matches!(endian, Endian::Little) {
+            "little"
+        } else {
+            "big"
+        }
+        .into(),
+        machine,
+        sections,
+        symbols,
+        relocations,
+        diagnostics,
+    }
+}
+fn reloc_kind(machine: u16, ty: u32) -> (&'static str, &'static str) {
+    match (machine, ty) {
+        (3, 1) => ("x86", "R_386_32"),
+        (3, 2) => ("x86", "R_386_PC32"),
+        (3, 6) => ("x86", "R_386_GLOB_DAT"),
+        (3, 7) => ("x86", "R_386_JUMP_SLOT"),
+        (62, 1) => ("x86_64", "R_X86_64_64"),
+        (62, 2) => ("x86_64", "R_X86_64_PC32"),
+        (62, 4) => ("x86_64", "R_X86_64_PLT32"),
+        (62, 6) => ("x86_64", "R_X86_64_GLOB_DAT"),
+        (62, 7) => ("x86_64", "R_X86_64_JUMP_SLOT"),
+        (62, 8) => ("x86_64", "R_X86_64_RELATIVE"),
+        (183, 257) => ("aarch64", "R_AARCH64_ABS64"),
+        (183, 258) => ("aarch64", "R_AARCH64_ABS32"),
+        (183, 260) => ("aarch64", "R_AARCH64_PREL64"),
+        (183, 1025) => ("aarch64", "R_AARCH64_GLOB_DAT"),
+        (183, 1026) => ("aarch64", "R_AARCH64_JUMP_SLOT"),
+        _ => ("unknown", "unknown"),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -74,7 +624,11 @@ mod tests {
 
     // Relocatable ELF with a section-name table, a named symbol, and one REL[A] record.
     fn object(is64: bool, be: bool, machine: u16, ty: u32) -> Vec<u8> {
-        let (hdr, sh, sy, re) = if is64 { (64, 64, 24, 24) } else { (52, 40, 16, 8) };
+        let (hdr, sh, sy, re) = if is64 {
+            (64, 64, 24, 24)
+        } else {
+            (52, 40, 16, 8)
+        };
         let names = b"\0.shstrtab\0.strtab\0.symtab\0.reloc\0";
         let strings = b"\0target\0";
         let no = hdr;
@@ -86,52 +640,122 @@ mod tests {
         b[..16].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
         b[4] = if is64 { 2 } else { 1 };
         b[5] = if be { 2 } else { 1 };
-        put16(&mut b, 16, 1, be); put16(&mut b, 18, machine, be); put32(&mut b, 20, 1, be);
-        if is64 { put64(&mut b, 40, sho as u64, be); put16(&mut b, 52, 64, be); put16(&mut b, 58, sh as u16, be); put16(&mut b, 60, 5, be); put16(&mut b, 62, 1, be); }
-        else { put32(&mut b, 32, sho as u32, be); put16(&mut b, 40, 52, be); put16(&mut b, 46, sh as u16, be); put16(&mut b, 48, 5, be); put16(&mut b, 50, 1, be); }
-        b[no..no + names.len()].copy_from_slice(names); b[so..so + strings.len()].copy_from_slice(strings);
+        put16(&mut b, 16, 1, be);
+        put16(&mut b, 18, machine, be);
+        put32(&mut b, 20, 1, be);
+        if is64 {
+            put64(&mut b, 40, sho as u64, be);
+            put16(&mut b, 52, 64, be);
+            put16(&mut b, 58, sh as u16, be);
+            put16(&mut b, 60, 5, be);
+            put16(&mut b, 62, 1, be);
+        } else {
+            put32(&mut b, 32, sho as u32, be);
+            put16(&mut b, 40, 52, be);
+            put16(&mut b, 46, sh as u16, be);
+            put16(&mut b, 48, 5, be);
+            put16(&mut b, 50, 1, be);
+        }
+        b[no..no + names.len()].copy_from_slice(names);
+        b[so..so + strings.len()].copy_from_slice(strings);
         let sym = yo + sy;
-        if is64 { put32(&mut b, sym, 1, be); b[sym + 4] = 0x12; put16(&mut b, sym + 6, 1, be); put64(&mut b, sym + 8, 0x1234, be); put64(&mut b, sym + 16, 8, be); put64(&mut b, ro, 0x20, be); put64(&mut b, ro + 8, (1u64 << 32) | u64::from(ty), be); }
-        else { put32(&mut b, sym, 1, be); put32(&mut b, sym + 4, 0x1234, be); put32(&mut b, sym + 8, 8, be); b[sym + 12] = 0x12; put16(&mut b, sym + 14, 1, be); put32(&mut b, ro, 0x20, be); put32(&mut b, ro + 4, (1 << 8) | ty, be); }
-        let sections = [(1, 3, no, names.len(), 0, 0, 0), (11, 3, so, strings.len(), 0, 0, 0), (19, 2, yo, 2 * sy, 2, 1, sy), (27, if is64 { 4 } else { 9 }, ro, re, 3, 1, re)];
+        if is64 {
+            put32(&mut b, sym, 1, be);
+            b[sym + 4] = 0x12;
+            put16(&mut b, sym + 6, 1, be);
+            put64(&mut b, sym + 8, 0x1234, be);
+            put64(&mut b, sym + 16, 8, be);
+            put64(&mut b, ro, 0x20, be);
+            put64(&mut b, ro + 8, (1u64 << 32) | u64::from(ty), be);
+        } else {
+            put32(&mut b, sym, 1, be);
+            put32(&mut b, sym + 4, 0x1234, be);
+            put32(&mut b, sym + 8, 8, be);
+            b[sym + 12] = 0x12;
+            put16(&mut b, sym + 14, 1, be);
+            put32(&mut b, ro, 0x20, be);
+            put32(&mut b, ro + 4, (1 << 8) | ty, be);
+        }
+        let sections = [
+            (1, 3, no, names.len(), 0, 0, 0),
+            (11, 3, so, strings.len(), 0, 0, 0),
+            (19, 2, yo, 2 * sy, 2, 1, sy),
+            (27, if is64 { 4 } else { 9 }, ro, re, 3, 1, re),
+        ];
         for (i, (name, typ, off, size, link, info, ent)) in sections.into_iter().enumerate() {
-            let p = sho + (i + 1) * sh; put32(&mut b, p, name, be); put32(&mut b, p + 4, typ, be);
-            if is64 { put64(&mut b, p + 24, off as u64, be); put64(&mut b, p + 32, size as u64, be); put32(&mut b, p + 40, link, be); put32(&mut b, p + 44, info, be); put64(&mut b, p + 56, ent as u64, be); }
-            else { put32(&mut b, p + 16, off as u32, be); put32(&mut b, p + 20, size as u32, be); put32(&mut b, p + 24, link, be); put32(&mut b, p + 28, info, be); put32(&mut b, p + 36, ent as u32, be); }
+            let p = sho + (i + 1) * sh;
+            put32(&mut b, p, name, be);
+            put32(&mut b, p + 4, typ, be);
+            if is64 {
+                put64(&mut b, p + 24, off as u64, be);
+                put64(&mut b, p + 32, size as u64, be);
+                put32(&mut b, p + 40, link, be);
+                put32(&mut b, p + 44, info, be);
+                put64(&mut b, p + 56, ent as u64, be);
+            } else {
+                put32(&mut b, p + 16, off as u32, be);
+                put32(&mut b, p + 20, size as u32, be);
+                put32(&mut b, p + 24, link, be);
+                put32(&mut b, p + 28, info, be);
+                put32(&mut b, p + 36, ent as u32, be);
+            }
         }
         b
     }
 
     #[test]
     fn elf32_elf64_symbols_and_supported_relocations_decode() {
-        for (is64, be, machine, ty, kind) in [(false, false, 3, 2, "R_386_PC32"), (true, false, 62, 4, "R_X86_64_PLT32"), (true, true, 183, 257, "R_AARCH64_ABS64")] {
+        for (is64, be, machine, ty, kind) in [
+            (false, false, 3, 2, "R_386_PC32"),
+            (true, false, 62, 4, "R_X86_64_PLT32"),
+            (true, true, 183, 257, "R_AARCH64_ABS64"),
+        ] {
             let r = inspect(&object(is64, be, machine, ty));
-            assert!(r.diagnostics.is_empty()); assert_eq!(r.class, if is64 { "ELF64" } else { "ELF32" });
-            assert_eq!(r.endian, if be { "big" } else { "little" }); assert_eq!(r.symbols[1].name, "target");
-            assert_eq!(r.symbols[1].value, 0x1234); assert_eq!(r.relocations.len(), 1);
-            assert_eq!(r.relocations[0].symbol.as_deref(), Some("target")); assert!(r.relocations[0].resolved);
-            assert_eq!(r.relocations[0].kind, kind); assert_eq!(r.relocations[0].offset, 0x20);
+            assert!(r.diagnostics.is_empty());
+            assert_eq!(r.class, if is64 { "ELF64" } else { "ELF32" });
+            assert_eq!(r.endian, if be { "big" } else { "little" });
+            assert_eq!(r.symbols[1].name, "target");
+            assert_eq!(r.symbols[1].value, 0x1234);
+            assert_eq!(r.relocations.len(), 1);
+            assert_eq!(r.relocations[0].symbol.as_deref(), Some("target"));
+            assert!(r.relocations[0].resolved);
+            assert_eq!(r.relocations[0].kind, kind);
+            assert_eq!(r.relocations[0].offset, 0x20);
         }
     }
 
     #[test]
     fn unsupported_relocation_and_missing_symbol_are_diagnostics() {
-        let mut b = object(true, false, 62, 999); let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
-        let ro = u64::from_le_bytes(b[sho + 4 * 64 + 24..sho + 4 * 64 + 32].try_into().unwrap()) as usize;
-        put64(&mut b, ro + 8, (9u64 << 32) | 999, false); let r = inspect(&b);
-        assert_eq!(r.relocations[0].symbol_index, 9); assert!(!r.relocations[0].resolved);
-        assert_eq!(r.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), ["unresolved_symbol", "unsupported_relocation"]);
-        assert_eq!(r.diagnostics[0].section, Some(4)); assert_eq!(r.diagnostics[0].offset, Some(0x20));
+        let mut b = object(true, false, 62, 999);
+        let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        let ro = u64::from_le_bytes(b[sho + 4 * 64 + 24..sho + 4 * 64 + 32].try_into().unwrap())
+            as usize;
+        put64(&mut b, ro + 8, (9u64 << 32) | 999, false);
+        let r = inspect(&b);
+        assert_eq!(r.relocations[0].symbol_index, 9);
+        assert!(!r.relocations[0].resolved);
+        assert_eq!(
+            r.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["unresolved_symbol", "unsupported_relocation"]
+        );
+        assert_eq!(r.diagnostics[0].section, Some(4));
+        assert_eq!(r.diagnostics[0].offset, Some(0x20));
     }
 
     #[test]
     fn malformed_tables_and_truncated_headers_have_structured_codes() {
-        let mut b = object(true, false, 62, 1); put64(&mut b, 40, u64::MAX, false);
+        let mut b = object(true, false, 62, 1);
+        put64(&mut b, 40, u64::MAX, false);
         assert_eq!(inspect(&b).diagnostics[0].code, "invalid_section_table");
-        let mut b = object(true, false, 62, 1); let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
-        put64(&mut b, sho + 4 * 64 + 56, 0, false); let r = inspect(&b);
-        assert_eq!(r.diagnostics[0].code, "invalid_relocation_table"); assert_eq!(r.diagnostics[0].section, Some(4));
-        let r = inspect(b"\x7fELF\x02\x01"); assert_eq!(r.diagnostics[0].code, "truncated_header");
-        assert_eq!(r.diagnostics[0].offset, Some(6)); assert_eq!(inspect(b"hello").diagnostics[0].code, "invalid_magic");
+        let mut b = object(true, false, 62, 1);
+        let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        put64(&mut b, sho + 4 * 64 + 56, 0, false);
+        let r = inspect(&b);
+        assert_eq!(r.diagnostics[0].code, "invalid_relocation_table");
+        assert_eq!(r.diagnostics[0].section, Some(4));
+        let r = inspect(b"\x7fELF\x02\x01");
+        assert_eq!(r.diagnostics[0].code, "truncated_header");
+        assert_eq!(r.diagnostics[0].offset, Some(6));
+        assert_eq!(inspect(b"hello").diagnostics[0].code, "invalid_magic");
     }
 }
