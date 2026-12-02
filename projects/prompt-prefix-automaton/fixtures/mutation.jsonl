@@ -1,0 +1,5 @@
+{"op":"insert","id":"a","tokens":[1,2,3]}
+{"op":"insert","id":"b","tokens":[1,2,4]}
+{"op":"lookup","tokens":[1,2,3,9]}
+{"op":"remove","id":"b"}
+{"op":"descendants","prefix":[1]}
