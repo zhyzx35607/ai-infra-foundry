@@ -1,0 +1,10 @@
+{
+  "architecture": "aarch64",
+  "default_action": "kill",
+  "rules": [
+    { "syscall": "read", "action": "allow" },
+    { "syscall": "write", "action": "allow" },
+    { "syscall": "ioctl", "action": "errno", "args": [{ "op": "eq", "arg": 0, "value": 1 }] },
+    { "syscall": "execve", "action": "kill" }
+  ]
+}

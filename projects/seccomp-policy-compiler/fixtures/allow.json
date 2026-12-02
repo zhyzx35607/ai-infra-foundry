@@ -1,0 +1,10 @@
+{
+  "architecture": "x86_64",
+  "default_action": "errno",
+  "rules": [
+    { "syscall": "read", "action": "allow" },
+    { "syscall": "write", "action": "allow" },
+    { "syscall": "exit", "action": "allow" },
+    { "syscall": "exit_group", "action": "allow" }
+  ]
+}
