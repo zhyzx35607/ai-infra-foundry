@@ -62,8 +62,7 @@ fn main() {
     };
 
     if let Some(path) = args.fixture {
-        run_fixture(path, &manifest, &limits);
-        return;
+        std::process::exit(run_fixture(path, &manifest, &limits));
     }
 
     let component = args
@@ -88,21 +87,24 @@ fn read_manifest(path: PathBuf) -> Result<CapabilityManifest, Failure> {
     })
 }
 
-fn run_fixture(path: PathBuf, manifest: &CapabilityManifest, limits: &Limits) {
+fn run_fixture(path: PathBuf, manifest: &CapabilityManifest, limits: &Limits) -> i32 {
     let fixture = match fs::read(path)
         .map_err(|error| error.to_string())
         .and_then(|data| {
             serde_json::from_slice::<Fixture>(&data).map_err(|error| error.to_string())
         }) {
         Ok(fixture) => fixture,
-        Err(message) => fail(Failure::InvalidInput { message }, 2),
+        Err(message) => {
+            println!("{}", serde_json::json!({"error":Failure::InvalidInput { message }}));
+            return 2;
+        }
     };
     let mut authorizer = HostCallAuthorizer::new(manifest, limits);
     let mut remaining_fuel = limits.fuel;
     for call in fixture.calls {
         if remaining_fuel == 0 {
             emit_fixture_error(Failure::FuelExhausted, authorizer.decisions());
-            std::process::exit(1);
+            return 1;
         }
         remaining_fuel -= 1;
         let decision = authorizer.authorize(call);
@@ -113,13 +115,14 @@ fn run_fixture(path: PathBuf, manifest: &CapabilityManifest, limits: &Limits) {
                 },
                 authorizer.decisions(),
             );
-            std::process::exit(1);
+            return 1;
         }
     }
     println!(
         "{}",
         serde_json::json!({"result":"ok", "decisions":authorizer.decisions()})
     );
+    0
 }
 
 fn emit_fixture_error(error: Failure, decisions: &[wasm_capability_runtime::DecisionRecord]) {
