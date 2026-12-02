@@ -1,0 +1,43 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import schema_fuzz as fuzz
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = json.loads((ROOT / "fixtures/request.schema.json").read_text())
+
+
+def test_generation_is_stable_and_baseline_valid():
+    a = fuzz.generate(SCHEMA, 19)
+    b = fuzz.generate(SCHEMA, 19)
+    assert a == b
+    assert len({case["case_id"] for case in a}) == len(a)
+    assert a[0]["mutation"] == "valid_baseline"
+    assert fuzz.is_valid(SCHEMA, a[0]["body"])
+    assert {case["mutation"] for case in a} >= {"missing_field", "numeric_boundary", "string_limit", "array_boundary", "type_substitution"}
+
+
+def test_reducer_preserves_predicate_and_schema():
+    initial = {"account": "long-account", "count": 5}
+    reduced = fuzz.reduce_case(initial, lambda v: v.get("count", 0) >= 3, schema=SCHEMA)
+    assert reduced == {"account": "xx", "count": 3}
+    assert fuzz.is_valid(SCHEMA, reduced)
+
+
+def test_cli_jsonl_and_reducer(tmp_path):
+    schema_path = ROOT / "fixtures/request.schema.json"
+    one, two = tmp_path / "one.jsonl", tmp_path / "two.jsonl"
+    cmd = [sys.executable, str(ROOT / "schema_fuzz.py"), "generate", str(schema_path), "--seed", "42"]
+    subprocess.run([*cmd, "--output", str(one)], check=True)
+    subprocess.run([*cmd, "--output", str(two)], check=True)
+    assert one.read_bytes() == two.read_bytes()
+    baseline = json.loads(one.read_text().splitlines()[0])
+    body_path, reduced_path = tmp_path / "body.json", tmp_path / "reduced.json"
+    body_path.write_text(json.dumps({"account": "alpha", "count": 5, "labels": ["ok"], "options": {"enabled": True}}))
+    subprocess.run([sys.executable, str(ROOT / "schema_fuzz.py"), "reduce", str(body_path), "--predicate", "count >= 3", "--schema", str(schema_path), "--output", str(reduced_path)], check=True)
+    reduced = json.loads(reduced_path.read_text())
+    assert baseline["version"] == fuzz.VERSION and fuzz.is_valid(SCHEMA, baseline["body"])
+    assert reduced == {"account": "xx", "count": 3}
