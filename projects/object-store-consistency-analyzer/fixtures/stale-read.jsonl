@@ -1,0 +1,2 @@
+{"id":"put-1","key":"docs/a","client":"writer","time":1,"op":"put","value":"one"}
+{"id":"get-1","key":"docs/a","client":"reader","time":2,"op":"get","observed":"old","after":["put-1"]}
