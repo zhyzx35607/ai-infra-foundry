@@ -96,8 +96,10 @@ pub struct Summary {
     pub unresolved: usize,
     pub unsupported: usize,
     pub weak_bindings: usize,
-    pub by_type: HashMap<String, usize>,
-    pub by_severity: HashMap<String, usize>,
+    pub dynamic_relocation_count: usize,
+    pub dynamic_relocation_by_type: std::collections::BTreeMap<String, usize>,
+    pub by_type: std::collections::BTreeMap<String, usize>,
+    pub by_severity: std::collections::BTreeMap<String, usize>,
 }
 #[derive(Serialize)]
 pub struct DynamicEntry {
@@ -201,6 +203,12 @@ pub fn inspect_with_limits_and_sections(
         return r;
     }
     let class = data[4];
+    if data[6] != 1 {
+        diag(&mut diagnostics, "invalid_ident_version", "unsupported ELF identification version", None, Some(6));
+        let mut r = empty();
+        r.diagnostics = diagnostics;
+        return r;
+    }
     let endian = match data[5] {
         1 => Endian::Little,
         2 => Endian::Big,
@@ -245,6 +253,13 @@ pub fn inspect_with_limits_and_sections(
         return r;
     }
     let u16at = |o: usize| endian.u16(&data[o..o + 2]);
+    if endian.u32(&data[20..24]) != 1 {
+        diag(&mut diagnostics, "invalid_header_version", "unsupported ELF header version", None, Some(20));
+        let mut r = empty();
+        r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+        r.diagnostics = diagnostics;
+        return r;
+    }
     let machine = u16at(18);
     let (shoff, shentsize, mut shnum, mut shstrndx) = if is64 {
         (endian.u64(&data[40..48]), u16at(58), u16at(60), u16at(62))
@@ -441,8 +456,8 @@ pub fn inspect_with_limits_and_sections(
                 } else {
                     u64::from(endian.u32(&entry[4..8]))
                 };
-                let name = cstr(strings, value as usize);
-                if name.is_empty() {
+                let name = usize::try_from(value).ok().filter(|offset| *offset < strings.len()).map(|offset| cstr(strings, offset));
+                if name.as_deref().is_none_or(str::is_empty) {
                     diag(
                         &mut diagnostics,
                         "invalid_dynamic_dependency",
@@ -451,12 +466,13 @@ pub fn inspect_with_limits_and_sections(
                         Some(section.off + (index * n) as u64),
                     );
                 } else {
-                    dynamic_dependencies.push(name);
+                    dynamic_dependencies.push(name.expect("validated dependency string"));
                 }
             }
         }
     }
     let mut symbols = Vec::new();
+    let mut total_records = 0usize;
     let mut dynamic_entries = Vec::new();
     for (di, d) in raw.iter().enumerate().filter(|(_, s)| s.typ == 6) {
         let min = if is64 { 16 } else { 8 };
@@ -501,7 +517,7 @@ pub fn inspect_with_limits_and_sections(
                 break;
             }
             let string = if matches!(tag, 1 | 14 | 15 | 29) {
-                dynstr.map(|s| cstr(s, value as usize))
+                dynstr.and_then(|s| usize::try_from(value).ok().filter(|offset| *offset < s.len()).map(|offset| cstr(s, offset)))
             } else {
                 None
             };
@@ -525,7 +541,7 @@ pub fn inspect_with_limits_and_sections(
         if usize::try_from(t.entsize).ok().is_none_or(|n| n < min)
             || t.entsize == 0
             || t.size % t.entsize != 0
-            || t.size / t.entsize > max_records as u64
+            || t.size / t.entsize > max_records.saturating_sub(total_records) as u64
         {
             diag(
                 &mut diagnostics,
@@ -546,6 +562,7 @@ pub fn inspect_with_limits_and_sections(
             );
             continue;
         };
+        total_records = total_records.saturating_add((t.size / t.entsize) as usize);
         let Some(strsec) = raw.get(t.link as usize) else {
             diag(
                 &mut diagnostics,
@@ -632,11 +649,15 @@ pub fn inspect_with_limits_and_sections(
         }
     }
     let mut relocations = Vec::new();
+    let mut dynamic_relocation_sections = std::collections::HashSet::new();
     for (ri, rel) in raw
         .iter()
         .enumerate()
         .filter(|(_, s)| s.typ == 4 || s.typ == 9)
     {
+        if rel.info as usize == 0 || raw.get(rel.info as usize).is_some_and(|target| target.typ == 6) {
+            dynamic_relocation_sections.insert(ri);
+        }
         let min = if is64 {
             if rel.typ == 4 {
                 24
@@ -651,7 +672,7 @@ pub fn inspect_with_limits_and_sections(
         if usize::try_from(rel.entsize).ok().is_none_or(|n| n < min)
             || rel.entsize == 0
             || rel.size % rel.entsize != 0
-            || rel.size / rel.entsize > max_records as u64
+            || rel.size / rel.entsize > max_records.saturating_sub(total_records) as u64
         {
             diag(
                 &mut diagnostics,
@@ -672,6 +693,7 @@ pub fn inspect_with_limits_and_sections(
             );
             continue;
         };
+        total_records = total_records.saturating_add((rel.size / rel.entsize) as usize);
         let symtab = rel.link as usize;
         if raw.get(symtab).is_none_or(|s| s.typ != 2 && s.typ != 11) {
             diag(
@@ -814,6 +836,10 @@ pub fn inspect_with_limits_and_sections(
         }
         if relocation.severity == "warning" {
             summary.weak_bindings += 1;
+        }
+        if dynamic_relocation_sections.contains(&relocation.section) {
+            summary.dynamic_relocation_count += 1;
+            *summary.dynamic_relocation_by_type.entry(relocation.kind.clone()).or_default() += 1;
         }
     }
     Report {
@@ -1042,5 +1068,14 @@ mod tests {
                 .diagnostics
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn json_summary_order_is_deterministic() {
+        let report = inspect(&object(true, false, 62, 4));
+        let first = serde_json::to_string(&report).unwrap();
+        let second = serde_json::to_string(&report).unwrap();
+        assert_eq!(first, second);
+        assert!(first.find("R_X86_64_PLT32").is_some());
     }
 }
