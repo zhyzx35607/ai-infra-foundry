@@ -1,7 +1,10 @@
 # Streaming JSON Projector
 
-`streaming-json-projector` validates JSON incrementally and returns only selected paths. It supports JSON Pointer-like slash paths (`/user/name`), numeric array indices, and `*` for all array elements. Wildcard matches are returned as arrays in input order. Duplicate object keys use last-key-wins semantics and emit a diagnostic; absent selectors emit `missing_path`.
+`streaming-json-projector` validates JSON incrementally and returns values for compiled slash-path selectors. Numeric components select array indices, while `*` selects every array element. Wildcard matches are returned as arrays in input order. Duplicate object keys use last-key-wins semantics and produce a `duplicate_key` diagnostic. Absent selectors produce `missing_path`.
 
-The parser enforces maximum nesting depth, scalar/string token bytes, and total input bytes. It reports malformed input with a byte offset and includes bytes read and largest token buffer in successful results. Skipped values are parsed for validity and limits, but the parser currently constructs a temporary serde value for each subtree; thus the implementation is incremental over input but does not yet guarantee memory proportional only to selected paths.
+The parser retains only selected subtrees and bounded token buffers. It enforces maximum nesting depth, scalar/string token bytes, and total input bytes. Results report bytes read and the largest token buffer. JSONL mode processes one line at a time, with independent limits and diagnostics per record.
 
-Run `cargo run --offline -- json file.json /user/name /items/*/id`. JSONL mode processes one record per line with `jsonl` in place of `json`.
+```sh
+cargo run --manifest-path projects/streaming-json-projector/Cargo.toml -- json file.json /user/name /items/*/id
+cargo run --manifest-path projects/streaming-json-projector/Cargo.toml -- jsonl events.jsonl /event/type
+```
