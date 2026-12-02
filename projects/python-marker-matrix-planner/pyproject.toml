@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-marker-matrix-planner"
+version = "0.1.0"
+description = "Bounded offline Python dependency marker and environment matrix planner"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+python-marker-matrix-planner = "python_marker_matrix_planner.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

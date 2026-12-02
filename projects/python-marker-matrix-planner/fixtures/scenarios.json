@@ -1,0 +1,36 @@
+{
+  "matrix": {
+    "python_versions": ["3.9", "3.11"],
+    "implementations": ["cpython"],
+    "operating_systems": ["Linux", "Windows"],
+    "architectures": ["x86_64"]
+  },
+  "required_packages": ["base", "win-only"],
+  "requirements": [
+    {
+      "name": "base",
+      "version": "1",
+      "dependencies": [
+        {
+          "name": "win-only",
+          "version": "2",
+          "marker": "(sys_platform == 'win32' and python_version >= '3.10') or implementation_name == 'pypy'"
+        },
+        {
+          "name": "fallback",
+          "version": "1",
+          "marker": "python_version < '3.10'"
+        }
+      ]
+    },
+    {
+      "name": "base",
+      "version": "2",
+      "marker": "python_version >= '3.11'"
+    },
+    {
+      "name": "unsupported-example",
+      "marker": "python_abi == 'cp311'"
+    }
+  ]
+}
