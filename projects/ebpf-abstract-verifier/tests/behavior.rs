@@ -28,6 +28,7 @@ fn malformed_jump_and_bad_stack_are_rejected_at_instruction() {
     let mut p = Vec::new();
     p.extend(insn(0xb7, 1, 0, 7));
     p.extend(insn(0x7b, 0xa, -512, 0));
+    p.extend(insn(0xb7, 0, 0, 0));
     p.extend(insn(0x95, 0, 0, 0));
     assert!(verify(&p).accepted);
     let mut p = Vec::new();
@@ -53,7 +54,7 @@ fn nonterminating_cycle_is_rejected() {
 
 #[test]
 fn json_program_and_limits_have_stable_witnesses() {
-    let safe = parse_json_program(r#"[{"op":"mov","dst":1,"imm":7},{"op":"store","src":1,"off":-8},{"op":"load","dst":2,"off":-8},{"op":"exit"}]"#).unwrap();
+    let safe = parse_json_program(r#"[{"op":"mov","dst":1,"imm":7},{"op":"store","src":1,"off":-8},{"op":"load","dst":2,"off":-8},{"op":"mov","dst":0,"imm":0},{"op":"exit"}]"#).unwrap();
     assert!(verify(&safe).accepted);
 
     let unsafe_stack =
@@ -72,4 +73,27 @@ fn json_program_and_limits_have_stable_witnesses() {
     let limited = verify_with_limit(&bounded, 0);
     assert!(!limited.accepted);
     assert_eq!(limited.pc, None);
+}
+
+#[test]
+fn exit_register_and_frame_pointer_are_checked() {
+    let uninitialized_exit = verify(&insn(0x95, 0, 0, 0));
+    assert!(!uninitialized_exit.accepted);
+    assert_eq!(uninitialized_exit.pc, Some(0));
+    assert!(uninitialized_exit.message.contains("r0 is uninitialized"));
+
+    let write_frame_pointer = verify(&insn(0xb7, 10, 0, 0));
+    assert!(!write_frame_pointer.accepted);
+    assert_eq!(write_frame_pointer.pc, Some(0));
+}
+
+#[test]
+fn configured_limit_applies_to_bytecode() {
+    let mut bounded = Vec::new();
+    bounded.extend(insn(0xb7, 0, 0, 1));
+    bounded.extend(insn(0x95, 0, 0, 0));
+    let limited = verify_with_limit(&bounded, 1);
+    assert!(!limited.accepted);
+    assert_eq!(limited.pc, None);
+    assert!(limited.message.contains("state limit"));
 }

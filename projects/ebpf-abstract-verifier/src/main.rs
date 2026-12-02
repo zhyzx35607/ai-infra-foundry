@@ -1,4 +1,4 @@
-use ebpf_abstract_verifier::{parse_json_program, verify, verify_with_limit, DEFAULT_MAX_STATES};
+use ebpf_abstract_verifier::{parse_json_program, verify_with_limit, DEFAULT_MAX_STATES};
 use std::{env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -61,12 +61,9 @@ fn main() -> ExitCode {
             }
         }
     };
-    let r = if bytecode {
-        verify(&bytes)
-    } else {
-        verify_with_limit(&bytes, max_states)
-    };
-    println!("{{\"accepted\":{},\"instruction_count\":{},\"explored_states\":{},\"max_steps\":{},\"pc\":{},\"message\":\"{}\"}}",r.accepted,r.instruction_count,r.explored_states,r.max_steps,r.pc.map_or("null".into(),|pc|pc.to_string()),escape(&r.message));
+    let r = verify_with_limit(&bytes, max_states);
+    let diagnostics = r.diagnostics.iter().map(|d| format!("{{\"pc\":{},\"message\":\"{}\"}}", d.pc.map_or("null".into(), |pc| pc.to_string()), escape(&d.message))).collect::<Vec<_>>().join(",");
+    println!("{{\"accepted\":{},\"instruction_count\":{},\"explored_states\":{},\"max_steps\":{},\"pc\":{},\"message\":\"{}\",\"diagnostics\":[{}]}}",r.accepted,r.instruction_count,r.explored_states,r.max_steps,r.pc.map_or("null".into(),|pc|pc.to_string()),escape(&r.message),diagnostics);
     if r.accepted {
         ExitCode::SUCCESS
     } else {
@@ -80,6 +77,8 @@ fn escape(s: &str) -> String {
             '\\' => "\\\\".chars().collect(),
             '\n' => "\\n".chars().collect(),
             '\r' => "\\r".chars().collect(),
+            '\t' => "\\t".chars().collect(),
+            c if c < ' ' => format!("\\u{:04x}", c as u32).chars().collect(),
             _ => vec![c],
         })
         .collect()

@@ -82,6 +82,11 @@ pub enum Instruction {
     Exit,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub pc: Option<usize>,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub accepted: bool,
     pub instruction_count: usize,
@@ -89,6 +94,7 @@ pub struct Report {
     pub max_steps: u64,
     pub message: String,
     pub pc: Option<usize>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 fn reg_ok(reg: u8, pc: usize) -> Result<(), VerifyError> {
@@ -118,6 +124,9 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>, VerifyError> {
         let insn = match code {
             0xb7 if src == 0 && off == 0 => {
                 reg_ok(dst, pc)?;
+                if dst == 10 {
+                    return Err(VerifyError::at(pc, "r10 is read-only"));
+                }
                 Instruction::MovImm { dst, imm }
             }
             0x07 | 0x17 if src == 0 && off == 0 => {
@@ -209,6 +218,7 @@ impl Range {
 #[derive(Clone, PartialEq, Eq)]
 struct State {
     regs: [Range; 11],
+    reg_init: [bool; 11],
     initialized: [bool; 64],
     steps: u64,
 }
@@ -219,16 +229,20 @@ impl State {
         regs[10] = Range::exact(0);
         Self {
             regs,
+            reg_init: [false; 11],
             initialized: [false; 64],
             steps: 0,
         }
     }
     fn merge(&mut self, x: &Self) {
+        let prior_regs = self.reg_init;
+        let prior_stack = self.initialized;
         for i in 0..10 {
             self.regs[i] = self.regs[i].join(x.regs[i]);
+            self.reg_init[i] = prior_regs[i] && x.reg_init[i];
         }
         for i in 0..64 {
-            self.initialized[i] &= x.initialized[i];
+            self.initialized[i] = prior_stack[i] && x.initialized[i];
         }
         self.steps = self.steps.max(x.steps);
     }
@@ -339,6 +353,7 @@ fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), Ver
     states[0] = Some(State::initial());
     let mut q = VecDeque::from([0]);
     let mut updates = 0usize;
+    let mut explored = 0usize;
     let mut max_steps = 0;
     while let Some(pc) = q.pop_front() {
         updates += 1;
@@ -346,14 +361,24 @@ fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), Ver
             return Err(VerifyError::at(pc, "analysis state limit exceeded"));
         }
         let mut s = states[pc].clone().expect("queued state");
+        explored += 1;
         s.steps = s.steps.saturating_add(1);
         max_steps = max_steps.max(s.steps);
         match insns[pc] {
-            Instruction::MovImm { dst, imm } => s.regs[dst as usize] = Range::exact(i64::from(imm)),
+            Instruction::MovImm { dst, imm } => {
+                s.regs[dst as usize] = Range::exact(i64::from(imm));
+                s.reg_init[dst as usize] = true;
+            }
             Instruction::AddImm { dst, imm } => {
+                if !s.reg_init[dst as usize] {
+                    return Err(VerifyError::at(pc, format!("read from uninitialized register r{dst}")));
+                }
                 s.regs[dst as usize] = s.regs[dst as usize].add(i64::from(imm))
             }
             Instruction::SubImm { dst, imm } => {
+                if !s.reg_init[dst as usize] {
+                    return Err(VerifyError::at(pc, format!("read from uninitialized register r{dst}")));
+                }
                 s.regs[dst as usize] = s.regs[dst as usize].add(-i64::from(imm))
             }
             Instruction::LoadStack { dst, off } => {
@@ -365,6 +390,7 @@ fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), Ver
                     ));
                 }
                 s.regs[dst as usize] = Range::UNKNOWN;
+                s.reg_init[dst as usize] = true;
             }
             Instruction::StoreStack { src: _, off } => {
                 let slot = check_stack(pc, off)?;
@@ -379,6 +405,9 @@ fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), Ver
             off,
         } = insns[pc]
         {
+            if !s.reg_init[dst as usize] {
+                return Err(VerifyError::at(pc, format!("read from uninitialized register r{dst}")));
+            }
             let (take, fall) = branch(cond, s.regs[dst as usize], i64::from(imm));
             if let Some((_header, iterations)) = loops.get(&pc).copied() {
                 if s.regs[dst as usize].hi <= 0 {
@@ -419,12 +448,15 @@ fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), Ver
             }
             propagate(target, &s, &mut states, &mut q);
         } else {
+            if matches!(insns[pc], Instruction::Exit) && !s.reg_init[0] {
+                return Err(VerifyError::at(pc, "exit value r0 is uninitialized"));
+            }
             for &to in &graph[pc] {
                 propagate(to, &s, &mut states, &mut q);
             }
         }
     }
-    Ok((states.iter().filter(|s| s.is_some()).count(), max_steps))
+    Ok((explored, max_steps))
 }
 fn validate_loops(insns: &[Instruction]) -> Result<BTreeMap<usize, (usize, u64)>, VerifyError> {
     let mut loops = BTreeMap::new();
@@ -493,14 +525,16 @@ pub fn verify_with_limit(bytes: &[u8], max_states: usize) -> Report {
             max_steps: steps,
             message: "all reachable paths terminate; register and stack accesses are safe".into(),
             pc: None,
+            diagnostics: Vec::new(),
         },
         Err(e) => Report {
             accepted: false,
             instruction_count: bytes.len() / 8,
             explored_states: 0,
             max_steps: 0,
-            message: e.reason,
+            message: e.reason.clone(),
             pc: e.pc,
+            diagnostics: vec![Diagnostic { pc: e.pc, message: e.reason.clone() }],
         },
     }
 }
