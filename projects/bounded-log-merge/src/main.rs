@@ -45,16 +45,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|p| std::fs::File::open(p).map(BufReader::new))
         .collect::<Result<Vec<_>, _>>()?;
-    let stats = SIDE
-        .with(|cell| {
-            let path = cell.borrow().clone();
-            let mut side: Box<dyn io::Write> = match path {
-                Some(p) => Box::new(std::fs::File::create(p)?),
-                None => Box::new(io::sink()),
-            };
-            merge(readers, &mut io::stdout().lock(), &mut side, &c)
-        })
-        .map_err(|e| e)?;
+    let stats = SIDE.with(|cell| {
+        let path = cell.borrow().clone();
+        let mut side: Box<dyn io::Write> = match path {
+            Some(p) => Box::new(std::fs::File::create(p)?),
+            None => Box::new(io::sink()),
+        };
+        merge(readers, &mut io::stdout().lock(), &mut side, &c)
+    })?;
     serde_json::to_writer(io::stderr().lock(), &stats)?;
     eprintln!();
     Ok(())

@@ -81,7 +81,7 @@ struct Input<R> {
 fn next<R: BufRead>(input: &mut Input<R>, source: usize, max: usize) -> io::Result<Option<Entry>> {
     loop {
         input.line.clear();
-        let mut limited = input.reader.by_ref().take(max as u64 + 1);
+        let mut limited = io::Read::take(&mut input.reader, max as u64 + 1);
         let n = limited.read_until(b'\n', &mut input.line)?;
         if n == 0 {
             input.ended = true;
@@ -225,7 +225,7 @@ pub fn merge<R: BufRead, W: Write, S: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
-    fn readers(xs: &[&str]) -> Vec<Cursor<&[u8]>> {
+    fn readers<'a>(xs: &[&'a str]) -> Vec<Cursor<&'a [u8]>> {
         xs.iter().map(|s| Cursor::new(s.as_bytes())).collect()
     }
     #[test]
@@ -243,10 +243,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.merged, 4);
-        assert!(
-            String::from_utf8(out).unwrap().find("a").unwrap()
-                < String::from_utf8(out).unwrap().find("b").unwrap()
-        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.find("a").unwrap() < output.find("b").unwrap());
         assert!(s.peak_records <= 2);
     }
     #[test]
@@ -256,9 +254,11 @@ mod tests {
             (LatePolicy::SideOutput, 1, 0, 1),
             (LatePolicy::Accept, 2, 0, 0),
         ] {
-            let mut c = Config::default();
-            c.watermark = Some(2);
-            c.late_policy = policy;
+            let c = Config {
+                watermark: Some(2),
+                late_policy: policy,
+                ..Config::default()
+            };
             let mut o = Vec::new();
             let mut s = Vec::new();
             let stats = merge(
