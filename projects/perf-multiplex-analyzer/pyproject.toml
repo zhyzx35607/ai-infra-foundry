@@ -1,0 +1,9 @@
+[project]
+name = "perf-multiplex-analyzer"
+version = "0.1.0"
+description = "Offline Linux perf multiplexing accuracy analyzer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+perf-multiplex = "perf_multiplex.cli:main"
