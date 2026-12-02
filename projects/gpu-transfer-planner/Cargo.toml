@@ -1,0 +1,18 @@
+[package]
+name = "gpu-transfer-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic host-device transfer and pinned-buffer reuse planner"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "gpu_transfer_planner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu-transfer-planner"
+path = "src/main.rs"

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "device": { "name": "fixture-link", "bandwidth_gbs": 24, "launch_us": 8, "sync_us": 2, "pageable_stage_gbs": 18 },
+  "transfers": [
+    { "id": "weights", "bytes": 1048576, "direction": "host_to_device", "reuse_interval": 8, "alignment": 4096, "sync_points": 1 },
+    { "id": "results", "bytes": 262144, "direction": "device_to_host", "reuse_interval": 2, "alignment": 256, "sync_points": 1 }
+  ]
+}
