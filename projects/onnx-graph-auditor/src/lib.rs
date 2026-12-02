@@ -110,7 +110,7 @@ impl<'a> Wire<'a> {
         Ok((n, w))
     }
     fn bytes(&mut self, limit: usize) -> Result<&'a [u8], String> {
-        let n = self.varint()? as usize;
+        let n = usize::try_from(self.varint()?).map_err(|_| "length overflow")?;
         if n > limit {
             return Err("length exceeds parser limit".into());
         }
@@ -129,7 +129,7 @@ impl<'a> Wire<'a> {
             }
             1 => self.pos = self.pos.checked_add(8).ok_or("offset overflow")?,
             2 => {
-                let n = self.varint()? as usize;
+                let n = usize::try_from(self.varint()?).map_err(|_| "length overflow")?;
                 self.pos = self.pos.checked_add(n).ok_or("offset overflow")?;
             }
             5 => self.pos = self.pos.checked_add(4).ok_or("offset overflow")?,
@@ -332,7 +332,13 @@ fn operator_since(domain: &str, op: &str) -> Option<i64> {
     // Latest schema introduction versions for the common ONNX operator set.
     // Values track ONNX OpSchema::since_version; aliases use the default domain.
     let version = match (domain, op) {
-        ("", "Identity" | "Relu" | "Sigmoid" | "Tanh" | "Add" | "Sub" | "Mul" | "Div" | "MatMul" | "Gemm" | "Conv" | "MaxPool" | "AveragePool" | "Flatten" | "Reshape" | "Transpose" | "Concat" | "Softmax" | "Shape" | "Gather" | "Cast" | "Squeeze" | "Unsqueeze" | "Slice" | "ReduceMean" | "BatchNormalization") => 1,
+        (
+            "",
+            "Identity" | "Relu" | "Sigmoid" | "Tanh" | "Add" | "Sub" | "Mul" | "Div" | "MatMul"
+            | "Gemm" | "Conv" | "MaxPool" | "AveragePool" | "Flatten" | "Reshape" | "Transpose"
+            | "Concat" | "Softmax" | "Shape" | "Gather" | "Cast" | "Squeeze" | "Unsqueeze"
+            | "Slice" | "ReduceMean" | "BatchNormalization",
+        ) => 1,
         ("", "If" | "Loop" | "Scan") => 1,
         ("", "BitShift") => 11,
         _ => return None,
@@ -364,7 +370,8 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
                     0,
                 )?;
             } else if f == 8 {
-                let (domain, version) = parse_opset(w.bytes(limits.tensor_metadata_bytes)?, limits)?;
+                let (domain, version) =
+                    parse_opset(w.bytes(limits.tensor_metadata_bytes)?, limits)?;
                 model.opsets.insert(domain, version);
             } else {
                 w.skip(ww)?
@@ -506,9 +513,21 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
         }
         let imported = opsets.get(&n.domain).copied();
         match (imported, operator_since(&n.domain, &n.op)) {
-            (_, None) => diags.push(diag("E_OP_UNKNOWN", &path, "operator is not present in the known ONNX schemas")),
-            (None, Some(_)) => diags.push(diag("E_OPSET_MISSING", &path, "operator domain has no opset import")),
-            (Some(v), Some(since)) if v < since => diags.push(diag("E_OPSET_UNSUPPORTED", &path, "operator is unsupported by the imported opset version")),
+            (_, None) => diags.push(diag(
+                "E_OP_UNKNOWN",
+                &path,
+                "operator is not present in the known ONNX schemas",
+            )),
+            (None, Some(_)) => diags.push(diag(
+                "E_OPSET_MISSING",
+                &path,
+                "operator domain has no opset import",
+            )),
+            (Some(v), Some(since)) if v < since => diags.push(diag(
+                "E_OPSET_UNSUPPORTED",
+                &path,
+                "operator is unsupported by the imported opset version",
+            )),
             _ => {}
         }
         for input in &n.inputs {
@@ -583,7 +602,16 @@ pub fn audit_file(path: impl AsRef<Path>, limits: &Limits) -> io::Result<Report>
             diagnostics: vec![diag("E_FILE_LIMIT", "model", "file size limit exceeded")],
         });
     }
-    let mut bytes = Vec::with_capacity(size as usize);
+    let capacity = usize::try_from(size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "model size does not fit memory address space",
+        )
+    })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
     f.take(limits.file_bytes + 1).read_to_end(&mut bytes)?;
     Ok(audit_bytes(&bytes, limits))
 }
@@ -644,11 +672,33 @@ mod tests {
         let report = audit_bytes(&model(false), &limits);
         assert_eq!(report.diagnostics[0].code, "E_FILE_LIMIT");
     }
+
+    #[test]
+    fn enforces_node_and_nested_field_metadata_bounds() {
+        let node_limited = Limits {
+            nodes: 1,
+            ..Limits::default()
+        };
+        let report = audit_bytes(&model(false), &node_limited);
+        assert_eq!(report.diagnostics[0].code, "E_PROTOBUF");
+        assert!(report.diagnostics[0].message.contains("node limit"));
+
+        let metadata_limited = Limits {
+            tensor_metadata_bytes: 1,
+            ..Limits::default()
+        };
+        let report = audit_bytes(&model(false), &metadata_limited);
+        assert_eq!(report.diagnostics[0].code, "E_PROTOBUF");
+        assert!(report.diagnostics[0].message.contains("parser limit"));
+    }
     #[test]
     fn reports_unknown_operator_and_schema_version_mismatch() {
         let mut unknown = model(false);
         let marker = b"Identity";
-        let pos = unknown.windows(marker.len()).position(|w| w == marker).unwrap();
+        let pos = unknown
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
         unknown.splice(pos..pos + marker.len(), b"Unknown!".iter().copied());
         let report = audit_bytes(&unknown, &Limits::default());
         assert!(report.diagnostics.iter().any(|d| d.code == "E_OP_UNKNOWN"));
@@ -657,9 +707,15 @@ mod tests {
         let pos = unsupported.iter().rposition(|&b| b == 13).unwrap();
         unsupported[pos] = 10;
         let marker = b"Identity";
-        let pos = unsupported.windows(marker.len()).position(|w| w == marker).unwrap();
+        let pos = unsupported
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
         unsupported.splice(pos..pos + marker.len(), b"BitShift".iter().copied());
         let report = audit_bytes(&unsupported, &Limits::default());
-        assert!(report.diagnostics.iter().any(|d| d.code == "E_OPSET_UNSUPPORTED"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_OPSET_UNSUPPORTED"));
     }
 }
