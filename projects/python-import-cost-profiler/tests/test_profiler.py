@@ -5,21 +5,18 @@ import pytest
 from import_cost_profiler.profiler import ProfileError, capture, diff, load_profile
 
 
-def test_capture_fixture_records_tree_and_metadata():
+def test_capture_fixture_records_tree_and_import_call_metrics():
     result = capture("import synthetic_app.entry; import synthetic_app.entry", cwd="tests/fixtures")
     rows = {row["module"]: row for row in result["modules"]}
     assert "synthetic_app.entry" in rows
     assert "synthetic_app.leaf" in rows
     # CPython reports leaf as a sibling while entry's inclusive duration covers its load.
     assert rows["synthetic_app.entry"]["inclusive_us"] >= rows["synthetic_app.entry"]["self_us"]
-    assert rows["synthetic_app.entry"]["inclusive_us"] >= rows["synthetic_app.entry"]["self_us"]
     assert result["metadata"]["python"] and result["metadata"]["platform"]
-    assert result["cached_imports"] == {
-        "available": False,
-        "count": None,
-        "time_us": None,
-        "reason": "CPython importtime excludes sys.modules cache hits",
-    }
+    cached = result["cached_imports"]
+    first = result["first_imports"]
+    assert cached["count"] >= 1 and first["count"] >= 1
+    assert isinstance(cached["time_us"], int) and isinstance(first["time_us"], int)
 
 
 def test_diff_is_stable_and_thresholded():

@@ -15,6 +15,32 @@ from typing import Any
 
 _RECORD = re.compile(r"^import time:(?P<indent> *)(?P<self>[0-9]+) \|\s*(?P<inclusive>[0-9]+) \| (?P<module>.+?)\s*$")
 SCHEMA = "python-import-cost-profile/v1"
+_METRICS_MARKER = "__IMPORT_COST_METRICS__="
+
+
+def _instrumented_code(code: str) -> str:
+    """Run user code with __import__ calls timed and classified in the child process."""
+    return f'''\
+import builtins as _ic_builtins, json as _ic_json, sys as _ic_sys, time as _ic_time
+_ic_original = _ic_builtins.__import__
+_ic_cache = {{"count": 0, "time_us": 0}}
+_ic_first = {{"count": 0, "time_us": 0}}
+def _ic_import(name, globals=None, locals=None, fromlist=(), level=0):
+    _ic_cached = name in _ic_sys.modules
+    _ic_started = _ic_time.perf_counter_ns()
+    try:
+        return _ic_original(name, globals, locals, fromlist, level)
+    finally:
+        _ic_elapsed = (_ic_time.perf_counter_ns() - _ic_started) // 1000
+        _ic_stats = _ic_cache if _ic_cached else _ic_first
+        _ic_stats["count"] += 1
+        _ic_stats["time_us"] += _ic_elapsed
+_ic_builtins.__import__ = _ic_import
+try:
+    exec(compile({code!r}, "<profiled-code>", "exec"), {{"__name__": "__main__"}})
+finally:
+    _ic_sys.stderr.write({_METRICS_MARKER!r} + _ic_json.dumps({{"cached_imports": _ic_cache, "first_imports": _ic_first}}) + "\\n")
+'''
 
 
 class ProfileError(ValueError):
@@ -72,7 +98,7 @@ def capture(code: str, *, python: str = sys.executable, timeout: float = 10.0,
         raise ProfileError("code must be a non-empty string")
     if timeout <= 0 or timeout > 300:
         raise ProfileError("timeout must be greater than 0 and at most 300 seconds")
-    args = [python, "-X", "importtime", *(extra_args or []), "-c", code]
+    args = [python, "-X", "importtime", *(extra_args or []), "-c", _instrumented_code(code)]
     started = time.time()
     try:
         result = subprocess.run(args, cwd=cwd, env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -84,15 +110,20 @@ def capture(code: str, *, python: str = sys.executable, timeout: float = 10.0,
     if result.returncode:
         detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown error"
         raise ProfileError(f"profile subprocess exited with status {result.returncode}: {detail}")
+    metric_lines = [line[len(_METRICS_MARKER):] for line in result.stderr.splitlines()
+                    if line.startswith(_METRICS_MARKER)]
+    if len(metric_lines) != 1:
+        raise ProfileError("profile subprocess produced no import metrics")
+    try:
+        metrics = json.loads(metric_lines[0])
+    except json.JSONDecodeError as exc:
+        raise ProfileError("profile subprocess produced malformed import metrics") from exc
     records = parse_importtime(result.stderr)
     tree = aggregate(records)
-    # CPython's importtime output omits sys.modules cache hits, so this is not measurable here.
     return {"schema": SCHEMA, "metadata": {"python": sys.version, "executable": python,
             "platform": platform.platform(), "implementation": platform.python_implementation(),
             "invocation": args, "cwd": os.path.abspath(cwd or os.getcwd()), "duration_seconds": time.time() - started,
-            "returncode": result.returncode}, **tree,
-            "cached_imports": {"available": False, "count": None, "time_us": None,
-                               "reason": "CPython importtime excludes sys.modules cache hits"}}
+            "returncode": result.returncode}, **tree, **metrics}
 
 
 def load_profile(path: str | Path) -> dict[str, Any]:
