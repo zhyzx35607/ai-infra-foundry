@@ -11,3 +11,5 @@ cargo run --release --offline --manifest-path projects/otel-spanlink-reconstruct
 ```
 
 The benchmark emits input bytes, elapsed time, throughput, and an estimated peak working-set size based on the input buffer, span/graph arrays, and attribution storage. Output JSON sorts spans, edges, and diagnostics for repeatability.
+
+Run the behavioral checks with `cargo test --offline --manifest-path projects/otel-spanlink-reconstructor/Cargo.toml`. They cover bounded ingestion, parent and link paths, cycle rejection, clock skew, missing spans, and deterministic output.
