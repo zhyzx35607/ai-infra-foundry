@@ -1,5 +1,5 @@
-{"syscall":"read","args":[3,4096,128]}
-{"syscall":"openat","args":[4294967196,0,1]}
-{"syscall":"openat","args":[4294967196,0,5]}
-{"syscall":"openat","args":[4294967196,0,2]}
-{"syscall":"write","args":[1,4096,64]}
+{"arch":"x86_64","syscall":"read","args":[0,4096,128]}
+{"arch":"x86_64","syscall":"write","args":[1,4096,128]}
+{"arch":"x86_64","syscall":"read","args":[0,8192,64]}
+{"arch":"aarch64","syscall":"read","args":[0,4096,128]}
+{"arch":"x86_64","syscall":"mystery","args":[]}

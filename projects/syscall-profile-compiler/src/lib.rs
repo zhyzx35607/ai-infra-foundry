@@ -1,449 +1,463 @@
+pub mod minimizer;
+
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Read};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_RULES: usize = 10_000;
-pub const MAX_TRACE_RECORDS: usize = 100_000;
-pub const MAX_SYSCALL_NAME: usize = 64;
-pub const MAX_ARGUMENT_INDEX: u8 = 5;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_EVENTS: usize = 100_000;
+pub const MAX_PROGRAM_INSNS: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
-    Allow,
-    Deny,
+pub enum Architecture {
+    X86_64,
+    Aarch64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Predicate {
-    Eq { arg: u8, value: u64 },
-    MaskedEq { arg: u8, mask: u64, value: u64 },
-    Range { arg: u8, min: u64, max: u64 },
-}
-
-impl Predicate {
-    fn validate(&self) -> Result<(), String> {
-        match *self {
-            Predicate::Eq { arg, .. } if arg > MAX_ARGUMENT_INDEX => {
-                Err(format!("argument index {arg} exceeds {MAX_ARGUMENT_INDEX}"))
-            }
-            Predicate::MaskedEq { arg, mask, value } => {
-                if arg > MAX_ARGUMENT_INDEX {
-                    return Err(format!("argument index {arg} exceeds {MAX_ARGUMENT_INDEX}"));
-                }
-                if mask == 0 {
-                    return Err("masked_eq mask must be nonzero".into());
-                }
-                if value & !mask != 0 {
-                    return Err("masked_eq value has bits outside mask".into());
-                }
-                Ok(())
-            }
-            Predicate::Range { arg, min, max } => {
-                if arg > MAX_ARGUMENT_INDEX {
-                    return Err(format!("argument index {arg} exceeds {MAX_ARGUMENT_INDEX}"));
-                }
-                if min > max {
-                    return Err("range min exceeds max".into());
-                }
-                Ok(())
-            }
-            Predicate::Eq { .. } => Ok(()),
+impl Architecture {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "x86_64" | "amd64" => Some(Self::X86_64),
+            "aarch64" | "arm64" => Some(Self::Aarch64),
+            _ => None,
         }
     }
-    fn matches(&self, args: &[u64; 6]) -> bool {
-        match *self {
-            Predicate::Eq { arg, value } => args[arg as usize] == value,
-            Predicate::MaskedEq { arg, mask, value } => args[arg as usize] & mask == value,
-            Predicate::Range { arg, min, max } => (min..=max).contains(&args[arg as usize]),
-        }
+    pub fn syscall_number(self, name: &str) -> Option<u32> {
+        let table: &[(&str, u32)] = match self {
+            Self::X86_64 => &[
+                ("read", 0),
+                ("write", 1),
+                ("open", 2),
+                ("close", 3),
+                ("stat", 4),
+                ("fstat", 5),
+                ("mmap", 9),
+                ("mprotect", 10),
+                ("munmap", 11),
+                ("brk", 12),
+                ("rt_sigaction", 13),
+                ("rt_sigprocmask", 14),
+                ("ioctl", 16),
+                ("pread64", 17),
+                ("readv", 19),
+                ("writev", 20),
+                ("access", 21),
+                ("pipe", 22),
+                ("select", 23),
+                ("sched_yield", 24),
+                ("mremap", 25),
+                ("dup", 32),
+                ("dup2", 33),
+                ("nanosleep", 35),
+                ("getpid", 39),
+                ("socket", 41),
+                ("connect", 42),
+                ("accept", 43),
+                ("sendto", 44),
+                ("recvfrom", 45),
+                ("sendmsg", 46),
+                ("recvmsg", 47),
+                ("shutdown", 48),
+                ("bind", 49),
+                ("listen", 50),
+                ("getsockname", 51),
+                ("getpeername", 52),
+                ("socketpair", 53),
+                ("setsockopt", 54),
+                ("getsockopt", 55),
+                ("clone", 56),
+                ("fork", 57),
+                ("vfork", 58),
+                ("execve", 59),
+                ("exit", 60),
+                ("wait4", 61),
+                ("kill", 62),
+                ("uname", 63),
+                ("fcntl", 72),
+                ("fsync", 74),
+                ("fdatasync", 75),
+                ("truncate", 76),
+                ("ftruncate", 77),
+                ("getcwd", 79),
+                ("chdir", 80),
+                ("rename", 82),
+                ("mkdir", 83),
+                ("rmdir", 84),
+                ("unlink", 87),
+                ("readlink", 89),
+                ("chmod", 90),
+                ("fchmod", 91),
+                ("getuid", 102),
+                ("getgid", 104),
+                ("geteuid", 107),
+                ("getegid", 108),
+                ("getppid", 110),
+                ("arch_prctl", 158),
+                ("gettid", 186),
+                ("futex", 202),
+                ("set_tid_address", 218),
+                ("clock_gettime", 228),
+                ("exit_group", 231),
+                ("openat", 257),
+                ("newfstatat", 262),
+                ("readlinkat", 267),
+                ("set_robust_list", 273),
+                ("prlimit64", 302),
+                ("getrandom", 318),
+                ("memfd_create", 319),
+                ("execveat", 322),
+                ("statx", 332),
+            ],
+            Self::Aarch64 => &[
+                ("io_setup", 0),
+                ("io_destroy", 1),
+                ("io_submit", 2),
+                ("io_cancel", 3),
+                ("io_getevents", 4),
+                ("setxattr", 5),
+                ("lsetxattr", 6),
+                ("fsetxattr", 7),
+                ("getxattr", 8),
+                ("lgetxattr", 9),
+                ("fgetxattr", 10),
+                ("listxattr", 11),
+                ("llistxattr", 12),
+                ("flistxattr", 13),
+                ("removexattr", 14),
+                ("lremovexattr", 15),
+                ("fremovexattr", 16),
+                ("getcwd", 17),
+                ("eventfd2", 19),
+                ("epoll_create1", 20),
+                ("epoll_ctl", 21),
+                ("epoll_pwait", 22),
+                ("dup", 23),
+                ("dup3", 24),
+                ("fcntl", 25),
+                ("ioctl", 29),
+                ("mkdirat", 34),
+                ("unlinkat", 35),
+                ("symlinkat", 36),
+                ("linkat", 37),
+                ("renameat", 38),
+                ("umount2", 39),
+                ("mount", 40),
+                ("fstat", 80),
+                ("ftruncate", 46),
+                ("openat", 56),
+                ("close", 57),
+                ("pipe2", 59),
+                ("read", 63),
+                ("write", 64),
+                ("readv", 65),
+                ("writev", 66),
+                ("pread64", 67),
+                ("pwrite64", 68),
+                ("sendfile", 71),
+                ("pselect6", 72),
+                ("ppoll", 73),
+                ("signalfd4", 74),
+                ("vmsplice", 75),
+                ("splice", 76),
+                ("tee", 77),
+                ("readlinkat", 78),
+                ("fstatat", 79),
+                ("fstatfs", 44),
+                ("fsync", 82),
+                ("fdatasync", 83),
+                ("exit", 93),
+                ("exit_group", 94),
+                ("set_tid_address", 96),
+                ("futex", 98),
+                ("nanosleep", 101),
+                ("clock_gettime", 113),
+                ("sched_yield", 124),
+                ("kill", 129),
+                ("uname", 160),
+                ("getpid", 172),
+                ("getppid", 173),
+                ("getuid", 174),
+                ("geteuid", 175),
+                ("getgid", 176),
+                ("getegid", 177),
+                ("gettid", 178),
+                ("socket", 198),
+                ("socketpair", 199),
+                ("bind", 200),
+                ("listen", 201),
+                ("accept", 202),
+                ("connect", 203),
+                ("getsockname", 204),
+                ("getpeername", 205),
+                ("sendto", 206),
+                ("recvfrom", 207),
+                ("setsockopt", 208),
+                ("getsockopt", 209),
+                ("shutdown", 210),
+                ("sendmsg", 211),
+                ("recvmsg", 212),
+                ("brk", 214),
+                ("munmap", 215),
+                ("clone", 220),
+                ("execve", 221),
+                ("mmap", 222),
+                ("mprotect", 226),
+                ("prlimit64", 261),
+                ("getrandom", 278),
+                ("memfd_create", 279),
+                ("execveat", 281),
+                ("statx", 291),
+            ],
+        };
+        table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    pub syscall: String,
-    pub action: Action,
-    #[serde(default)]
-    pub predicates: Vec<Predicate>,
-    pub provenance: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Policy {
-    pub version: u8,
-    pub default: Action,
-    pub rules: Vec<Rule>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TraceRecord {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TraceEvent {
+    pub arch: String,
     pub syscall: String,
     #[serde(default)]
     pub args: Vec<u64>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum Decision {
-    Allow {
-        rule_index: usize,
-        syscall: String,
-        explanation: String,
-    },
-    Deny {
-        rule_index: usize,
-        syscall: String,
-        explanation: String,
-    },
-    Unmatched {
-        syscall: String,
-        explanation: String,
-    },
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub message: String,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ArgEvidence {
+    pub index: usize,
+    pub distinct_values: usize,
+    pub values: Vec<u64>,
+    pub predicate: Option<String>,
+    pub explanation: String,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CallProfile {
+    pub arch: Architecture,
+    pub syscall: String,
+    pub number: u32,
+    pub count: u64,
+    pub arguments: Vec<ArgEvidence>,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Profile {
+    pub events: usize,
+    pub calls: Vec<CallProfile>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Compiled {
-    pub policy: Policy,
-    pub original_rule_count: usize,
-    pub normalized_rule_count: usize,
-    pub removed_rule_count: usize,
-    pub reduction_percent: f64,
-    pub provenance: Vec<RuleProvenance>,
+#[derive(Default)]
+struct CallAggregate {
+    number: u32,
+    count: u64,
+    arguments: Vec<BTreeMap<u64, u64>>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct RuleProvenance {
-    pub output_index: usize,
-    pub sources: Vec<String>,
-}
-
-fn validate_syscall(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name.len() > MAX_SYSCALL_NAME
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(format!("invalid syscall name {name:?}"));
+pub fn parse_trace(
+    input: &str,
+    max_bytes: usize,
+    max_events: usize,
+) -> Result<(Vec<TraceEvent>, Vec<Diagnostic>), String> {
+    if input.len() > max_bytes {
+        return Err(format!("input exceeds configured byte limit ({max_bytes})"));
     }
-    Ok(())
-}
-
-fn validate_policy(policy: &Policy) -> Result<(), String> {
-    if policy.version != 1 {
-        return Err(format!("unsupported policy version {}", policy.version));
-    }
-    if policy.rules.len() > MAX_RULES {
-        return Err(format!("rule count exceeds {MAX_RULES}"));
-    }
-    for (index, rule) in policy.rules.iter().enumerate() {
-        validate_syscall(&rule.syscall).map_err(|e| format!("rule {index}: {e}"))?;
-        if rule.predicates.len() > 6 {
-            return Err(format!("rule {index}: more than six predicates"));
-        }
-        if rule.provenance.len() > 64 {
-            return Err(format!("rule {index}: too many provenance entries"));
-        }
-        for predicate in &rule.predicates {
-            predicate
-                .validate()
-                .map_err(|e| format!("rule {index}: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub fn parse_policy<R: Read>(mut reader: R) -> Result<Policy, String> {
-    let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err("policy input exceeds 4 MiB".into());
-    }
-    let policy: Policy =
-        serde_json::from_slice(&bytes).map_err(|e| format!("malformed policy: {e}"))?;
-    validate_policy(&policy)?;
-    Ok(policy)
-}
-
-pub fn parse_trace<R: BufRead>(reader: R) -> Result<Vec<TraceRecord>, String> {
-    let mut records = Vec::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line_no = index + 1;
-        let line = line.map_err(|e| format!("trace line {line_no}: {e}"))?;
-        if line.len() > 64 * 1024 {
-            return Err(format!("trace line {line_no}: exceeds 64 KiB"));
-        }
+    let mut events = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (i, line) in input.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        if records.len() >= MAX_TRACE_RECORDS {
-            return Err("trace record limit exceeded".into());
-        }
-        let record: TraceRecord = serde_json::from_str(&line)
-            .map_err(|e| format!("trace line {line_no}: malformed record: {e}"))?;
-        validate_syscall(&record.syscall).map_err(|e| format!("trace line {line_no}: {e}"))?;
-        if record.args.len() > 6 {
+        if events.len() >= max_events {
             return Err(format!(
-                "trace line {line_no}: at most six arguments are supported"
+                "event count exceeds configured limit ({max_events})"
             ));
         }
-        records.push(record);
-    }
-    Ok(records)
-}
-
-fn covers(covering: &Rule, candidate: &Rule) -> bool {
-    if covering.syscall != candidate.syscall {
-        return false;
-    }
-    candidate.predicates.iter().all(|candidate_pred| {
-        covering
-            .predicates
-            .iter()
-            .any(|cover_pred| match (cover_pred, candidate_pred) {
-                (Predicate::Eq { arg: a, value: x }, Predicate::Eq { arg: b, value: y }) => {
-                    a == b && x == y
-                }
-                (Predicate::Eq { arg: a, value: x }, Predicate::Range { arg: b, min, max }) => {
-                    a == b && min == max && *min == *x
-                }
-                (
-                    Predicate::Range {
-                        arg: a,
-                        min: lo,
-                        max: hi,
-                    },
-                    Predicate::Eq { arg: b, value },
-                ) => a == b && lo <= value && value <= hi,
-                (
-                    Predicate::Range {
-                        arg: a,
-                        min: lo,
-                        max: hi,
-                    },
-                    Predicate::Range { arg: b, min, max },
-                ) => a == b && lo <= min && hi >= max,
-                (
-                    Predicate::MaskedEq {
-                        arg: a,
-                        mask: ma,
-                        value: va,
-                    },
-                    Predicate::MaskedEq {
-                        arg: b,
-                        mask: mb,
-                        value: vb,
-                    },
-                ) => a == b && ma & mb == *ma && vb & ma == *va,
-                (
-                    Predicate::MaskedEq {
-                        arg: a,
-                        mask,
-                        value,
-                    },
-                    Predicate::Eq {
-                        arg: b,
-                        value: exact,
-                    },
-                ) => a == b && exact & mask == *value,
-                _ => false,
-            })
-    })
-}
-
-pub fn minimize(policy: Policy) -> Result<Compiled, String> {
-    validate_policy(&policy)?;
-    let original_rule_count = policy.rules.len();
-    let mut kept: Vec<Rule> = Vec::new();
-    let mut removed_sources: Vec<Vec<String>> = Vec::new();
-    for rule in policy.rules {
-        let mut sources = rule.provenance.clone();
-        if let Some(index) = kept
-            .iter()
-            .position(|earlier| earlier.action == rule.action && covers(earlier, &rule))
-        {
-            sources.extend(kept[index].provenance.iter().cloned());
-            sources.sort();
-            sources.dedup();
-            removed_sources.push(sources);
-        } else {
-            let mut normalized = rule;
-            normalized
-                .predicates
-                .sort_by_key(|p| serde_json::to_string(p).unwrap_or_default());
-            normalized.predicates.dedup();
-            normalized.provenance.sort();
-            normalized.provenance.dedup();
-            kept.push(normalized);
+        match serde_json::from_str::<TraceEvent>(line) {
+            Ok(e) => events.push(e),
+            Err(e) => diagnostics.push(Diagnostic {
+                line: i + 1,
+                message: e.to_string(),
+            }),
         }
     }
-    let normalized_rule_count = kept.len();
-    let provenance = kept
-        .iter()
-        .enumerate()
-        .map(|(output_index, rule)| RuleProvenance {
-            output_index,
-            sources: rule.provenance.clone(),
-        })
-        .collect();
-    let removed_rule_count = original_rule_count - normalized_rule_count;
-    let reduction_percent = if original_rule_count == 0 {
-        0.0
-    } else {
-        removed_rule_count as f64 * 100.0 / original_rule_count as f64
-    };
-    Ok(Compiled {
-        policy: Policy {
-            version: 1,
-            default: policy.default,
-            rules: kept,
-        },
-        original_rule_count,
-        normalized_rule_count,
-        removed_rule_count,
-        reduction_percent,
-        provenance,
-    })
+    Ok((events, diagnostics))
 }
 
-pub fn evaluate(policy: &Policy, syscall: &str, args: &[u64]) -> Result<Decision, String> {
-    validate_policy(policy)?;
-    validate_syscall(syscall)?;
-    if args.len() > 6 {
-        return Err("at most six arguments are supported".into());
-    }
-    let mut vector = [0_u64; 6];
-    vector[..args.len()].copy_from_slice(args);
-    for (rule_index, rule) in policy.rules.iter().enumerate() {
-        if rule.syscall == syscall
-            && rule
-                .predicates
-                .iter()
-                .all(|predicate| predicate.matches(&vector))
-        {
-            let explanation = format!(
-                "first matching rule {rule_index} selected {:?}",
-                rule.action
-            );
-            return Ok(match rule.action {
-                Action::Allow => Decision::Allow {
-                    rule_index,
-                    syscall: syscall.to_owned(),
-                    explanation,
-                },
-                Action::Deny => Decision::Deny {
-                    rule_index,
-                    syscall: syscall.to_owned(),
-                    explanation,
-                },
+pub fn profile(events: &[TraceEvent], mut diagnostics: Vec<Diagnostic>) -> Profile {
+    let mut calls: BTreeMap<(Architecture, String), CallAggregate> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        let Some(arch) = Architecture::parse(&e.arch) else {
+            diagnostics.push(Diagnostic {
+                line: i + 1,
+                message: format!("unsupported architecture {}", e.arch),
             });
+            continue;
+        };
+        let Some(number) = arch.syscall_number(&e.syscall) else {
+            diagnostics.push(Diagnostic {
+                line: i + 1,
+                message: format!("unknown syscall {} for {}", e.syscall, e.arch),
+            });
+            continue;
+        };
+        let entry = calls
+            .entry((arch, e.syscall.clone()))
+            .or_insert_with(|| CallAggregate {
+                number,
+                ..CallAggregate::default()
+            });
+        entry.count += 1;
+        if entry.arguments.len() < e.args.len() {
+            entry.arguments.resize_with(e.args.len(), BTreeMap::new);
+        }
+        for (idx, value) in e.args.iter().enumerate() {
+            *entry.arguments[idx].entry(*value).or_insert(0) += 1;
         }
     }
-    Ok(match policy.default {
-        Action::Allow => Decision::Allow {
-            rule_index: usize::MAX,
-            syscall: syscall.to_owned(),
-            explanation: "no rule matched; default action is allow".into(),
-        },
-        Action::Deny => Decision::Unmatched {
-            syscall: syscall.to_owned(),
-            explanation: "no rule matched; default deny applies".into(),
-        },
+    let result = calls.into_iter().map(|((arch,syscall),aggregate)| CallProfile {
+        arch, syscall, number: aggregate.number, count: aggregate.count,
+        arguments: aggregate.arguments.into_iter().enumerate().map(|(index, values)| {
+            let mut vals: Vec<u64> = values.keys().copied().collect(); vals.sort_unstable();
+            let restrictive = (values.len()==1 && aggregate.count >= 20).then(|| format!("arg{index} == {}", vals[0]));
+            let explanation = if values.len()==1 && aggregate.count<20 { "single observed value, but fewer than 20 observations; predicate withheld".into() } else if values.len()>1 { "multiple observed values; exact predicate would reject trace-backed behavior".into() } else { "stable value observed at least 20 times".into() };
+            ArgEvidence{index,distinct_values:values.len(),values:vals,predicate:restrictive,explanation}
+        }).collect()
+    }).collect();
+    Profile {
+        events: events.len(),
+        calls: result,
+        diagnostics,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Instruction {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CompiledPolicy {
+    pub arch: Architecture,
+    pub default_action: String,
+    pub instructions: Vec<Instruction>,
+    pub explanations: Vec<String>,
+}
+fn stmt(code: u16, k: u32) -> Instruction {
+    Instruction {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+pub fn compile(
+    profile: &Profile,
+    arch: Architecture,
+    max_insns: usize,
+) -> Result<CompiledPolicy, String> {
+    let numbers: BTreeSet<u32> = profile
+        .calls
+        .iter()
+        .filter(|c| c.arch == arch)
+        .map(|c| c.number)
+        .collect();
+    let mut ins = vec![stmt(0x20, 4)]; // load seccomp_data.nr
+    for n in &numbers {
+        ins.push(Instruction {
+            code: 0x15,
+            jt: 0,
+            jf: 1,
+            k: *n,
+        });
+        ins.push(stmt(0x06, 0x7fff0000));
+    }
+    ins.push(stmt(0x06, 0x00050001)); // ERRNO(1) for unobserved syscalls
+    validate_program(&ins, max_insns)?;
+    let explanations=profile.calls.iter().filter(|c|c.arch==arch).map(|c|format!("{} observed {} times; {} argument predicates emitted (argument predicates are withheld by default in BPF plan)",c.syscall,c.count,c.arguments.iter().filter(|a|a.predicate.is_some()).count())).collect();
+    Ok(CompiledPolicy {
+        arch,
+        default_action: "errno(1)".into(),
+        instructions: ins,
+        explanations,
     })
+}
+pub fn validate_program(ins: &[Instruction], max_insns: usize) -> Result<(), String> {
+    if ins.is_empty() {
+        return Err("program is empty".into());
+    }
+    if ins.len() > max_insns || ins.len() > MAX_PROGRAM_INSNS {
+        return Err(format!(
+            "instruction count {} exceeds limit {}",
+            ins.len(),
+            max_insns.min(MAX_PROGRAM_INSNS)
+        ));
+    }
+    for (i, x) in ins.iter().enumerate() {
+        if x.code == 0x15 {
+            for off in [x.jt, x.jf] {
+                let target = i + 1 + off as usize;
+                if target >= ins.len() {
+                    return Err(format!("jump at instruction {i} targets outside program"));
+                }
+            }
+        }
+    }
+    if !matches!(ins.last().map(|i| i.code), Some(0x06)) {
+        return Err("program must terminate with a return instruction".into());
+    }
+    Ok(())
+}
+
+pub fn compare(a: &Profile, b: &Profile) -> serde_json::Value {
+    let aa: BTreeSet<_> = a
+        .calls
+        .iter()
+        .map(|c| (c.arch, c.syscall.as_str()))
+        .collect();
+    let bb: BTreeSet<_> = b
+        .calls
+        .iter()
+        .map(|c| (c.arch, c.syscall.as_str()))
+        .collect();
+    serde_json::json!({"added":bb.difference(&aa).map(|(a,s)|format!("{}:{s}",serde_json::to_value(a).unwrap().as_str().unwrap())).collect::<Vec<_>>(),"removed":aa.difference(&bb).map(|(a,s)|format!("{}:{s}",serde_json::to_value(a).unwrap().as_str().unwrap())).collect::<Vec<_>>()})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn rule(syscall: &str, action: Action, predicates: Vec<Predicate>, source: &str) -> Rule {
-        Rule {
-            syscall: syscall.into(),
-            action,
-            predicates,
-            provenance: vec![source.into()],
-        }
+    #[test]
+    fn profile_keeps_rare_and_variable_arguments_unrestricted() {
+        let input = (0..3)
+            .map(|_| r#"{"arch":"x86_64","syscall":"openat","args":[257,1]}"#)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (e, d) = parse_trace(&input, 10000, 10).unwrap();
+        let p = profile(&e, d);
+        assert_eq!(p.calls[0].arguments[0].predicate, None);
+        assert_eq!(p.calls[0].arguments[1].distinct_values, 1);
     }
     #[test]
-    fn evaluator_explains_first_match_and_default() {
-        let policy = Policy {
-            version: 1,
-            default: Action::Deny,
-            rules: vec![rule(
-                "openat",
-                Action::Allow,
-                vec![Predicate::MaskedEq {
-                    arg: 2,
-                    mask: 3,
-                    value: 1,
-                }],
-                "observed",
-            )],
+    fn parser_and_bpf_bounds_are_checked() {
+        assert!(parse_trace("{}", 1, 1).is_err());
+        let p = Profile {
+            events: 0,
+            calls: vec![],
+            diagnostics: vec![],
         };
-        assert!(matches!(
-            evaluate(&policy, "openat", &[0, 0, 5]).unwrap(),
-            Decision::Allow { rule_index: 0, .. }
-        ));
-        assert!(matches!(
-            evaluate(&policy, "openat", &[0, 0, 2]).unwrap(),
-            Decision::Unmatched { .. }
-        ));
-    }
-    #[test]
-    fn predicate_boundaries_and_invalid_inputs_are_checked() {
-        let valid = r#"{"version":1,"default":"deny","rules":[{"syscall":"read","action":"allow","predicates":[{"op":"range","arg":5,"min":0,"max":18446744073709551615}],"provenance":[]}]}"#;
-        assert!(parse_policy(valid.as_bytes()).is_ok());
-        for invalid in [
-            r#"{"version":1,"default":"deny","rules":[{"syscall":"read","action":"allow","predicates":[{"op":"range","arg":6,"min":0,"max":1}],"provenance":[]}]}"#,
-            r#"{"version":1,"default":"deny","rules":[{"syscall":"read","action":"allow","predicates":[{"op":"masked_eq","arg":0,"mask":0,"value":0}],"provenance":[]}]}"#,
-            r#"{"version":1,"default":"deny","rules":[{"syscall":"read","action":"allow","predicates":[{"op":"range","arg":0,"min":9,"max":1}],"provenance":[]}]}"#,
-        ] {
-            assert!(parse_policy(invalid.as_bytes()).is_err());
-        }
-    }
-    #[test]
-    fn minimization_preserves_behavior_and_removes_only_covered_rules() {
-        let policy = Policy {
-            version: 1,
-            default: Action::Deny,
-            rules: vec![
-                rule(
-                    "read",
-                    Action::Allow,
-                    vec![Predicate::Range {
-                        arg: 0,
-                        min: 2,
-                        max: 8,
-                    }],
-                    "wide",
-                ),
-                rule(
-                    "read",
-                    Action::Allow,
-                    vec![Predicate::Eq { arg: 0, value: 4 }],
-                    "covered",
-                ),
-                rule(
-                    "read",
-                    Action::Deny,
-                    vec![Predicate::Eq { arg: 0, value: 4 }],
-                    "shadowed_different_action",
-                ),
-            ],
-        };
-        let minimized = minimize(policy.clone()).unwrap();
-        assert_eq!(minimized.removed_rule_count, 1);
-        for value in 0..=10 {
-            assert_eq!(
-                evaluate(&policy, "read", &[value]).unwrap(),
-                evaluate(&minimized.policy, "read", &[value]).unwrap()
-            );
-        }
+        assert!(compile(&p, Architecture::X86_64, 1).is_err());
+        let bad = vec![
+            Instruction {
+                code: 0x15,
+                jt: 10,
+                jf: 0,
+                k: 0,
+            },
+            stmt(0x06, 0),
+        ];
+        assert!(validate_program(&bad, 10).is_err());
     }
 }
