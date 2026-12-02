@@ -1,0 +1,11 @@
+{
+  "python_version": "3.11",
+  "search_limit": 100,
+  "requirements": ["demo>=2", "demo<2"],
+  "packages": [
+    {"name": "demo", "versions": [
+      {"version": "1.9.0"},
+      {"version": "2.1.0"}
+    ]}
+  ]
+}
