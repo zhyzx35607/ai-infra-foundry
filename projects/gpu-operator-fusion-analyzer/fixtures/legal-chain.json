@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "tensors": [
+    {"id":"input", "shape":[8,1], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}},
+    {"id":"expanded", "shape":[8,4], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}},
+    {"id":"output", "shape":[8,4], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}}
+  ],
+  "operators": [
+    {"id":"broadcast", "kind":{"kind":"pointwise"}, "inputs":["input"], "outputs":["expanded"], "live_values_per_element":2},
+    {"id":"activation", "kind":{"kind":"pointwise"}, "inputs":["expanded"], "outputs":["output"], "live_values_per_element":3}
+  ]
+}

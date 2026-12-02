@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "tensors": [
+    {"id":"input", "shape":[8,1], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}},
+    {"id":"middle", "shape":[8,2], "dtype_bytes":4, "layout":{"kind":"strided", "strides":[2,1]}},
+    {"id":"output", "shape":[8,2], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}}
+  ],
+  "operators": [
+    {"id":"expand", "kind":{"kind":"pointwise"}, "inputs":["input"], "outputs":["middle"]},
+    {"id":"reduce", "kind":{"kind":"reduction", "params":{"axes":[1], "keep_dims":true}}, "inputs":["middle"], "outputs":["output"], "side_effect":"none"}
+  ],
+  "aliasing": [["middle", "output"]]
+}
