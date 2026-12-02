@@ -1,0 +1,14 @@
+[package]
+name = "streaming-multipart-parser"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "streaming_multipart_parser"
+path = "src/lib.rs"
+
+[[bin]]
+name = "multipart-harness"
+path = "src/main.rs"
+
+[dependencies]
