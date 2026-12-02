@@ -1,0 +1,1 @@
+{"root":{"type":"object","fields":{"kind":{"type":"enum","values":["ping","data","close"]},"payload":{"type":"array","items":{"type":"integer","min":0,"max":255},"min_len":0,"max_len":5}},"required":["kind","payload"],"additional":false}}
