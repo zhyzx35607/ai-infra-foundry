@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -27,6 +26,7 @@ pub struct Config {
     pub decode_workers: usize,
     pub prefill_tokens_per_second: f64,
     pub decode_tokens_per_second: f64,
+    /// Maximum number of requests waiting in each stage queue (in-service excluded).
     pub queue_capacity: usize,
 }
 impl Default for Config {
@@ -72,9 +72,6 @@ enum Kind {
     PrefillDone,
     DecodeDone,
 }
-
-// BinaryHeap needs total ordering. Time is finite and the monotonically assigned sequence
-// provides deterministic FIFO ordering for simultaneous events.
 #[derive(Clone, Copy, Debug)]
 struct Timed {
     time: f64,
@@ -82,36 +79,36 @@ struct Timed {
     event: Event,
 }
 impl PartialEq for Timed {
-    fn eq(&self, other: &Self) -> bool {
-        self.time.to_bits() == other.time.to_bits() && self.sequence == other.sequence
+    fn eq(&self, o: &Self) -> bool {
+        self.time.to_bits() == o.time.to_bits() && self.sequence == o.sequence
     }
 }
 impl Eq for Timed {}
 impl PartialOrd for Timed {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
     }
 }
 impl Ord for Timed {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         self.time
-            .total_cmp(&other.time)
-            .then(self.sequence.cmp(&other.sequence))
+            .total_cmp(&o.time)
+            .then(self.sequence.cmp(&o.sequence))
     }
 }
 
-fn mean(xs: &[f64]) -> f64 {
-    if xs.is_empty() {
+fn mean(x: &[f64]) -> f64 {
+    if x.is_empty() {
         0.0
     } else {
-        xs.iter().sum::<f64>() / xs.len() as f64
+        x.iter().sum::<f64>() / x.len() as f64
     }
 }
-fn quantile(xs: &[f64], q: f64) -> f64 {
-    if xs.is_empty() {
+fn quantile(x: &[f64], q: f64) -> f64 {
+    if x.is_empty() {
         0.0
     } else {
-        xs[((xs.len() - 1) as f64 * q).ceil() as usize]
+        x[((x.len() - 1) as f64 * q).ceil() as usize]
     }
 }
 
@@ -141,6 +138,17 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
             .total_cmp(&b.arrival)
             .then_with(|| a.id.cmp(&b.id))
     });
+    let shared = cfg.policy == Policy::Shared;
+    let pcount = if shared {
+        cfg.prefill_workers.min(cfg.decode_workers)
+    } else {
+        cfg.prefill_workers
+    };
+    let dcount = if shared { pcount } else { cfg.decode_workers };
+    let mut pfree = vec![0.0; pcount];
+    let mut dfree = vec![0.0; dcount];
+    let mut pq = std::collections::VecDeque::<usize>::new();
+    let mut dq = std::collections::VecDeque::<usize>::new();
     let mut events = BinaryHeap::<Reverse<Timed>>::new();
     let mut seq = 0_u64;
     let push = |events: &mut BinaryHeap<Reverse<Timed>>, seq: &mut u64, event: Event| {
@@ -162,174 +170,123 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
             },
         );
     }
-
-    let mut p_free = vec![0.0_f64; cfg.prefill_workers];
-    let mut d_free = vec![0.0_f64; cfg.decode_workers];
-    let mut shared_free = vec![0.0_f64; cfg.prefill_workers.min(cfg.decode_workers)];
-    let mut pq = Vec::<usize>::new();
-    let mut dq = Vec::<usize>::new();
-    let mut active = 0_usize;
     let (mut rejected, mut misses, mut completed) = (0, 0, 0);
-    let (mut pbusy, mut dbusy, mut end, mut tokens) = (0.0_f64, 0.0_f64, 0.0_f64, 0_u64);
+    let (mut pb, mut db, mut end, mut tokens) = (0.0, 0.0, 0.0, 0_u64);
     let (mut waits, mut ttfts, mut itls) = (Vec::new(), Vec::new(), Vec::new());
-    while let Some(Reverse(timed)) = events.pop() {
-        let e = timed.event;
+    let mut queue_wait = Vec::new();
+    while let Some(Reverse(t)) = events.pop() {
+        let e = t.event;
         match e.kind {
             Kind::Arrival => {
-                if active >= cfg.queue_capacity {
-                    rejected += 1;
-                    continue;
-                }
-                active += 1;
-                let request = &workload[e.request];
-                let shared_worker = shared_free
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0;
-                let shared_start = timed.time.max(shared_free[shared_worker]);
-                let shared_prefill = request.prompt_tokens as f64 / cfg.prefill_tokens_per_second;
-                let shared_decode = request.output_tokens as f64 / cfg.decode_tokens_per_second;
-                let shared_finish = shared_start + shared_prefill + shared_decode;
-                let prefill_worker = p_free
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0;
-                let decode_worker = d_free
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0;
-                let separate_start = timed.time.max(p_free[prefill_worker]);
-                let separate_prefill = separate_start + shared_prefill;
-                let separate_finish = separate_prefill.max(d_free[decode_worker]) + shared_decode;
-                let use_shared = cfg.policy == Policy::Shared
-                    || (cfg.policy == Policy::LoadAware && shared_finish < separate_finish);
-                if use_shared {
-                    shared_free[shared_worker] = shared_finish;
-                    waits.push(shared_start - request.arrival);
-                    pbusy += shared_prefill;
-                    dbusy += shared_decode;
-                    ttfts.push(
-                        shared_start + shared_prefill + 1.0 / cfg.decode_tokens_per_second
-                            - request.arrival,
-                    );
-                    if request.output_tokens > 1 {
-                        itls.push(1.0 / cfg.decode_tokens_per_second);
-                    }
-                    events.push(Reverse(Timed {
-                        time: shared_finish,
-                        sequence: seq,
-                        event: Event {
-                            time: shared_finish,
-                            request: e.request,
-                            kind: Kind::DecodeDone,
-                        },
-                    }));
-                    seq += 1;
-                } else {
-                    pq.push(e.request);
-                    schedule_prefill(
-                        &mut pq,
-                        &mut p_free,
-                        &mut shared_free,
-                        &mut events,
-                        &mut seq,
+                let pworker = pfree.iter().position(|v| *v <= t.time);
+                if let Some(worker) = pworker {
+                    queue_wait.push(0.0);
+                    start_prefill(
+                        e.request,
+                        t.time,
+                        worker,
                         &workload,
                         cfg,
-                        timed.time,
+                        &mut pfree,
+                        &mut pb,
                         &mut waits,
-                        &mut pbusy,
+                        &mut events,
+                        &mut seq,
                     );
+                } else if pq.len() < cfg.queue_capacity {
+                    pq.push_back(e.request);
+                } else {
+                    rejected += 1;
                 }
             }
             Kind::PrefillDone => {
-                dq.push(e.request);
-                schedule_decode_separate(
-                    &mut dq,
-                    &mut d_free,
-                    &mut events,
-                    &mut seq,
-                    &workload,
-                    cfg,
-                    timed.time,
-                    &mut ttfts,
-                    &mut itls,
-                    &mut dbusy,
-                );
-                schedule_prefill(
-                    &mut pq,
-                    &mut p_free,
-                    &mut shared_free,
-                    &mut events,
-                    &mut seq,
-                    &workload,
-                    cfg,
-                    timed.time,
-                    &mut waits,
-                    &mut pbusy,
-                );
+                let free_d = dfree.iter().position(|v| *v <= t.time);
+                if let Some(w) = free_d {
+                    start_decode(
+                        e.request,
+                        t.time,
+                        w,
+                        &workload,
+                        cfg,
+                        &mut dfree,
+                        &mut db,
+                        &mut ttfts,
+                        &mut itls,
+                        &mut events,
+                        &mut seq,
+                    );
+                } else if dq.len() < cfg.queue_capacity {
+                    dq.push_back(e.request);
+                } else {
+                    rejected += 1;
+                }
+                if let Some(w) = pfree.iter().position(|v| *v <= t.time) {
+                    if let Some(r) = pq.pop_front() {
+                        queue_wait.push(t.time - workload[r].arrival);
+                        start_prefill(
+                            r,
+                            t.time,
+                            w,
+                            &workload,
+                            cfg,
+                            &mut pfree,
+                            &mut pb,
+                            &mut waits,
+                            &mut events,
+                            &mut seq,
+                        );
+                    }
+                }
             }
             Kind::DecodeDone => {
-                active -= 1;
                 let r = &workload[e.request];
-                if r.deadline.is_some_and(|d| timed.time > d) {
+                if r.deadline.is_some_and(|d| t.time > d) {
                     misses += 1;
                 } else {
                     completed += 1;
                 }
-                end = end.max(timed.time);
+                end = end.max(t.time);
                 tokens += r.output_tokens as u64;
-                schedule_prefill(
-                    &mut pq,
-                    &mut p_free,
-                    &mut shared_free,
-                    &mut events,
-                    &mut seq,
-                    &workload,
-                    cfg,
-                    timed.time,
-                    &mut waits,
-                    &mut pbusy,
-                );
-                schedule_decode_separate(
-                    &mut dq,
-                    &mut d_free,
-                    &mut events,
-                    &mut seq,
-                    &workload,
-                    cfg,
-                    timed.time,
-                    &mut ttfts,
-                    &mut itls,
-                    &mut dbusy,
-                );
+                if let Some(w) = dfree.iter().position(|v| *v <= t.time) {
+                    if let Some(r) = dq.pop_front() {
+                        start_decode(
+                            r,
+                            t.time,
+                            w,
+                            &workload,
+                            cfg,
+                            &mut dfree,
+                            &mut db,
+                            &mut ttfts,
+                            &mut itls,
+                            &mut events,
+                            &mut seq,
+                        );
+                    }
+                }
             }
         }
     }
-    waits.sort_by(f64::total_cmp);
+    queue_wait.extend(waits);
+    queue_wait.sort_by(f64::total_cmp);
     Ok(Metrics {
         requests: workload.len(),
         rejected,
         deadline_misses: misses,
         completed,
-        mean_queue_delay_seconds: mean(&waits),
-        p50_queue_delay_seconds: quantile(&waits, 0.5),
-        p95_queue_delay_seconds: quantile(&waits, 0.95),
+        mean_queue_delay_seconds: mean(&queue_wait),
+        p50_queue_delay_seconds: quantile(&queue_wait, 0.5),
+        p95_queue_delay_seconds: quantile(&queue_wait, 0.95),
         mean_time_to_first_token_seconds: mean(&ttfts),
         mean_inter_token_latency_seconds: mean(&itls),
         tokens_per_second: if end > 0.0 { tokens as f64 / end } else { 0.0 },
         prefill_utilization: if end > 0.0 {
-            pbusy / (end * cfg.prefill_workers as f64)
+            pb / (end * pcount as f64)
         } else {
             0.0
         },
         decode_utilization: if end > 0.0 {
-            dbusy / (end * cfg.decode_workers as f64)
+            db / (end * dcount as f64)
         } else {
             0.0
         },
@@ -338,100 +295,67 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn schedule_prefill(
-    queue: &mut Vec<usize>,
+fn start_prefill(
+    r: usize,
+    now: f64,
+    w: usize,
+    work: &[Request],
+    cfg: &Config,
     free: &mut [f64],
-    shared: &mut [f64],
-    events: &mut BinaryHeap<Reverse<Timed>>,
-    seq: &mut u64,
-    w: &[Request],
-    cfg: &Config,
-    now: f64,
+    busy: &mut f64,
     waits: &mut Vec<f64>,
-    busy: &mut f64,
-) {
-    let workers = if cfg.policy == Policy::Shared {
-        shared
-    } else {
-        free
-    };
-    let mut i = 0;
-    while i < workers.len() {
-        if workers[i] <= now && !queue.is_empty() {
-            let request = queue.remove(0);
-            let start = now.max(w[request].arrival);
-            let finish = start + w[request].prompt_tokens as f64 / cfg.prefill_tokens_per_second;
-            workers[i] = finish;
-            *busy += finish - start;
-            waits.push(start - w[request].arrival);
-            events.push(Reverse(Timed {
-                time: finish,
-                sequence: *seq,
-                event: Event {
-                    time: finish,
-                    request,
-                    kind: Kind::PrefillDone,
-                },
-            }));
-            *seq += 1;
-        }
-        i += 1;
-    }
-}
-#[allow(clippy::too_many_arguments)]
-fn schedule_decode(
-    queue: &mut Vec<usize>,
-    workers: &mut [f64],
     events: &mut BinaryHeap<Reverse<Timed>>,
     seq: &mut u64,
-    w: &[Request],
-    cfg: &Config,
+) {
+    let start = now.max(work[r].arrival);
+    let finish = start + work[r].prompt_tokens as f64 / cfg.prefill_tokens_per_second;
+    free[w] = finish;
+    *busy += finish - start;
+    waits.push(start - work[r].arrival);
+    events.push(Reverse(Timed {
+        time: finish,
+        sequence: *seq,
+        event: Event {
+            time: finish,
+            request: r,
+            kind: Kind::PrefillDone,
+        },
+    }));
+    *seq += 1;
+}
+fn start_decode(
+    r: usize,
     now: f64,
+    w: usize,
+    work: &[Request],
+    cfg: &Config,
+    free: &mut [f64],
+    busy: &mut f64,
     ttft: &mut Vec<f64>,
     itl: &mut Vec<f64>,
-    busy: &mut f64,
-) {
-    let mut i = 0;
-    while i < workers.len() {
-        if workers[i] <= now && !queue.is_empty() {
-            let request = queue.remove(0);
-            let first = now + 1.0 / cfg.decode_tokens_per_second;
-            let finish = now + w[request].output_tokens as f64 / cfg.decode_tokens_per_second;
-            workers[i] = finish;
-            *busy += finish - now;
-            ttft.push(first - w[request].arrival);
-            if w[request].output_tokens > 1 {
-                itl.push(1.0 / cfg.decode_tokens_per_second);
-            }
-            events.push(Reverse(Timed {
-                time: finish,
-                sequence: *seq,
-                event: Event {
-                    time: finish,
-                    request,
-                    kind: Kind::DecodeDone,
-                },
-            }));
-            *seq += 1;
-        }
-        i += 1;
-    }
-}
-#[allow(clippy::too_many_arguments)]
-fn schedule_decode_separate(
-    queue: &mut Vec<usize>,
-    workers: &mut [f64],
     events: &mut BinaryHeap<Reverse<Timed>>,
     seq: &mut u64,
-    w: &[Request],
-    cfg: &Config,
-    now: f64,
-    ttft: &mut Vec<f64>,
-    itl: &mut Vec<f64>,
-    busy: &mut f64,
 ) {
-    schedule_decode(queue, workers, events, seq, w, cfg, now, ttft, itl, busy)
+    let rate = cfg.decode_tokens_per_second;
+    let finish = now + work[r].output_tokens as f64 / rate;
+    free[w] = finish;
+    *busy += finish - now;
+    ttft.push(now + 1.0 / rate - work[r].arrival);
+    if work[r].output_tokens > 1 {
+        for _ in 1..work[r].output_tokens {
+            itl.push(1.0 / rate);
+        }
+    }
+    events.push(Reverse(Timed {
+        time: finish,
+        sequence: *seq,
+        event: Event {
+            time: finish,
+            request: r,
+            kind: Kind::DecodeDone,
+        },
+    }));
+    *seq += 1;
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Request> {
