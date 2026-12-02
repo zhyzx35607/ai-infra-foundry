@@ -1,0 +1,9 @@
+{"connection_window":12000,"stream_window":8000,"chunk_size":2000,"starvation_after":20}
+{"type":"add_stream","stream_id":1,"bytes":20000,"at":0}
+{"type":"add_stream","stream_id":3,"bytes":20000,"at":0}
+{"type":"consume","stream_id":1,"bytes":8000,"at":4}
+{"type":"window_update","stream_id":1,"increment":8000,"at":4}
+{"type":"window_update","increment":8000,"at":4}
+{"type":"consume","stream_id":3,"bytes":8000,"at":8}
+{"type":"window_update","stream_id":3,"increment":8000,"at":8}
+{"type":"window_update","increment":8000,"at":8}

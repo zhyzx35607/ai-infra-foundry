@@ -1,0 +1,18 @@
+[package]
+name = "http2-flow-control-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic HTTP/2 stream and connection flow-control simulator"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "http2_flow_control_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "http2-flow-control-sim"
+path = "src/main.rs"

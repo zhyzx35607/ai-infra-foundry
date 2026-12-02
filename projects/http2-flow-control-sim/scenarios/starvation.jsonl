@@ -1,0 +1,5 @@
+{"connection_window":4000,"stream_window":4000,"chunk_size":4000,"starvation_after":5}
+{"type":"add_stream","stream_id":1,"bytes":8000,"at":0}
+{"type":"add_stream","stream_id":3,"bytes":8000,"at":0}
+{"type":"window_update","stream_id":1,"increment":4000,"at":10}
+{"type":"window_update","increment":4000,"at":20}
