@@ -74,9 +74,8 @@ fn run() -> Result<(), String> {
                 parser::EventKind::ThreadEnd => core::EventKind::ThreadEnd,
                 parser::EventKind::Acquire => core::EventKind::Acquire,
                 parser::EventKind::Release => core::EventKind::Release,
-                parser::EventKind::Runnable | parser::EventKind::Scheduled => {
-                    core::EventKind::Runnable
-                }
+                parser::EventKind::Runnable => core::EventKind::Runnable,
+                parser::EventKind::Scheduled => core::EventKind::Scheduled,
                 parser::EventKind::Blocked => core::EventKind::Blocked,
             },
         })

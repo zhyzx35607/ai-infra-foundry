@@ -36,12 +36,13 @@ pub struct ParseOutput {
 ///
 /// # Errors
 /// Returns an error when reading the input fails.
+#[allow(clippy::too_many_lines)]
 pub fn parse<R: Read>(
     reader: R,
     max_bytes: usize,
     max_events: usize,
 ) -> Result<ParseOutput, String> {
-    let mut input = BufReader::new(reader).take(max_bytes.saturating_add(1) as u64);
+    let mut input = BufReader::new(reader);
     let mut line = Vec::new();
     let mut events = Vec::new();
     let mut diagnostics = Vec::new();
@@ -50,25 +51,70 @@ pub fn parse<R: Read>(
     let mut previous_timestamp = None;
     loop {
         line.clear();
-        let n = input
-            .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
+        // Consume one byte at a time into a fixed-size record buffer. `read_until`
+        // is convenient but can allocate an unbounded amount for a hostile line.
+        let mut ended = false;
+        while line.len() <= DEFAULT_MAX_RECORD_BYTES {
+            let available = input.fill_buf().map_err(|e| e.to_string())?;
+            if available.is_empty() {
+                ended = true;
+                break;
+            }
+            let take = available
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(available.len(), |index| index + 1);
+            let allowed = take.min(max_bytes.saturating_sub(bytes_read));
+            if allowed == 0 {
+                diagnostics.push(format!("input_truncated: max_bytes {max_bytes} reached"));
+                return Ok(ParseOutput {
+                    events,
+                    diagnostics,
+                    bytes_read,
+                });
+            }
+            line.extend_from_slice(&available[..allowed]);
+            input.consume(allowed);
+            bytes_read = bytes_read.saturating_add(allowed);
+            if allowed < take {
+                diagnostics.push(format!("input_truncated: max_bytes {max_bytes} reached"));
+                return Ok(ParseOutput {
+                    events,
+                    diagnostics,
+                    bytes_read,
+                });
+            }
+            if line.ends_with(b"\n") {
+                break;
+            }
+        }
+        if line.is_empty() && ended {
             break;
         }
         line_number += 1;
-        bytes_read = bytes_read.saturating_add(n);
-        if bytes_read > max_bytes {
-            diagnostics.push(format!("input_truncated: max_bytes {max_bytes} reached"));
-            break;
-        }
         if line.len() > DEFAULT_MAX_RECORD_BYTES {
+            while !line.ends_with(b"\n") {
+                let available = input.fill_buf().map_err(|e| e.to_string())?;
+                if available.is_empty() || bytes_read >= max_bytes {
+                    break;
+                }
+                let take = available
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(available.len(), |index| index + 1)
+                    .min(max_bytes - bytes_read);
+                input.consume(take);
+                bytes_read += take;
+                if take == 0 {
+                    break;
+                }
+            }
             diagnostics.push(format!(
                 "line {line_number}: record_too_large (limit {DEFAULT_MAX_RECORD_BYTES} bytes)"
             ));
             continue;
         }
-        if !line.ends_with(b"\n") {
+        if ended && !line.ends_with(b"\n") {
             diagnostics.push(format!(
                 "line {line_number}: truncated_record (missing newline at end of input)"
             ));
@@ -150,6 +196,24 @@ mod tests {
             .any(|d| d.contains("event_limit")));
         let by_bytes = parse(trace.as_bytes(), 20, 10).unwrap();
         assert!(by_bytes
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("input_truncated")));
+    }
+
+    #[test]
+    fn oversized_line_is_discarded_and_parser_respects_byte_budget() {
+        let input = format!("{}\n{{\"schema_version\":1}}\n", "x".repeat(200_000));
+        let parsed = parse(input.as_bytes(), 300_000, 10).unwrap();
+        assert!(parsed.events.is_empty());
+        assert!(parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("record_too_large")));
+
+        let parsed = parse(input.as_bytes(), 100, 10).unwrap();
+        assert!(parsed.bytes_read <= 100);
+        assert!(parsed
             .diagnostics
             .iter()
             .any(|d| d.contains("input_truncated")));

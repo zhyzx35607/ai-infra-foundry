@@ -14,6 +14,7 @@ pub enum EventKind {
     Acquire,
     Release,
     Runnable,
+    Scheduled,
     Blocked,
 }
 
@@ -113,7 +114,7 @@ pub fn analyze_window(
         last_ts = e.ts_ns;
         report.threads.entry(e.thread.clone()).or_default();
         match e.kind {
-            EventKind::ThreadStart | EventKind::Runnable => {
+            EventKind::ThreadStart | EventKind::Runnable | EventKind::Scheduled => {
                 runnable.insert(e.thread.clone());
             }
             EventKind::ThreadEnd => {
@@ -375,9 +376,10 @@ fn close_owner(
     summary.hold_ns += u128::from(duration);
     holds.entry(thread.clone()).or_default().push((start, end));
     let contenders = runnable.iter().filter(|t| **t != thread).count();
-    summary.contention_ns += u128::from(duration) * contenders as u128;
     let clipped_start = start.max(window_start.unwrap_or(start));
     let clipped_end = end.min(window_end.unwrap_or(end));
+    summary.contention_ns +=
+        u128::from(clipped_end.saturating_sub(clipped_start)) * contenders as u128;
     if contenders > 0 && clipped_end > clipped_start {
         report.intervals.push(Interval {
             start_ns: clipped_start,
@@ -424,7 +426,7 @@ mod tests {
         let r = analyze_window(&input, Some(4), Some(9));
         assert_eq!(r.threads["a"].hold_ns, 4);
         assert_eq!(r.threads["b"].wait_ns, 4);
-        assert_eq!(r.threads["a"].contention_ns, 7);
+        assert_eq!(r.threads["a"].contention_ns, 4);
         assert_eq!(r.threads["b"].handoffs, 1);
         assert_eq!(r.intervals[0].start_ns, 4);
         assert_eq!(r.intervals[0].end_ns, 8);
@@ -439,5 +441,22 @@ mod tests {
         assert!(r.diagnostics.iter().any(|d| d.code == "clock_order"));
         assert!(r.diagnostics.iter().any(|d| d.code == "unmatched_release"));
         assert!(r.diagnostics.iter().any(|d| d.code == "incomplete_hold"));
+    }
+
+    #[test]
+    fn window_clips_contention_span_and_scheduled_thread_is_runnable() {
+        let r = analyze_window(
+            &[
+                ev(0, "a", EventKind::ThreadStart),
+                ev(1, "a", EventKind::Acquire),
+                ev(2, "b", EventKind::Scheduled),
+                ev(8, "a", EventKind::Release),
+            ],
+            Some(4),
+            Some(6),
+        );
+        assert_eq!(r.threads["a"].hold_ns, 2);
+        assert_eq!(r.threads["a"].contention_ns, 2);
+        assert_eq!((r.intervals[0].start_ns, r.intervals[0].end_ns), (4, 6));
     }
 }
