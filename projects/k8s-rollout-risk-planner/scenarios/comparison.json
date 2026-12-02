@@ -1,0 +1,7 @@
+{
+  "scenarios": [
+    { "name": "zero-unavailable", "replicas": 4, "max_surge": 1, "max_unavailable": 0, "readiness_seconds": 5, "termination_grace_seconds": 2 },
+    { "name": "surge-enabled", "replicas": 4, "max_surge": 2, "max_unavailable": 1, "readiness_seconds": 3, "termination_grace_seconds": 1 },
+    { "name": "capacity-constrained", "replicas": 4, "max_surge": 2, "max_unavailable": 1, "readiness_seconds": 2, "termination_grace_seconds": 4, "capacity": 4 }
+  ]
+}
