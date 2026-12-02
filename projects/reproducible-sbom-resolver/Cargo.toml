@@ -1,0 +1,21 @@
+[package]
+name = "reproducible-sbom-resolver"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic dependency graph and SBOM resolver"
+
+[lib]
+name = "reproducible_sbom_resolver"
+
+[[bin]]
+name = "sbom-resolver"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

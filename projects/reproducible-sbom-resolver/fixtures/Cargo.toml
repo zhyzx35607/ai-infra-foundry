@@ -1,0 +1,8 @@
+[package]
+name = "fixture-app"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+alpha = "^1.0"
+missing-crate = "2"
