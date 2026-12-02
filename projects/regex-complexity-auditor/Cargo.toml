@@ -1,0 +1,8 @@
+[package]
+name = "regex-complexity-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded structural regex complexity auditor"
+
+[lints.rust]
+unsafe_code = "forbid"
