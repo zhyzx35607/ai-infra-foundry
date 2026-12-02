@@ -1,0 +1,2 @@
+{"schema_version":1,"trace_id":"trace-c","request_id":"request-c","span_id":"decode","phase":"decode","event":"start","timestamp_ns":2000}
+{"schema_version":1,"trace_id":"trace-c","request_id":"request-c","span_id":"decode","phase":"decode","event":"end","timestamp_ns":1900}

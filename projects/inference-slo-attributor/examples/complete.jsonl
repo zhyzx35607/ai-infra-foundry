@@ -1,0 +1,8 @@
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"queue","phase":"queueing","event":"start","timestamp_ns":0}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"queue","phase":"queueing","event":"end","timestamp_ns":100}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"prefill","phase":"prefill","event":"start","timestamp_ns":100}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"prefill","phase":"prefill","event":"end","timestamp_ns":300}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"decode","phase":"decode","event":"start","timestamp_ns":300}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"decode","phase":"decode","event":"end","timestamp_ns":700}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"transport","phase":"transport","event":"start","timestamp_ns":700}
+{"schema_version":1,"trace_id":"trace-a","request_id":"request-a","span_id":"transport","phase":"transport","event":"end","timestamp_ns":800}

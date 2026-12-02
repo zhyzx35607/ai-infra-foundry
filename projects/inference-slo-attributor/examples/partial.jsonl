@@ -1,0 +1,3 @@
+{"schema_version":1,"trace_id":"trace-b","request_id":"request-b","span_id":"queue","phase":"queueing","event":"start","timestamp_ns":1000}
+{"schema_version":1,"trace_id":"trace-b","request_id":"request-b","span_id":"prefill","phase":"prefill","event":"start","timestamp_ns":1100}
+{"schema_version":1,"trace_id":"trace-b","request_id":"request-b","span_id":"prefill","phase":"prefill","event":"end","timestamp_ns":1400}
