@@ -1,0 +1,10 @@
+[package]
+name = "rust-coverage-map"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded LLVM coverage export to Rust source mapping engine"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
