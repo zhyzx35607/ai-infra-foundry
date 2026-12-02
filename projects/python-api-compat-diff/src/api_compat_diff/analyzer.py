@@ -543,6 +543,18 @@ def analyze_roots(before_root: str | Path, after_root: str | Path) -> dict[str, 
                 "after": None,
             }
         )
+    for key in sorted(after.symbols.keys() - before.symbols.keys()):
+        symbol = after.symbols[key]
+        findings.append(
+            {
+                "symbol": key,
+                "category": "symbol_added",
+                "breaking": False,
+                "message": f"public symbol {key} was added",
+                "before": None,
+                "after": asdict(symbol),
+            }
+        )
     for key in sorted(before.symbols.keys() & after.symbols.keys()):
         for finding in _classify(before.symbols[key], after.symbols[key]):
             finding["symbol"] = key

@@ -1,7 +1,8 @@
 import json
 from pathlib import Path
 
-from api_compat_diff.analyzer import analyze_roots
+from api_compat_diff.analyzer import analyze_roots, extract
+from api_compat_diff.cli import main
 
 
 def write(root: Path, path: str, content: str) -> None:
@@ -96,3 +97,51 @@ def test_syntax_errors_are_reported_without_importing_sources(tmp_path: Path) ->
     result = analyze_roots(before, after)
     assert "unsafe.good" in result["symbols"]["before"]
     assert result["parse_errors"]["after"][0]["path"] == "broken.py"
+    assert result["parse_errors"]["after"][0]["line"] == 1
+
+
+def test_extraction_records_signature_metadata_and_additions(tmp_path: Path) -> None:
+    before, after = tmp_path / "before", tmp_path / "after"
+    write(
+        before,
+        "api.py",
+        "@decorate\ndef call(value: int = 3, *, flag: bool = False) -> str: ...\n",
+    )
+    write(
+        after,
+        "api.py",
+        "@decorate\ndef call(value: int = 3, *, flag: bool = False) -> str: ...\ndef added(): ...\n",
+    )
+
+    snapshot = extract(before)
+    call = snapshot.symbols["api.call"]
+    assert call.signature["parameters"][0] == {
+        "name": "value",
+        "kind": "positional_or_keyword",
+        "annotation": "Name(id='int', ctx=Load())",
+        "default": "Constant(value=3)",
+    }
+    assert call.decorators == ["Name(id='decorate', ctx=Load())"]
+    assert call.signature["returns"] == "Name(id='str', ctx=Load())"
+
+    result = analyze_roots(before, after)
+    assert [(item["symbol"], item["category"]) for item in result["findings"]] == [
+        ("api.added", "symbol_added")
+    ]
+
+
+def test_cli_emits_deterministic_json_and_reports_parse_errors(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    before, after = tmp_path / "before", tmp_path / "after"
+    write(before, "api.py", "def stable(): ...\n")
+    write(after, "broken.py", "def broken(:\n")
+    monkeypatch.setattr("sys.argv", ["python-api-compat-diff", str(before), str(after)])
+
+    assert main() == 0
+    first = capsys.readouterr().out
+    assert first.endswith("\n")
+    assert json.loads(first)["parse_errors"]["after"][0]["path"] == "broken.py"
+
+    assert main() == 0
+    assert capsys.readouterr().out == first
