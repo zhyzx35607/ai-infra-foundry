@@ -1,0 +1,1 @@
+{"calibration":{"encoding":"f32","shape":[4],"values":[3.0,3.0,3.0,3.0]},"granularity":"per_tensor","schemes":["symmetric","asymmetric"],"bit_widths":[4,8]}

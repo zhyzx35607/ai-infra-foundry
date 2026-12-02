@@ -1,0 +1,1 @@
+{"calibration":{"encoding":"f64","shape":[4],"values":[-1.0,0.0,0.5,40.0]},"granularity":"per_tensor","schemes":["symmetric","asymmetric"],"bit_widths":[4,8],"max_mean_squared_error":1.0}

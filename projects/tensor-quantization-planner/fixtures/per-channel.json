@@ -1,0 +1,1 @@
+{"calibration":{"encoding":"f32","shape":[3,2],"channel_axis":0,"values":[0.1,0.2,-10.0,10.0,0.3,-20.0]},"granularity":"per_channel","schemes":["symmetric","asymmetric"],"bit_widths":[4,8],"max_storage_bytes":6}
