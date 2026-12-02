@@ -1,0 +1,22 @@
+{
+  "operations": [
+    {"size_bytes": 512, "arrival_ms": 0.0},
+    {"size_bytes": 256, "arrival_ms": 0.05},
+    {"size_bytes": 1024, "arrival_ms": 0.10},
+    {"size_bytes": 128, "arrival_ms": 0.15},
+    {"size_bytes": 512, "arrival_ms": 0.20},
+    {"size_bytes": 512, "arrival_ms": 0.25}
+  ],
+  "costs": {
+    "syscall_fixed_us": 1.5,
+    "per_byte_us": 0.0002,
+    "queueing_delay_us": 0.2,
+    "max_batch_bytes": 4096
+  },
+  "policies": [
+    {"kind": "immediate"},
+    {"kind": "fixed_count", "count": 2},
+    {"kind": "fixed_count", "count": 4},
+    {"kind": "deadline", "max_count": 8, "deadline_us": 100.0}
+  ]
+}
