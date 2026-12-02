@@ -49,16 +49,12 @@ pub struct Config {
 fn default_incomplete() -> IncompleteBehavior {
     IncompleteBehavior::Sample
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncompleteBehavior {
+    #[default]
     Sample,
     Drop,
-}
-impl Default for IncompleteBehavior {
-    fn default() -> Self {
-        Self::Sample
-    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -194,7 +190,7 @@ impl Sampler {
             .iter()
             .any(|s| evaluate(&self.config.policy, s, &id));
         let sampled = if incomplete {
-            matches!(self.config.incomplete, IncompleteBehavior::Sample) || matched
+            matches!(self.config.incomplete, IncompleteBehavior::Sample)
         } else {
             matched
         };
@@ -297,11 +293,11 @@ mod tests {
     fn expiry_is_explicitly_incomplete_and_accounted() {
         let mut s = Sampler::new(config()).unwrap();
         s.ingest(span("a", false, Status::Unset));
-        let mut late = span("b", false, Status::Unset);
+        let mut late = span("a", false, Status::Unset);
         late.timestamp_ms = 200;
         let d = s.ingest(late);
         assert_eq!(d[0].reason, "incomplete_dropped");
-        assert_eq!(s.stats.evictions, 1);
+        assert_eq!(s.stats.expirations, 1);
     }
     #[test]
     fn count_limit_evicts_and_caps_retained_state() {
