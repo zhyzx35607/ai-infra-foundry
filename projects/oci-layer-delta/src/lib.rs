@@ -59,6 +59,23 @@ struct Manifest {
     config: Option<Descriptor>,
     layers: Vec<Descriptor>,
 }
+#[derive(Deserialize)]
+struct ImageConfig {
+    rootfs: RootFs,
+    #[serde(default)]
+    history: Vec<History>,
+}
+#[derive(Deserialize)]
+struct RootFs {
+    #[serde(rename = "type")]
+    kind: String,
+    diff_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+struct History {
+    #[serde(default)]
+    empty_layer: bool,
+}
 #[derive(Serialize)]
 pub struct FileRecord {
     pub path: String,
@@ -80,6 +97,9 @@ pub struct Report {
     pub target_manifest_digest: String,
     pub base_layer_bytes: u64,
     pub target_layer_bytes: u64,
+    pub base_unpacked_bytes: u64,
+    pub target_unpacked_bytes: u64,
+    pub unpacked_size_delta_bytes: i64,
     pub reused_layer_bytes: u64,
     pub estimated_transfer_bytes: u64,
     pub deduplication_ratio: f64,
@@ -236,7 +256,10 @@ fn normalize(path: &Path) -> Result<String, Error> {
     }
     Ok(pieces.join("/"))
 }
-fn inventory(layout: &Path, d: &Descriptor) -> Result<BTreeMap<String, FileRecord>, Error> {
+fn inventory(
+    layout: &Path,
+    d: &Descriptor,
+) -> Result<(BTreeMap<String, FileRecord>, String, u64), Error> {
     let path = verify_stream(layout, d)?;
     let file = File::open(path)?;
     let reader: Box<dyn Read> = if d.media_type.ends_with("+gzip") || d.media_type.contains(".gzip")
@@ -247,6 +270,7 @@ fn inventory(layout: &Path, d: &Descriptor) -> Result<BTreeMap<String, FileRecor
     };
     let mut archive = tar::Archive::new(reader);
     let mut result = BTreeMap::new();
+    let mut layer_hash = Sha256::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         if !entry.header().entry_type().is_file() {
@@ -258,7 +282,32 @@ fn inventory(layout: &Path, d: &Descriptor) -> Result<BTreeMap<String, FileRecor
         let digest = format!("sha256:{}", hex::encode(h.finalize()));
         result.insert(path.clone(), FileRecord { path, digest, size });
     }
-    Ok(result)
+    // The validated layer stream is the source of both diff_id and unpacked size.
+    let path = verify_stream(layout, d)?;
+    let file = File::open(path)?;
+    let mut reader: Box<dyn Read> =
+        if d.media_type.ends_with("+gzip") || d.media_type.contains(".gzip") {
+            Box::new(GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+    let mut count = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        layer_hash.update(&buf[..n]);
+        count = count
+            .checked_add(n as u64)
+            .ok_or_else(|| Error::Invalid("unpacked layer size overflow".into()))?;
+    }
+    Ok((
+        result,
+        format!("sha256:{}", hex::encode(layer_hash.finalize())),
+        count,
+    ))
 }
 struct HashingWriter<'a>(&'a mut Sha256);
 impl io::Write for HashingWriter<'_> {
@@ -270,17 +319,32 @@ impl io::Write for HashingWriter<'_> {
         Ok(())
     }
 }
-fn image(layout: &Path, selector: &str) -> Result<(Descriptor, Platform, Vec<Descriptor>), Error> {
+fn image(
+    layout: &Path,
+    selector: &str,
+) -> Result<(Descriptor, Platform, Vec<Descriptor>, Vec<String>), Error> {
     let (desc, p) = selected_manifest(layout, selector)?;
     let value: Manifest = serde_json::from_slice(&read_verified(layout, &desc)?)?;
-    if let Some(c) = value.config {
-        let _ = read_verified(layout, &c)?;
+    let config = value
+        .config
+        .ok_or_else(|| Error::Invalid("manifest has no image config".into()))?;
+    let config: ImageConfig = serde_json::from_slice(&read_verified(layout, &config)?)?;
+    if config.rootfs.kind != "layers" || config.rootfs.diff_ids.len() != value.layers.len() {
+        return Err(Error::Invalid(
+            "image config rootfs does not match manifest layers".into(),
+        ));
     }
-    Ok((desc, p, value.layers))
+    let expected_nonempty = config.history.iter().filter(|h| !h.empty_layer).count();
+    if !config.history.is_empty() && expected_nonempty != value.layers.len() {
+        return Err(Error::Invalid(
+            "image config history does not match manifest layers".into(),
+        ));
+    }
+    Ok((desc, p, value.layers, config.rootfs.diff_ids))
 }
 pub fn compare(base: &Path, target: &Path, platform: &str) -> Result<Report, Error> {
-    let (bm, bp, bl) = image(base, platform)?;
-    let (tm, tp, tl) = image(target, platform)?;
+    let (bm, bp, bl, bdiff) = image(base, platform)?;
+    let (tm, tp, tl, tdiff) = image(target, platform)?;
     if bp.os != "unknown"
         && tp.os != "unknown"
         && (bp.os != tp.os || bp.architecture != tp.architecture || bp.variant != tp.variant)
@@ -291,15 +355,37 @@ pub fn compare(base: &Path, target: &Path, platform: &str) -> Result<Report, Err
     }
     let mut base_files = BTreeMap::new();
     let mut base_layers = BTreeSet::new();
-    for l in &bl {
+    let mut base_unpacked = 0u64;
+    for (l, expected) in bl.iter().zip(&bdiff) {
         base_layers.insert(l.digest.clone());
-        for (k, v) in inventory(base, l)? {
+        let (inventory, diff_id, unpacked_size) = inventory(base, l)?;
+        if diff_id != *expected {
+            return Err(Error::Invalid(format!(
+                "diff_id mismatch for layer {}",
+                l.digest
+            )));
+        }
+        base_unpacked = base_unpacked
+            .checked_add(unpacked_size)
+            .ok_or_else(|| Error::Invalid("base unpacked size overflow".into()))?;
+        for (k, v) in inventory {
             base_files.insert(k, v);
         }
     }
     let mut target_files = BTreeMap::new();
-    for l in &tl {
-        for (k, v) in inventory(target, l)? {
+    let mut target_unpacked = 0u64;
+    for (l, expected) in tl.iter().zip(&tdiff) {
+        let (inventory, diff_id, unpacked_size) = inventory(target, l)?;
+        if diff_id != *expected {
+            return Err(Error::Invalid(format!(
+                "diff_id mismatch for layer {}",
+                l.digest
+            )));
+        }
+        target_unpacked = target_unpacked
+            .checked_add(unpacked_size)
+            .ok_or_else(|| Error::Invalid("target unpacked size overflow".into()))?;
+        for (k, v) in inventory {
             target_files.insert(k, v);
         }
     }
@@ -368,6 +454,10 @@ pub fn compare(base: &Path, target: &Path, platform: &str) -> Result<Report, Err
         target_manifest_digest: tm.digest,
         base_layer_bytes: base_bytes,
         target_layer_bytes: target_bytes,
+        base_unpacked_bytes: base_unpacked,
+        target_unpacked_bytes: target_unpacked,
+        unpacked_size_delta_bytes: i64::try_from(target_unpacked).unwrap_or(i64::MAX)
+            - i64::try_from(base_unpacked).unwrap_or(i64::MAX),
         reused_layer_bytes: reused,
         estimated_transfer_bytes: transfer,
         deduplication_ratio: ratio,

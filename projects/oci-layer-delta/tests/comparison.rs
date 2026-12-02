@@ -12,6 +12,10 @@ fn chooses_platform_and_accounts_for_reuse_and_changes() {
         oci_layer_delta::compare(&fixture("base"), &fixture("next"), "linux/amd64").unwrap();
     assert_eq!(report.platform.architecture, "amd64");
     assert_eq!(report.reusable_layers.len(), 1);
+    assert!(report.base_unpacked_bytes > 0);
+    assert_eq!(report.base_unpacked_bytes, 20_480);
+    assert_eq!(report.target_unpacked_bytes, 20_480);
+    assert_eq!(report.unpacked_size_delta_bytes, 0);
     assert_eq!(
         report.reused_layer_bytes,
         report.target_layer_bytes - report.estimated_transfer_bytes
