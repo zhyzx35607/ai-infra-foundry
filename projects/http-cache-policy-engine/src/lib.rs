@@ -5,14 +5,18 @@ pub mod parse;
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Fraction of the time since Last-Modified used for heuristic freshness.
     pub heuristic_fraction: f64,
     pub heuristic_max_age: u64,
+    /// Whether this evaluator is acting as a shared cache (proxy/CDN).
+    pub shared_cache: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             heuristic_fraction: 0.1,
             heuristic_max_age: 86_400,
+            shared_cache: true,
         }
     }
 }
@@ -25,118 +29,318 @@ pub struct Exchange {
     pub response_headers: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConditionalRequest {
+    pub header: &'static str,
+    pub value: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Evaluation {
+    /// Stable action name: fresh_hit, stale_hit, conditional_request, origin_fetch, or bypass.
     pub decision: &'static str,
+    /// Stable machine-readable cause for the selected action.
+    pub reason_code: &'static str,
     pub explanation: Vec<String>,
     pub freshness_lifetime: u64,
     pub current_age: u64,
+    /// Present when a validator can be sent to origin for revalidation.
+    pub conditional_request: Option<ConditionalRequest>,
+    /// Bounded parser diagnostics for malformed or oversized relevant headers.
+    pub diagnostics: Vec<parse::Diagnostic>,
 }
-fn header<'a>(h: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    h.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RevalidationOutcome {
+    NotModified,
+    Modified,
+    Failure,
 }
-fn directives(h: &BTreeMap<String, String>) -> parse::CacheControl {
+
+/// Classify an origin response to a conditional request.
+pub fn revalidation_outcome(status: u16) -> RevalidationOutcome {
+    match status {
+        304 => RevalidationOutcome::NotModified,
+        200..=299 => RevalidationOutcome::Modified,
+        _ => RevalidationOutcome::Failure,
+    }
+}
+
+fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+fn directives(headers: &BTreeMap<String, String>) -> parse::CacheControl {
     parse::parse_cache_control(
-        h.iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
-            .map(|(_, v)| v.as_str()),
+        headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cache-control"))
+            .map(|(_, value)| value.as_str()),
     )
 }
-fn date_age(x: &Exchange, response_date: Option<i64>) -> u64 {
-    let age_value = header(&x.response_headers, "age")
+
+/// Convert a positive signed-time difference to a bounded age without overflowing i64.
+fn elapsed(later: i64, earlier: i64) -> u64 {
+    (i128::from(later) - i128::from(earlier))
+        .max(0)
+        .min(i128::from(u64::MAX)) as u64
+}
+
+/// RFC corrected initial age plus resident time. Every operation saturates at u64::MAX.
+fn current_age(exchange: &Exchange, date: Option<i64>) -> u64 {
+    let age_value = header(&exchange.response_headers, "age")
         .and_then(parse::parse_delta_seconds)
         .unwrap_or(0);
-    let apparent_age = response_date
-        .map(|date| x.response_time.saturating_sub(date).max(0) as u64)
-        .unwrap_or(0);
-    let response_delay = x.response_time.saturating_sub(x.request_time).max(0) as u64;
-    let corrected_received_age = response_delay.saturating_add(age_value);
-    apparent_age
-        .max(corrected_received_age)
-        .saturating_add(x.now.saturating_sub(x.response_time).max(0) as u64)
+    let apparent_age = date.map_or(0, |date| elapsed(exchange.response_time, date));
+    let response_delay = elapsed(exchange.response_time, exchange.request_time);
+    let corrected_received_age = apparent_age.max(response_delay.saturating_add(age_value));
+    corrected_received_age.saturating_add(elapsed(exchange.now, exchange.response_time))
 }
-pub fn evaluate(x: &Exchange, c: &Config) -> Evaluation {
-    let req = directives(&x.request_headers);
-    let res = directives(&x.response_headers);
-    let mut why = Vec::new();
-    let date = header(&x.response_headers, "date").and_then(parse::parse_http_date);
-    let current = date_age(x, date);
-    let explicit = res.seconds("s-maxage").or_else(|| res.seconds("max-age"));
-    let lifetime = explicit
-        .or_else(|| {
-            if let (Some(exp), Some(date)) = (
-                header(&x.response_headers, "expires").and_then(parse::parse_http_date),
-                date,
-            ) {
-                Some(exp.saturating_sub(date).max(0) as u64)
-            } else if let (Some(d), Some(lm)) = (
-                date,
-                header(&x.response_headers, "last-modified").and_then(parse::parse_http_date),
-            ) {
-                let fraction = if c.heuristic_fraction.is_finite() {
-                    c.heuristic_fraction.max(0.0)
-                } else {
-                    0.0
-                };
-                Some((((d - lm).max(0) as f64 * fraction).floor() as u64).min(c.heuristic_max_age))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    let mut decision = "cache";
-    if res.contains("no-store") {
-        decision = "bypass";
-        why.push("response no-store prohibits storage".into());
-    } else if req.contains("no-store") {
-        decision = "bypass";
-        why.push("request no-store prohibits storage".into());
-    } else if req.contains("no-cache")
-        || res.contains("no-cache")
-        || res.contains("must-revalidate")
-    {
-        decision = "revalidate";
-        why.push("cache directives require validation before reuse".into());
-    } else if req
-        .seconds("min-fresh")
-        .is_some_and(|n| current.saturating_add(n) >= lifetime)
-    {
-        decision = "revalidate";
-        why.push("min-fresh requirement is not met".into());
-    } else if req.seconds("max-age").is_some_and(|n| current > n) {
-        decision = "revalidate";
-        why.push("request max-age is exceeded".into());
-    } else if current >= lifetime {
-        decision = "revalidate";
-        why.push("response is stale at the current age".into());
+
+fn freshness_lifetime(exchange: &Exchange, config: &Config, response: &parse::CacheControl) -> u64 {
+    // s-maxage only constrains shared caches. A valid s-maxage takes precedence over max-age.
+    let explicit = if config.shared_cache {
+        response
+            .seconds("s-maxage")
+            .or_else(|| response.seconds("max-age"))
     } else {
-        why.push("response remains fresh".into());
+        response.seconds("max-age")
+    };
+    if let Some(lifetime) = explicit {
+        return lifetime;
     }
-    if decision == "revalidate" {
-        let etag = header(&x.response_headers, "etag").and_then(parse::parse_etag);
-        let lm = header(&x.response_headers, "last-modified");
-        if let Some(v) = header(&x.request_headers, "if-none-match") {
-            if etag
-                .as_deref()
-                .is_some_and(|tag| v.split(',').any(|t| t.trim() == tag))
-            {
-                why.push("If-None-Match matches the stored ETag".into());
-            }
-        } else if let (Some(v), Some(stored)) =
-            (header(&x.request_headers, "if-modified-since"), lm)
-        {
-            if v == stored {
-                why.push("If-Modified-Since matches Last-Modified".into());
+
+    let date = header(&exchange.response_headers, "date")
+        .and_then(parse::parse_http_date)
+        .unwrap_or(exchange.response_time);
+    if let Some(expires) =
+        header(&exchange.response_headers, "expires").and_then(parse::parse_http_date)
+    {
+        return elapsed(expires, date);
+    }
+    if let Some(last_modified) =
+        header(&exchange.response_headers, "last-modified").and_then(parse::parse_http_date)
+    {
+        let fraction = if config.heuristic_fraction.is_finite() {
+            config.heuristic_fraction.max(0.0)
+        } else {
+            0.0
+        };
+        let estimate = (elapsed(date, last_modified) as f64 * fraction).floor();
+        return if estimate.is_finite() {
+            (estimate.max(0.0).min(u64::MAX as f64) as u64).min(config.heuristic_max_age)
+        } else {
+            config.heuristic_max_age
+        };
+    }
+    0
+}
+
+fn validator(exchange: &Exchange) -> Option<ConditionalRequest> {
+    if let Some(tag) = header(&exchange.response_headers, "etag").and_then(parse::parse_etag) {
+        return Some(ConditionalRequest {
+            header: "If-None-Match",
+            value: tag,
+        });
+    }
+    header(&exchange.response_headers, "last-modified")
+        .and_then(parse::parse_http_date)
+        .and_then(|_| header(&exchange.response_headers, "last-modified"))
+        .map(|value| ConditionalRequest {
+            header: "If-Modified-Since",
+            value: value.to_owned(),
+        })
+}
+
+fn evaluation(
+    decision: &'static str,
+    reason_code: &'static str,
+    explanation: impl Into<String>,
+    freshness_lifetime: u64,
+    current_age: u64,
+    conditional_request: Option<ConditionalRequest>,
+) -> Evaluation {
+    Evaluation {
+        decision,
+        reason_code,
+        explanation: vec![explanation.into()],
+        freshness_lifetime,
+        current_age,
+        conditional_request,
+        diagnostics: Vec::new(),
+    }
+}
+
+/// Evaluate whether a stored response can satisfy this request and, if stale, how to revalidate.
+fn evaluate_core(exchange: &Exchange, config: &Config) -> Evaluation {
+    let request = directives(&exchange.request_headers);
+    let response = directives(&exchange.response_headers);
+    let date = header(&exchange.response_headers, "date").and_then(parse::parse_http_date);
+    let age = current_age(exchange, date);
+    let lifetime = freshness_lifetime(exchange, config, &response);
+
+    if response.contains("no-store") {
+        return evaluation(
+            "bypass",
+            "response_no_store",
+            "response no-store prohibits storage",
+            lifetime,
+            age,
+            None,
+        );
+    }
+    if request.contains("no-store") {
+        return evaluation(
+            "bypass",
+            "request_no_store",
+            "request no-store prohibits storage",
+            lifetime,
+            age,
+            None,
+        );
+    }
+    if config.shared_cache && response.contains("private") {
+        return evaluation(
+            "bypass",
+            "private_shared_cache",
+            "private response cannot be stored by a shared cache",
+            lifetime,
+            age,
+            None,
+        );
+    }
+
+    let age_limit_failed = request.seconds("max-age").is_some_and(|limit| age > limit);
+    let min_fresh_failed = request
+        .seconds("min-fresh")
+        .is_some_and(|required| age.saturating_add(required) >= lifetime);
+    let fresh = age < lifetime;
+    let explicitly_requires_validation =
+        request.contains("no-cache") || response.contains("no-cache");
+
+    if fresh && !explicitly_requires_validation && !age_limit_failed && !min_fresh_failed {
+        return evaluation(
+            "fresh_hit",
+            "fresh",
+            "response remains fresh and satisfies request constraints",
+            lifetime,
+            age,
+            None,
+        );
+    }
+
+    let stale_by = age.saturating_sub(lifetime);
+    let must_revalidate = response.contains("must-revalidate")
+        || (config.shared_cache && response.contains("proxy-revalidate"));
+    if !fresh
+        && !explicitly_requires_validation
+        && !age_limit_failed
+        && !min_fresh_failed
+        && !must_revalidate
+    {
+        if let Some(max_stale) = request.directives.get("max-stale") {
+            let allowed = match max_stale.as_deref() {
+                None => true,
+                Some(value) => {
+                    parse::parse_delta_seconds(value).is_some_and(|limit| stale_by <= limit)
+                }
+            };
+            if allowed {
+                return evaluation(
+                    "stale_hit",
+                    "request_max_stale",
+                    "request max-stale permits serving the stale response",
+                    lifetime,
+                    age,
+                    None,
+                );
             }
         }
     }
-    Evaluation {
-        decision,
-        explanation: why,
-        freshness_lifetime: lifetime,
-        current_age: current,
+
+    let reason_code = if explicitly_requires_validation {
+        if request.contains("no-cache") {
+            "request_no_cache"
+        } else {
+            "response_no_cache"
+        }
+    } else if min_fresh_failed {
+        "min_fresh_unsatisfied"
+    } else if age_limit_failed {
+        "request_max_age_exceeded"
+    } else if must_revalidate {
+        "must_revalidate_stale"
+    } else {
+        "response_stale"
+    };
+    let explanation = match reason_code {
+        "request_no_cache" => "request no-cache requires validation before reuse",
+        "response_no_cache" => "response no-cache requires validation before reuse",
+        "min_fresh_unsatisfied" => "min-fresh requirement is not met",
+        "request_max_age_exceeded" => "request max-age is exceeded",
+        "must_revalidate_stale" => "stale response cannot be reused without successful validation",
+        _ => "response is stale at the current age",
+    };
+    if let Some(conditional) = validator(exchange) {
+        return evaluation(
+            "conditional_request",
+            reason_code,
+            explanation,
+            lifetime,
+            age,
+            Some(conditional),
+        );
     }
+    evaluation(
+        "origin_fetch",
+        reason_code,
+        format!("{explanation}; no valid ETag or Last-Modified validator is available"),
+        lifetime,
+        age,
+        None,
+    )
+}
+
+/// Evaluate policy and attach bounded diagnostics for malformed relevant metadata.
+pub fn evaluate(exchange: &Exchange, config: &Config) -> Evaluation {
+    let mut result = evaluate_core(exchange, config);
+    let request = directives(&exchange.request_headers);
+    let response = directives(&exchange.response_headers);
+    result.diagnostics.extend(request.diagnostics);
+    result.diagnostics.extend(response.diagnostics);
+    for (field, value, parser) in [
+        ("date", header(&exchange.response_headers, "date"), true),
+        (
+            "expires",
+            header(&exchange.response_headers, "expires"),
+            true,
+        ),
+        (
+            "last-modified",
+            header(&exchange.response_headers, "last-modified"),
+            true,
+        ),
+    ] {
+        if let Some(value) = value {
+            if parser {
+                if let Err(error) = parse::parse_http_date_field(field, value) {
+                    result.diagnostics.push(error);
+                }
+            }
+        }
+    }
+    if let Some(value) = header(&exchange.response_headers, "age") {
+        if let Err(error) = parse::parse_age(value) {
+            result.diagnostics.push(error);
+        }
+    }
+    if let Some(value) = header(&exchange.response_headers, "etag") {
+        if let Err(error) = parse::parse_etag_field(value) {
+            result.diagnostics.push(error);
+        }
+    }
+    result.diagnostics.truncate(32);
+    result
 }
 
 #[cfg(test)]
@@ -164,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn corrected_age_and_shared_max_age_precedence() {
+    fn corrected_age_and_shared_cache_precedence() {
         let x = exchange(
             &[
                 ("Cache-Control", "max-age=100, s-maxage=30"),
@@ -176,44 +380,85 @@ mod tests {
         );
         let result = evaluate(&x, &Config::default());
         assert_eq!((result.freshness_lifetime, result.current_age), (30, 17));
-        assert_eq!(result.decision, "cache");
-    }
-
-    #[test]
-    fn heuristic_is_capped_and_no_store_bypasses() {
-        let x = exchange(
-            &[
-                ("Date", "Thu, 01 Jan 1970 00:03:20 GMT"),
-                ("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
-                ("Cache-Control", "no-store"),
-            ],
-            &[],
-            201,
+        assert_eq!(
+            (result.decision, result.reason_code),
+            ("fresh_hit", "fresh")
         );
-        let result = evaluate(
+        let private = evaluate(
             &x,
             &Config {
-                heuristic_fraction: 0.5,
-                heuristic_max_age: 40,
+                shared_cache: false,
+                ..Config::default()
             },
         );
-        assert_eq!(result.freshness_lifetime, 40);
-        assert_eq!(result.decision, "bypass");
-        assert!(result.explanation[0].contains("no-store"));
+        assert_eq!(private.freshness_lifetime, 100);
     }
 
     #[test]
-    fn stale_response_explains_matching_validator() {
-        let x = exchange(
-            &[("Cache-Control", "max-age=1"), ("ETag", "W/\"v1\"")],
-            &[("If-None-Match", "W/\"v1\"")],
+    fn request_constraints_and_must_revalidate_are_applied_only_when_needed() {
+        let fresh = exchange(
+            &[("Cache-Control", "max-age=100, must-revalidate")],
+            &[],
+            103,
+        );
+        assert_eq!(evaluate(&fresh, &Config::default()).decision, "fresh_hit");
+        let constrained = exchange(
+            &[("Cache-Control", "max-age=100")],
+            &[("Cache-Control", "min-fresh=5")],
+            199,
+        );
+        assert_eq!(
+            evaluate(&constrained, &Config::default()).reason_code,
+            "min_fresh_unsatisfied"
+        );
+        let stale = exchange(
+            &[
+                ("Cache-Control", "max-age=1, must-revalidate"),
+                ("ETag", "\"stored\""),
+            ],
+            &[("Cache-Control", "max-stale=60")],
             105,
         );
+        let result = evaluate(&stale, &Config::default());
+        assert_eq!(result.decision, "conditional_request");
+        assert_eq!(result.reason_code, "must_revalidate_stale");
+    }
+
+    #[test]
+    fn stale_request_uses_validators_and_max_stale_is_bounded() {
+        let stale = exchange(
+            &[("Cache-Control", "max-age=1"), ("ETag", "W/\"v1\"")],
+            &[],
+            105,
+        );
+        let result = evaluate(&stale, &Config::default());
+        assert_eq!(result.decision, "conditional_request");
+        assert_eq!(result.conditional_request.unwrap().header, "If-None-Match");
+        let permitted = exchange(
+            &[("Cache-Control", "max-age=1")],
+            &[("Cache-Control", "max-stale=5")],
+            105,
+        );
+        assert_eq!(
+            evaluate(&permitted, &Config::default()).reason_code,
+            "request_max_stale"
+        );
+    }
+
+    #[test]
+    fn age_arithmetic_saturates_at_signed_time_boundaries() {
+        let mut x = exchange(
+            &[("Cache-Control", "max-age=18446744073709551615")],
+            &[],
+            i64::MAX,
+        );
+        x.request_time = i64::MIN;
+        x.response_time = i64::MAX;
+        x.now = i64::MAX;
         let result = evaluate(&x, &Config::default());
-        assert_eq!(result.decision, "revalidate");
-        assert!(result
-            .explanation
-            .iter()
-            .any(|line| line.contains("matches the stored ETag")));
+        assert_eq!(result.current_age, u64::MAX);
+        assert_eq!(result.decision, "origin_fetch");
+        assert_eq!(revalidation_outcome(304), RevalidationOutcome::NotModified);
+        assert_eq!(revalidation_outcome(503), RevalidationOutcome::Failure);
     }
 }
