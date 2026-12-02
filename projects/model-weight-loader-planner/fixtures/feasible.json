@@ -1,0 +1,18 @@
+{
+  "shards": [
+    { "id": "embedding", "bytes": 600, "source": "nvme", "device": "gpu0" },
+    { "id": "layers-0-3", "bytes": 400, "source": "nvme", "device": "gpu0" },
+    { "id": "layers-4-7", "bytes": 500, "source": "nvme", "device": "gpu1" }
+  ],
+  "sources": [{ "id": "nvme", "read_bytes_per_second": 1000, "max_parallel_reads": 2 }],
+  "devices": [
+    { "id": "host", "kind": "host", "capacity_bytes": 700 },
+    { "id": "gpu0", "kind": "accelerator", "capacity_bytes": 1100 },
+    { "id": "gpu1", "kind": "accelerator", "capacity_bytes": 600 }
+  ],
+  "links": [
+    { "from": "nvme", "to": "gpu0", "bytes_per_second": 800 },
+    { "from": "nvme", "to": "gpu1", "bytes_per_second": 500 }
+  ],
+  "parallel_reads": 2
+}
