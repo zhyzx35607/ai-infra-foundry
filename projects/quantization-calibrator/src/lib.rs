@@ -71,6 +71,7 @@ pub struct QuantizationPlan {
     pub high: Vec<f64>,
     pub saturation_fraction: Vec<f64>,
     pub mean_absolute_error: Vec<f64>,
+    pub mean_squared_error: Vec<f64>,
     pub max_absolute_error: Vec<f64>,
     pub finite_values: Vec<u64>,
     pub ignored_non_finite: u64,
@@ -85,6 +86,9 @@ struct Stats {
     sample: Vec<f64>,
     seen: u64,
     bins: Vec<u64>,
+    histogram_min: f64,
+    histogram_max: f64,
+    histogram_count: u64,
 }
 impl Stats {
     fn new(cfg: &Config) -> Self {
@@ -96,7 +100,48 @@ impl Stats {
             sample: Vec::with_capacity(cfg.sample_capacity),
             seen: 0,
             bins: vec![0; cfg.histogram_bins],
+            histogram_min: f64::INFINITY,
+            histogram_max: f64::NEG_INFINITY,
+            histogram_count: 0,
         }
+    }
+}
+impl Stats {
+    fn add_histogram(&mut self, value: f64, bins: usize) {
+        if self.histogram_count == 0 {
+            self.histogram_min = value;
+            self.histogram_max = value;
+            self.bins[0] = 1;
+            self.histogram_count = 1;
+            return;
+        }
+        let old_min = self.histogram_min;
+        let old_max = self.histogram_max;
+        if value >= old_min && value <= old_max {
+            let width = (old_max - old_min).max(f64::EPSILON) / bins as f64;
+            let index = (((value - old_min) / width).floor() as usize).min(bins - 1);
+            self.bins[index] += 1;
+        } else {
+            // Rebin existing bounded counts when a new extreme expands the observed domain.
+            let new_min = old_min.min(value);
+            let new_max = old_max.max(value);
+            let width = (new_max - new_min).max(f64::EPSILON) / bins as f64;
+            let mut rebinned = vec![0u64; bins];
+            let old_width = (old_max - old_min).max(f64::EPSILON) / bins as f64;
+            for (i, count) in self.bins.iter().copied().enumerate() {
+                if count != 0 {
+                    let center = old_min + (i as f64 + 0.5) * old_width;
+                    let j = (((center - new_min) / width).floor() as usize).min(bins - 1);
+                    rebinned[j] += count;
+                }
+            }
+            let j = (((value - new_min) / width).floor() as usize).min(bins - 1);
+            rebinned[j] += 1;
+            self.bins = rebinned;
+            self.histogram_min = new_min;
+            self.histogram_max = new_max;
+        }
+        self.histogram_count += 1;
     }
 }
 
@@ -147,6 +192,7 @@ impl Calibrator {
             s.max = s.max.max(v);
             s.count += 1;
             s.seen += 1;
+            s.add_histogram(v, self.cfg.histogram_bins);
             // Reservoir sampling has a strict per-channel capacity and is reproducible for a fixed stream and seed.
             if s.sample.len() < self.cfg.sample_capacity {
                 s.sample.push(v);
@@ -157,21 +203,7 @@ impl Calibrator {
                 }
             }
         }
-        self.rebuild_histograms();
         Ok(())
-    }
-    fn rebuild_histograms(&mut self) {
-        for s in &mut self.stats {
-            s.bins.fill(0);
-            if s.count == 0 || s.max == s.min {
-                continue;
-            }
-            for &v in &s.sample {
-                let b = (((v - s.min) / (s.max - s.min)) * self.cfg.histogram_bins as f64).floor()
-                    as usize;
-                s.bins[b.min(self.cfg.histogram_bins - 1)] += 1;
-            }
-        }
     }
     pub fn retained_sample_values(&self) -> usize {
         self.stats.iter().map(|s| s.sample.len()).sum()
@@ -213,6 +245,7 @@ impl Calibrator {
         let mut zps = Vec::new();
         let mut sats = Vec::new();
         let mut maes = Vec::new();
+        let mut mses = Vec::new();
         let mut maxes = Vec::new();
         let mut counts = Vec::new();
         let mut ignored = 0;
@@ -230,6 +263,7 @@ impl Calibrator {
                 zps.push(0);
                 sats.push(0.0);
                 maes.push(0.0);
+                mses.push(0.0);
                 maxes.push(0.0);
                 counts.push(0);
                 continue;
@@ -256,14 +290,26 @@ impl Calibrator {
                 }
                 RangeMethod::Histogram => {
                     let bins = self.cfg.histogram_bins;
+                    let hmin = active
+                        .iter()
+                        .map(|s| s.histogram_min)
+                        .fold(f64::INFINITY, f64::min);
+                    let hmax = active
+                        .iter()
+                        .map(|s| s.histogram_max)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let width = (hmax - hmin).max(f64::EPSILON) / bins as f64;
                     let mut histogram = vec![0u64; bins];
-                    let width = (hi - lo).max(f64::EPSILON) / bins as f64;
-                    for &value in &vals {
-                        let index = (((value - lo) / width).floor() as usize).min(bins - 1);
-                        histogram[index] += 1;
+                    for s in &active {
+                        for (i, n) in s.bins.iter().enumerate() {
+                            histogram[i] += n;
+                        }
                     }
-                    let tail =
-                        ((100.0 - self.cfg.percentile) / 200.0 * vals.len() as f64).floor() as u64;
+                    // Histogram edges are conservative when merged channel histograms have different ranges;
+                    // per-channel plans use their exact streaming edges.
+                    let tail = ((100.0 - self.cfg.percentile) / 200.0
+                        * active.iter().map(|s| s.histogram_count).sum::<u64>() as f64)
+                        .floor() as u64;
                     let target = tail + 1;
                     let mut cumulative = 0u64;
                     let mut low_bin = 0;
@@ -284,8 +330,8 @@ impl Calibrator {
                         }
                     }
                     (
-                        (lo + low_bin as f64 * width).max(lo),
-                        (lo + (high_bin + 1) as f64 * width).min(hi),
+                        (hmin + low_bin as f64 * width).max(lo),
+                        (hmin + (high_bin + 1) as f64 * width).min(hi),
                     )
                 }
             };
@@ -303,11 +349,13 @@ impl Calibrator {
             };
             let span = (high - low).max(f64::EPSILON);
             let scale = span / (qmax - qmin) as f64;
-            let zp = if scheme == Scheme::Symmetric { 0 } else {
+            let zp = if scheme == Scheme::Symmetric {
+                0
+            } else {
                 ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64
             };
             let mut sat = 0u64;
-            let (mut err, mut maxerr, mut n) = (0.0_f64, 0.0_f64, 0u64);
+            let (mut err, mut squared_err, mut maxerr, mut n) = (0.0_f64, 0.0_f64, 0.0_f64, 0u64);
             for s in &active {
                 for &v in &s.sample {
                     let raw = (v / scale + zp as f64).round();
@@ -317,6 +365,7 @@ impl Calibrator {
                     let recon = (raw.clamp(qmin as f64, qmax as f64) - zp as f64) * scale;
                     let e = (v - recon).abs();
                     err += e;
+                    squared_err += e * e;
                     maxerr = maxerr.max(e);
                     n += 1;
                 }
@@ -327,6 +376,7 @@ impl Calibrator {
             zps.push(zp);
             sats.push(if n == 0 { 0.0 } else { sat as f64 / n as f64 });
             maes.push(if n == 0 { 0.0 } else { err / n as f64 });
+            mses.push(if n == 0 { 0.0 } else { squared_err / n as f64 });
             maxes.push(maxerr);
             counts.push(active.iter().map(|s| s.count).sum());
         }
@@ -339,6 +389,7 @@ impl Calibrator {
             high: highs,
             saturation_fraction: sats,
             mean_absolute_error: maes,
+            mean_squared_error: mses,
             max_absolute_error: maxes,
             finite_values: counts,
             ignored_non_finite: ignored,
