@@ -1,0 +1,64 @@
+{
+  "requests": [
+    {
+      "id": "base",
+      "arrival_ms": 0,
+      "deadline_ms": 30,
+      "model": "atlas-7b@2026-01",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 21],
+      "decoding": { "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    },
+    {
+      "id": "shared-prefix",
+      "arrival_ms": 4,
+      "deadline_ms": 30,
+      "model": "atlas-7b@2026-01",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 22],
+      "decoding": { "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    },
+    {
+      "id": "different-model-version",
+      "arrival_ms": 5,
+      "deadline_ms": 30,
+      "model": "atlas-7b@2026-02",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 23],
+      "decoding": { "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    },
+    {
+      "id": "different-decoding",
+      "arrival_ms": 6,
+      "deadline_ms": 30,
+      "model": "atlas-7b@2026-01",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 24],
+      "decoding": { "temperature": 0.2, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    },
+    {
+      "id": "tight-deadline",
+      "arrival_ms": 8,
+      "deadline_ms": 9,
+      "model": "atlas-7b@2026-01",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 26],
+      "decoding": { "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    },
+    {
+      "id": "after-deadline",
+      "arrival_ms": 31,
+      "deadline_ms": 30,
+      "model": "atlas-7b@2026-01",
+      "adapter": "default",
+      "tokens": [11, 12, 13, 25],
+      "decoding": { "temperature": 0.7, "top_p": 0.9, "top_k": 40, "seed": 7 },
+      "output_tokens": 32
+    }
+  ]
+}
