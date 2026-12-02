@@ -36,6 +36,7 @@ pub enum Type {
         name: String,
         aliases: Vec<String>,
         symbols: Vec<String>,
+        default: Option<String>,
     },
     Union(Vec<Type>),
 }
@@ -132,6 +133,7 @@ fn parse_type(v: &Value, depth: usize, budget: &mut usize) -> Result<Type, Schem
         "record" => {
             let name = required_string(obj.get("name"), "record name")?;
             let aliases = parse_strings(obj.get("aliases"), "record aliases")?;
+            validate_aliases(&aliases, "record")?;
             let vals = obj
                 .get("fields")
                 .and_then(Value::as_array)
@@ -146,6 +148,8 @@ fn parse_type(v: &Value, depth: usize, budget: &mut usize) -> Result<Type, Schem
                 if !names.insert(fname.clone()) {
                     return Err(err(&format!("duplicate field `{fname}`")));
                 }
+                let field_aliases = parse_strings(fo.get("aliases"), "field aliases")?;
+                validate_aliases(&field_aliases, "field")?;
                 let schema = parse_type(
                     fo.get("type").ok_or_else(|| err("field requires type"))?,
                     depth + 1,
@@ -153,7 +157,7 @@ fn parse_type(v: &Value, depth: usize, budget: &mut usize) -> Result<Type, Schem
                 )?;
                 fields.push(Field {
                     name: fname,
-                    aliases: parse_strings(fo.get("aliases"), "field aliases")?,
+                    aliases: field_aliases,
                     schema,
                     default: fo.get("default").cloned(),
                 });
@@ -167,6 +171,7 @@ fn parse_type(v: &Value, depth: usize, budget: &mut usize) -> Result<Type, Schem
         "enum" => {
             let name = required_string(obj.get("name"), "enum name")?;
             let aliases = parse_strings(obj.get("aliases"), "enum aliases")?;
+            validate_aliases(&aliases, "enum")?;
             let vals = obj
                 .get("symbols")
                 .and_then(Value::as_array)
@@ -186,10 +191,22 @@ fn parse_type(v: &Value, depth: usize, budget: &mut usize) -> Result<Type, Schem
             if symbols.is_empty() {
                 return Err(err("enum must contain at least one symbol"));
             }
+            let default = obj
+                .get("default")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| err("enum default must be a string"))
+                })
+                .transpose()?;
+            if default.as_ref().is_some_and(|value| !seen.contains(value)) {
+                return Err(err("enum default must name a declared symbol"));
+            }
             Ok(Type::Enum {
                 name,
                 aliases,
                 symbols,
+                default,
             })
         }
         other => {
@@ -235,6 +252,13 @@ fn parse_strings(v: Option<&Value>, label: &str) -> Result<Vec<String>, SchemaEr
             })
             .collect(),
     }
+}
+fn validate_aliases(aliases: &[String], label: &str) -> Result<(), SchemaError> {
+    let unique: BTreeSet<_> = aliases.iter().collect();
+    if unique.len() != aliases.len() {
+        return Err(err(&format!("duplicate {label} alias")));
+    }
+    Ok(())
 }
 
 /// Check whether values written with `writer` can be consumed by `reader`.
@@ -402,11 +426,13 @@ fn check_type(w: &Type, r: &Type, path: &str, s: &mut Check) {
                 name: wn,
                 aliases: wa,
                 symbols: ws,
+                ..
             },
             Type::Enum {
                 name: rn,
                 aliases: ra,
                 symbols: rs,
+                default: rd,
             },
         ) => {
             if wn != rn && !wa.contains(rn) && !ra.contains(wn) {
@@ -419,12 +445,21 @@ fn check_type(w: &Type, r: &Type, path: &str, s: &mut Check) {
             }
             for sym in ws {
                 if !rs.contains(sym) {
-                    issue(
-                        s,
-                        "ENUM_SYMBOL_UNREADABLE",
-                        path,
-                        format!("writer may emit `{sym}`, which reader does not recognize"),
-                    );
+                    if let Some(default) = rd {
+                        step(
+                            s,
+                            "map_enum_default",
+                            path,
+                            format!("reader maps unknown writer symbol `{sym}` to `{default}`"),
+                        );
+                    } else {
+                        issue(
+                            s,
+                            "ENUM_SYMBOL_UNREADABLE",
+                            path,
+                            format!("writer may emit `{sym}`, which reader does not recognize"),
+                        );
+                    }
                 }
             }
             for sym in rs {
@@ -510,5 +545,32 @@ mod tests {
             parse_schema(r#"{"type":"record","name":"R","fields":[{"name":"x","type":"int"}]}"#)
                 .unwrap();
         assert_eq!(compare(&w, &r).diagnostics[0].code, "READER_FIELD_REQUIRED");
+    }
+
+    #[test]
+    fn enum_default_handles_future_symbols_and_is_validated() {
+        let writer = parse_schema(r#"{"type":"enum","name":"State","symbols":["A","B"]}"#).unwrap();
+        let reader =
+            parse_schema(r#"{"type":"enum","name":"State","symbols":["A"],"default":"A"}"#)
+                .unwrap();
+        let report = compare(&writer, &reader);
+        assert!(report.compatible);
+        assert_eq!(report.migration_plan[0].action, "map_enum_default");
+        assert!(
+            parse_schema(r#"{"type":"enum","name":"State","symbols":["A"],"default":"B"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parsing_rejects_duplicate_aliases_and_union_branches_are_directional() {
+        assert!(parse_schema(
+            r#"{"type":"record","name":"R","aliases":["Old","Old"],"fields":[]}"#
+        )
+        .is_err());
+        let writer = parse_schema(r#"["int","string"]"#).unwrap();
+        let reader = parse_schema(r#"["long","string"]"#).unwrap();
+        assert!(compare(&writer, &reader).compatible);
+        assert!(!compare(&reader, &writer).compatible);
     }
 }
