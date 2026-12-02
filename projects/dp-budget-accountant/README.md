@@ -1,7 +1,9 @@
 # Composable DP Budget Accountant
 
-Deterministic Rust library and CLI for bounded release schedules. Gaussian sensitivity is 1 for add/remove and 2 for replace-one adjacency; sampled Gaussian uses the conservative Poisson-subsampling RDP bound at order 16. Randomized response takes its per-release epsilon directly. RDP conversion is `epsilon(alpha) + ln(1/delta)/(alpha-1)`; basic composition uses the classical Gaussian bound plus pure-DP sequential composition.
+Deterministic Rust library and CLI for bounded release schedules. Every release declares `add_remove` or `replace_one` adjacency. Gaussian sensitivity is 1 for add/remove and 2 for replace-one. Optional Poisson sampling uses an integer-order 16 subsampled-Gaussian RDP bound. Randomized response accepts its pure-DP epsilon directly.
 
-Input is one JSON schedule (also accepts stdin with `-`): target_delta in (0,1), optional positive target_epsilon, and 1..10,000 releases each with bounded id/count, explicit adjacency, and either `{ "type":"gaussian", "sigma":N, "sampling_rate":Q? }` or `{ "type":"randomized_response", "epsilon":N }`.
+The `basic` method composes classical Gaussian bounds after splitting the target delta across all release instances, and adds pure-DP randomized-response epsilon. The `renyi` method composes order-16 RDP and converts it with `ln(1/delta)/(alpha-1)`. Reports include per-release and cumulative epsilon, up to three dominant contributors, feasibility, and budget diagnostics.
 
-Run with `cargo run --offline --manifest-path Cargo.toml -- fixtures/workload.json renyi`. `basic` selects basic sequential composition. Output is stable pretty JSON, includes each release's contribution and cumulative bound, and ranks up to three dominant contributors. `scripts/benchmark.sh` compares basic and RDP reporting at increasing release counts.
+Inputs are bounded to 8 MiB and contain 1..10,000 uniquely named releases. A release count is bounded to 1,000,000. JSON is the default. JSONL mode accepts exactly one non-empty schedule record, with a 1 MiB line limit. For example, run `cargo run --offline --manifest-path Cargo.toml -- fixtures/workload.json renyi` or pipe one record with `cargo run --offline --manifest-path Cargo.toml -- - basic jsonl`.
+
+Run the deterministic synthetic release-count benchmark with `scripts/benchmark.sh`. It generates 10, 100, 1,000, and 10,000 release workloads and reports both composition methods' elapsed time.

@@ -1,7 +1,12 @@
 #!/bin/sh
 set -eu
-for mode in basic renyi; do
-  for n in 10 100 1000 10000; do
-    /usr/bin/time -f "$mode releases=$n seconds=%e" cargo run --quiet --offline --manifest-path "$(dirname "$0")/../Cargo.toml" -- "$(dirname "$0")/../fixtures/workload.json" "$mode" >/dev/null
+base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+for count in 10 100 1000 10000; do
+  python3 "$base/scripts/generate_workload.py" "$count" > "$tmp"
+  for mode in basic renyi; do
+    /usr/bin/time -f "$mode releases=$count seconds=%e" \
+      cargo run --quiet --offline --manifest-path "$base/Cargo.toml" -- "$tmp" "$mode" >/dev/null
   done
 done
