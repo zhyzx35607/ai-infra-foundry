@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::{env, fs, process};
+use std::{env, fs, io::Read, process};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Dataset {
     version: u32,
     samples: Vec<Sample>,
@@ -42,6 +42,13 @@ fn default_coverage() -> f64 {
 }
 fn default_diversity() -> f64 {
     0.3
+}
+
+fn tie_key(index: usize, seed: u64) -> u64 {
+    let mut value = (index as u64) ^ seed.wrapping_add(0x9e3779b97f4a7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
 }
 
 #[derive(Serialize)]
@@ -231,18 +238,13 @@ fn run(data: Dataset, options: Options) -> Plan {
             trial.push(index);
             let gain = score(&data, &trial, &options) - previous;
             let ratio = gain / sample.bytes as f64;
-            let tie = (index as u64)
-                .wrapping_mul(0x9e3779b97f4a7c15)
-                .wrapping_add(options.seed);
+            let tie = tie_key(index, options.seed);
             let is_better = match best {
                 None => true,
                 Some((best_index, _, best_ratio)) => {
                     ratio > best_ratio + 1e-12
                         || ((ratio - best_ratio).abs() <= 1e-12
-                            && tie
-                                < (best_index as u64)
-                                    .wrapping_mul(0x9e3779b97f4a7c15)
-                                    .wrapping_add(options.seed))
+                            && tie < tie_key(best_index, options.seed))
                 }
             };
             if is_better {
@@ -252,6 +254,9 @@ fn run(data: Dataset, options: Options) -> Plan {
         let Some((index, gain, ratio)) = best else {
             break;
         };
+        if gain < -1e-12 {
+            break;
+        }
         used[index] = true;
         total_bytes += data.samples[index].bytes;
         chosen.push(index);
@@ -329,7 +334,11 @@ fn main() {
         fail("usage: quant-calibration-planner plan INPUT.json OPTIONS.json");
     }
     let read_bounded = |path: &str| {
-        let bytes = fs::read(path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+        let file = fs::File::open(path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")));
         if bytes.len() > 64 * 1024 * 1024 {
             fail("input files are limited to 64 MiB");
         }
@@ -350,7 +359,7 @@ fn main() {
 mod tests {
     use super::*;
     fn fixture() -> (Dataset, Options) {
-        let data = serde_json::from_str(
+        let data: Dataset = serde_json::from_str(
             r#"{"version":1,"samples":[
           {"id":"center","bytes":2,"layers":{"block":{"min":0,"max":1,"histogram":[8,2]}}},
           {"id":"low","bytes":2,"layers":{"block":{"min":-1,"max":0.2,"histogram":[10,0]}}},
@@ -377,6 +386,20 @@ mod tests {
         let first = serde_json::to_string(&run(data, options)).unwrap();
         let (data, options) = fixture();
         assert_eq!(first, serde_json::to_string(&run(data, options)).unwrap());
+    }
+
+    #[test]
+    fn seed_changes_exact_tie_breaks() {
+        let data: Dataset = serde_json::from_str(
+            r#"{"version":1,"samples":[
+              {"id":"a","bytes":1,"layers":{"l":{"min":0,"max":1,"histogram":[1]}}},
+              {"id":"b","bytes":1,"layers":{"l":{"min":0,"max":1,"histogram":[1]}}}] }"#,
+        ).unwrap();
+        let select = |seed: u64| run(data.clone(), serde_json::from_str(&format!(
+            r#"{{"coverage_weight":1,"diversity_weight":0,"max_samples":1,"seed":{seed}}}"#
+        )).unwrap()).selected[0].id.clone();
+        let outcomes: std::collections::HashSet<_> = (0..16).map(select).collect();
+        assert_eq!(outcomes.len(), 2);
     }
 
     #[test]
