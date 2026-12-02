@@ -1,0 +1,11 @@
+{
+  "devices": [
+    {"id":"gpu-a","memory_bytes":64,"reserved_bytes":8},
+    {"id":"gpu-b","memory_bytes":64,"reserved_bytes":8}
+  ],
+  "links": [],
+  "shards": [
+    {"id":"weights","size_bytes":60,"replicas":2,"communicate_bytes_per_second":1000,"allowed_devices":["gpu-a","gpu-b"]}
+  ],
+  "constraints":{"min_free_bytes":8}
+}
