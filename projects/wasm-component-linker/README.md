@@ -6,4 +6,4 @@ Each component is declared as `component NAME { ... }`. Declarations are `import
 
 Limits: 1 MiB input, 10,000 nonblank declarations, and 64 nested component scopes (the grammar currently permits only one scope). Output is canonical JSON with sorted links and a lexicographically stable topological instantiation order. Diagnostics are JSON and include unresolved imports, type mismatches, ambiguous providers, and dependency cycles.
 
-Run `cargo run --manifest-path projects/wasm-component-linker/Cargo.toml -- path/to/interfaces.wcl`.
+Pass one or more interface files; component names must be unique across all files. Imports resolve against exports from any other component in the combined input. For example: `cargo run --manifest-path projects/wasm-component-linker/Cargo.toml -- app.wcl library.wcl`. Mismatch diagnostics identify the first differing parameter, result, resource, or declaration kind.

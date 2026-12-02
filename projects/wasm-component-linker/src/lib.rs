@@ -41,6 +41,22 @@ pub struct Diagnostic {
 }
 
 impl Interface {
+    /// Merge independently parsed interface files. Component names must be unique.
+    pub fn merge<I>(interfaces: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        let mut components = BTreeMap::new();
+        for interface in interfaces {
+            for (name, component) in interface.components {
+                if components.insert(name.clone(), component).is_some() {
+                    return Err(format!("duplicate component {name} across input files"));
+                }
+            }
+        }
+        Ok(Self { components })
+    }
+
     /// Parse the bounded line-oriented format documented in README.md.
     pub fn parse(input: &str) -> Result<Self, String> {
         if input.len() > MAX_INPUT_BYTES {
@@ -149,7 +165,13 @@ impl Interface {
                         code: "type_mismatch",
                         component: importer.clone(),
                         symbol: symbol.clone(),
-                        detail: format!("expected {expected:?}, found incompatible export"),
+                        detail: providers
+                            .iter()
+                            .map(|(name, c)| {
+                                format!("{name}: {}", mismatch_path(expected, &c.exports[symbol]))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; "),
                     });
                     continue;
                 }
@@ -276,6 +298,37 @@ fn valid_type(s: &str) -> bool {
 fn compatible(a: &Type, b: &Type) -> bool {
     a == b
 }
+fn mismatch_path(expected: &Type, found: &Type) -> String {
+    match (expected, found) {
+        (
+            Type::Func {
+                params: ep,
+                results: er,
+            },
+            Type::Func {
+                params: fp,
+                results: fr,
+            },
+        ) => {
+            for (i, (a, b)) in ep.iter().zip(fp).enumerate() {
+                if a != b {
+                    return format!("parameter[{i}] expected {a}, found {b}");
+                }
+            }
+            if ep.len() != fp.len() {
+                return format!("parameter count expected {}, found {}", ep.len(), fp.len());
+            }
+            for (i, (a, b)) in er.iter().zip(fr).enumerate() {
+                if a != b {
+                    return format!("result[{i}] expected {a}, found {b}");
+                }
+            }
+            format!("result count expected {}, found {}", er.len(), fr.len())
+        }
+        (Type::Resource(a), Type::Resource(b)) => format!("resource type expected {a}, found {b}"),
+        _ => format!("kind expected {expected:?}, found {found:?}"),
+    }
+}
 fn toposort(edges: &BTreeMap<String, BTreeSet<String>>) -> Result<Vec<String>, Vec<String>> {
     let mut indegree: BTreeMap<String, usize> = edges.keys().map(|n| (n.clone(), 0)).collect();
     for tos in edges.values() {
@@ -351,12 +404,20 @@ pub fn diagnostics_json(ds: &[Diagnostic]) -> String {
     )
 }
 fn quote(s: &str) -> String {
-    format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-    )
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

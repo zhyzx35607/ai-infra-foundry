@@ -1,25 +1,29 @@
 use std::{env, fs, process};
 use wasm_component_linker::{diagnostics_json, Interface};
 fn main() {
-    let mut args = env::args().skip(1);
-    let path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: wasm-component-linker <interface-file>");
-        process::exit(2)
-    });
-    if args.next().is_some() {
-        eprintln!("usage: wasm-component-linker <interface-file>");
+    let args = env::args().skip(1);
+    let paths: Vec<_> = args.collect();
+    if paths.is_empty() {
+        eprintln!("usage: wasm-component-linker <interface-file> [interface-file ...]");
         process::exit(2)
     }
-    let input = fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("{{\"error\":\"{e}\"}}");
-        process::exit(2)
-    });
-    match Interface::parse(&input) {
+    let mut interfaces = Vec::new();
+    for path in paths {
+        let input = fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("{{\"error\":{}}}", json_quote(&format!("{path}: {e}")));
+            process::exit(2)
+        });
+        match Interface::parse(&input) {
+            Ok(i) => interfaces.push(i),
+            Err(e) => {
+                println!("{{\"diagnostics\":[{{\"code\":\"parse_error\",\"component\":\"\",\"detail\":{},\"symbol\":\"\"}}]}}", json_quote(&format!("{path}: {e}")));
+                process::exit(1)
+            }
+        }
+    }
+    match Interface::merge(interfaces) {
         Err(e) => {
-            println!(
-                "{{\"diagnostics\":[{{\"code\":\"parse_error\",\"detail\":\"{}\"}}]}}",
-                e.replace('"', "\\\"")
-            );
+            println!("{{\"diagnostics\":[{{\"code\":\"parse_error\",\"component\":\"\",\"detail\":{},\"symbol\":\"\"}}]}}", json_quote(&e));
             process::exit(1)
         }
         Ok(i) => match i.resolve() {
@@ -30,4 +34,21 @@ fn main() {
             }
         },
     }
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
