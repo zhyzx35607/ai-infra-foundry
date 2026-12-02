@@ -1,0 +1,10 @@
+[package]
+name = "perf-sample-fold"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[bin]]
+name = "perf-sample-fold"
+path = "src/main.rs"
