@@ -1,0 +1,1 @@
+{"openapi":"3.0.3","security":[{"Token":[]}],"components":{"securitySchemes":{"Token":{"type":"http","scheme":"bearer"}}},"paths":{"/items":{"get":{"responses":{}}}}}

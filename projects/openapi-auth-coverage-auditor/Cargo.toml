@@ -1,0 +1,16 @@
+[package]
+name = "openapi-auth-coverage-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline OpenAPI authorization coverage auditor"
+
+[dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "openapi-auth-coverage-auditor"
+path = "src/main.rs"
+
+[lib]
+name = "openapi_auth_coverage_auditor"
+path = "src/lib.rs"
