@@ -184,7 +184,7 @@ fn validate(i: &Input) -> Result<(), String> {
         }
     }
     match i.coding {
-        Coding::Replication { copies } if copies == 0 => {
+        Coding::Replication { copies: 0 } => {
             return Err("replication copies must be positive".into())
         }
         Coding::Erasure { data, parity }
