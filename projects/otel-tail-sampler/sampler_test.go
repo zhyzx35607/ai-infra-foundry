@@ -261,6 +261,56 @@ func TestRootAttributeAndSeededSampling(t *testing.T) {
 	}
 }
 
+func TestProbabilityUsesTraceIDAndIsRepeatable(t *testing.T) {
+	cfg := Config{MaxTraces: 256, MaxBytes: 1 << 20, MaxTraceBytes: 1 << 16, TraceTimeout: time.Hour, SampleRate: .5, Seed: 335}
+	decisions := func() map[[16]byte]bool {
+		s, _ := newTest(t, cfg)
+		got := map[[16]byte]bool{}
+		s.SetDecisionHook(func(d Decision) { got[d.TraceID] = d.Keep })
+		for i := byte(1); i <= 100; i++ {
+			_ = s.Ingest(request(testSpan(i, 0, false)))
+		}
+		if err := s.Shutdown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	a, b := decisions(), decisions()
+	kept := 0
+	for id, keep := range a {
+		if keep {
+			kept++
+		}
+		if b[id] != keep {
+			t.Fatalf("decision changed for %x", id)
+		}
+	}
+	if kept == 0 || kept == len(a) {
+		t.Fatalf("probability was not trace-specific: kept=%d/%d", kept, len(a))
+	}
+}
+
+func TestDropNewestKeepsByteBoundWhenGrowingTrace(t *testing.T) {
+	one := request(testSpan(21, 0, false))
+	_, spans, err := parseRequest(one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := totalSpanBytes(spans) + 1
+	s, _ := newTest(t, Config{MaxTraces: 2, MaxBytes: limit, MaxTraceBytes: limit, TraceTimeout: time.Hour, Overflow: "drop-newest"})
+	defer s.Shutdown(context.Background())
+	if err := s.Ingest(one); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ingest(request(testSpan(21, 0, false), testSpan(21, 0, false))); err != nil {
+		t.Fatal(err)
+	}
+	m := s.Metrics().Snapshot()
+	if m.BufferedBytes > int64(limit) || m.BufferedTraces > 2 || m.Overflows == 0 {
+		t.Fatalf("bounds exceeded: %+v limit=%d", m, limit)
+	}
+}
+
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)

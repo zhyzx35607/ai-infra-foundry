@@ -28,6 +28,7 @@ type Config struct {
 	Overflow                                   string
 }
 type traceState struct {
+	id          [16]byte
 	spans       []bufferedSpan
 	size        int
 	first, last time.Time
@@ -157,14 +158,24 @@ func (s *Sampler) Ingest(b []byte) error {
 			sh.Unlock()
 			if t == nil {
 				newCount++
-			} else if t.size+sz > s.cfg.MaxTraceBytes {
-				traceTooLarge = true
+			} else {
+				newBytes -= int64(t.size)
+				if t.size+sz > s.cfg.MaxTraceBytes {
+					traceTooLarge = true
+				}
 			}
 			newBytes += int64(sz)
 		}
+		// Treat the whole request as one admission unit. This avoids partially
+		// accepting a batch when a later trace in it cannot fit.
 		if traceTooLarge || s.metrics.BufferedTraces.Load()+newCount > int64(s.cfg.MaxTraces) || s.metrics.BufferedBytes.Load()+newBytes > int64(s.cfg.MaxBytes) {
 			s.metrics.Overflows.Add(1)
 			s.metrics.Dropped.Add(int64(len(spans)))
+			if s.decision != nil {
+				for id, group := range byID {
+					s.decision(Decision{TraceID: id, Keep: false, Reason: ReasonOverflow, Spans: len(group)})
+				}
+			}
 			return nil
 		}
 	}
@@ -182,7 +193,7 @@ func (s *Sampler) Ingest(b []byte) error {
 		sh.Lock()
 		t := sh.traces[id]
 		if t == nil {
-			t = &traceState{first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}, rootAttrs: map[string]string{}}
+			t = &traceState{id: id, first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}, rootAttrs: map[string]string{}}
 			sh.traces[id] = t
 			s.metrics.BufferedTraces.Add(1)
 		}
@@ -294,10 +305,18 @@ func (s *Sampler) keep(t *traceState) bool {
 			return true
 		}
 	}
+	if s.cfg.SampleRate >= 1 {
+		return true
+	}
 	if s.cfg.SampleRate > 0 {
 		h := fnv.New64a()
-		_, _ = h.Write([]byte{byte(s.seed >> 56), byte(s.seed >> 48), byte(s.seed >> 40), byte(s.seed >> 32), byte(s.seed >> 24), byte(s.seed >> 16), byte(s.seed >> 8), byte(s.seed)})
-		if float64(h.Sum64())/float64(^uint64(0)) < s.cfg.SampleRate {
+		var seed [8]byte
+		for i := range seed {
+			seed[i] = byte(s.seed >> (56 - 8*i))
+		}
+		_, _ = h.Write(seed[:])
+		_, _ = h.Write(t.id[:])
+		if h.Sum64() < uint64(s.cfg.SampleRate*float64(^uint64(0))) {
 			return true
 		}
 	}
