@@ -49,6 +49,14 @@ pub struct Decision {
     pub rule: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginOutcome {
+    #[default]
+    Success,
+    Error,
+}
+
 pub fn evaluate(
     response: &CachedResponse,
     request: &RequestDirectives,
@@ -75,15 +83,17 @@ pub fn evaluate(
         && remaining >= request.min_fresh.unwrap_or(0)
         && request_freshness_ok;
     let forced = request.no_cache || d.no_cache;
+    let staleness = current_age.saturating_sub(lifetime);
     let action = if d.no_store {
         Action::OriginFetch
     } else if is_fresh && !forced {
         Action::FreshHit
     } else if !forced
         && !d.must_revalidate
-        && request
-            .max_stale
-            .is_some_and(|max| current_age.saturating_sub(lifetime) <= max)
+        && (d
+            .stale_while_revalidate
+            .is_some_and(|window| staleness <= window)
+            || request.max_stale.is_some_and(|max| staleness <= max))
     {
         Action::StaleHit
     } else if response.etag.is_some() || response.last_modified.is_some() {
@@ -94,6 +104,13 @@ pub fn evaluate(
     let rule = match action {
         Action::FreshHit if forced => "request_or_response_no_cache",
         Action::FreshHit => lifetime_rule,
+        Action::StaleHit
+            if d.stale_while_revalidate
+                .is_some_and(|window| staleness <= window)
+                && !request.max_stale.is_some_and(|max| staleness <= max) =>
+        {
+            "stale_while_revalidate"
+        }
         Action::StaleHit => "request_max_stale",
         Action::Revalidate if forced => "forced_revalidation",
         Action::Revalidate => "stale_validator_available",
@@ -115,15 +132,20 @@ pub struct Scenario {
     #[serde(default)]
     pub shared_cache: bool,
     pub requests: Vec<TimedRequest>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimedRequest {
     pub at: u64,
     #[serde(default)]
     pub directives: RequestDirectives,
     #[serde(default)]
     pub validator_matches: bool,
+    #[serde(default)]
+    pub origin_outcome: OriginOutcome,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Counts {
     pub hits: u64,
@@ -134,6 +156,29 @@ pub struct Counts {
 pub struct ScenarioResult {
     pub decisions: Vec<Decision>,
     pub counts: Counts,
+}
+
+/// Build a reproducible request timeline from a seed. This small xorshift stream is
+/// deliberately specified here so identical inputs always produce identical output.
+pub fn seeded_timeline(seed: u64, start: u64, count: usize, interval: u64) -> Vec<TimedRequest> {
+    let mut state = seed;
+    (0..count)
+        .map(|index| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            TimedRequest {
+                at: start.saturating_add((index as u64).saturating_mul(interval)),
+                directives: RequestDirectives::default(),
+                validator_matches: state & 1 == 0,
+                origin_outcome: if state & 2 == 0 {
+                    OriginOutcome::Success
+                } else {
+                    OriginOutcome::Error
+                },
+            }
+        })
+        .collect()
 }
 
 pub fn run_scenario(scenario: &Scenario) -> ScenarioResult {
@@ -147,11 +192,43 @@ pub fn run_scenario(scenario: &Scenario) -> ScenarioResult {
             request.at,
             scenario.shared_cache,
         );
+        let stale_if_error = request.origin_outcome == OriginOutcome::Error
+            && current.directives.stale_if_error.is_some_and(|window| {
+                decision
+                    .current_age
+                    .saturating_sub(decision.freshness_lifetime)
+                    <= window
+            });
+        let decision = if stale_if_error && decision.action == Action::Revalidate {
+            Decision {
+                action: Action::StaleHit,
+                rule: "stale_if_error".into(),
+                ..decision
+            }
+        } else {
+            decision
+        };
         match decision.action {
-            Action::FreshHit | Action::StaleHit => counts.hits += 1,
+            Action::FreshHit => counts.hits += 1,
+            Action::StaleHit if decision.rule == "stale_while_revalidate" => {
+                counts.hits += 1;
+                counts.revalidations += 1;
+                if request.origin_outcome == OriginOutcome::Success {
+                    current.stored_at = request.at;
+                    current.date = request.at;
+                    current.age = 0;
+                }
+            }
+            Action::StaleHit if decision.rule == "stale_if_error" => {
+                counts.hits += 1;
+                counts.revalidations += 1;
+            }
+            Action::StaleHit => counts.hits += 1,
             Action::Revalidate => {
                 counts.revalidations += 1;
-                if request.validator_matches {
+                if request.origin_outcome == OriginOutcome::Error {
+                    counts.origin_fetches += 1;
+                } else if request.validator_matches {
                     current.stored_at = request.at;
                     current.date = request.at;
                     current.age = 0;
@@ -164,9 +241,11 @@ pub fn run_scenario(scenario: &Scenario) -> ScenarioResult {
             }
             Action::OriginFetch => {
                 counts.origin_fetches += 1;
-                current.stored_at = request.at;
-                current.date = request.at;
-                current.age = 0;
+                if request.origin_outcome == OriginOutcome::Success {
+                    current.stored_at = request.at;
+                    current.date = request.at;
+                    current.age = 0;
+                }
             }
         }
         decisions.push(decision);
@@ -201,7 +280,7 @@ mod tests {
         );
         assert_eq!(
             evaluate(&r, &Default::default(), 110, false).rule,
-            "stale_validator_available"
+            "stale_while_revalidate"
         );
         assert_eq!(
             evaluate(
@@ -220,5 +299,29 @@ mod tests {
             evaluate(&r, &Default::default(), 105, true).freshness_lifetime,
             10
         );
+    }
+
+    #[test]
+    fn stale_extensions_and_seeded_timeline_are_deterministic() {
+        let mut r = response();
+        r.directives.stale_while_revalidate = Some(0);
+        r.directives.stale_if_error = Some(5);
+        let scenario = Scenario {
+            response: r,
+            shared_cache: false,
+            seed: Some(7),
+            requests: vec![TimedRequest {
+                at: 112,
+                directives: RequestDirectives::default(),
+                validator_matches: false,
+                origin_outcome: OriginOutcome::Error,
+            }],
+        };
+        let result = run_scenario(&scenario);
+        assert_eq!(result.counts.hits, 1);
+        assert_eq!(result.counts.revalidations, 1);
+        assert_eq!(result.counts.origin_fetches, 0);
+        assert_eq!(result.decisions[0].rule, "stale_if_error");
+        assert_eq!(seeded_timeline(42, 10, 4, 3), seeded_timeline(42, 10, 4, 3));
     }
 }
