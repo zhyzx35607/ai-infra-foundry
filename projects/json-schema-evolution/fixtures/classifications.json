@@ -1,0 +1,23 @@
+[
+  {
+    "name": "optional-property-addition",
+    "old": "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}",
+    "new": "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+    "backward_compatible": true,
+    "forward_compatible": true
+  },
+  {
+    "name": "enum-value-addition",
+    "old": "{\"type\":\"string\",\"enum\":[\"new\",\"ready\"]}",
+    "new": "{\"type\":\"string\",\"enum\":[\"new\",\"ready\",\"done\"]}",
+    "backward_compatible": false,
+    "forward_compatible": true
+  },
+  {
+    "name": "narrowed-integer-range",
+    "old": "{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}",
+    "new": "{\"type\":\"integer\",\"minimum\":10,\"maximum\":90}",
+    "backward_compatible": true,
+    "forward_compatible": false
+  }
+]

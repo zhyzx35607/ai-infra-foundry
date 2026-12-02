@@ -1,0 +1,1 @@
+{"type":"object","properties":{"id":{"type":"integer"},"state":{"type":"string","enum":["new","ready"]},"note":{"type":"string"}},"required":["id"]}
