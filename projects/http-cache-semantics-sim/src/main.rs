@@ -37,20 +37,27 @@ fn run() -> Result<(), String> {
     };
     let mut events = Vec::new();
     let mut policy = Policy::default();
+    let mut line_limit = policy.max_events;
     for (n, line) in reader.lines().enumerate() {
-        if max_events.is_some_and(|limit| events.len() >= limit) {
-            break;
-        }
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
+        }
+        if max_events.is_some_and(|limit| events.len() >= limit) {
+            break;
         }
         let value: serde_json::Value =
             serde_json::from_str(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
         if value.get("type").and_then(|v| v.as_str()) == Some("policy") {
             policy = serde_json::from_value(value.get("policy").cloned().unwrap_or(value))
                 .map_err(|e| format!("line {}: {e}", n + 1))?;
+            line_limit = max_events
+                .unwrap_or(policy.max_events)
+                .min(policy.max_events);
         } else {
+            if events.len() >= line_limit {
+                return Err(format!("event limit exceeded at line {}", n + 1));
+            }
             events.push(
                 serde_json::from_value::<Event>(value)
                     .map_err(|e| format!("line {}: {e}", n + 1))?,
@@ -58,7 +65,7 @@ fn run() -> Result<(), String> {
         }
     }
     if let Some(limit) = max_events {
-        policy.max_events = policy.max_events.max(events.len()).min(limit);
+        policy.max_events = policy.max_events.min(limit);
     }
     let result = replay(&events, policy)?;
     println!(

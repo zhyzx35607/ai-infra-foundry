@@ -1,0 +1,2 @@
+{"type":"fetch","at":0,"request":{"key":"/malformed"},"response":{"status":200,"directives":{"max_age":5},"date":0,"bytes":7}}
+{"type":"fetch","at":7,"request":{"key":"/malformed","directives":{"no_cache":true}},"response":{"status":200,"directives":{"max_age":10},"date":7,"bytes":9}}

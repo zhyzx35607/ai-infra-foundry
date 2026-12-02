@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 #[serde(transparent)]
 pub struct Clock(pub u64);
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Directives {
     pub max_age: Option<u64>,
@@ -55,29 +55,94 @@ impl Directives {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Request {
-    pub key: String,
-    #[serde(default)]
-    pub directives: Directives,
-    #[serde(default)]
-    pub authorization: bool,
+/// Parse HTTP Cache-Control fields, retaining only directives implemented by this model.
+/// Unknown extension directives are ignored as required for forward compatibility.
+pub fn parse_cache_control(value: &str) -> Result<Directives, String> {
+    let filtered = value
+        .split(',')
+        .filter(|item| {
+            let name = item.trim().split('=').next().unwrap_or_default().trim();
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "max-age"
+                    | "s-maxage"
+                    | "max-stale"
+                    | "min-fresh"
+                    | "no-store"
+                    | "no-cache"
+                    | "private"
+                    | "public"
+                    | "must-revalidate"
+                    | "proxy-revalidate"
+            )
+        })
+        .collect::<Vec<_>>();
+    Directives::parse(&filtered.join(","))
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+pub fn parse_http_date(value: &str) -> Result<u64, String> {
+    // Seconds since Unix epoch, using the IMF-fixdate form emitted by HTTP servers.
+    let fields = value.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 6 || !fields[0].ends_with(',') || fields[5] != "GMT" {
+        return Err("invalid HTTP-date".into());
+    }
+    let day = fields[1].parse::<i64>().map_err(|_| "invalid HTTP-date")?;
+    let month = match fields[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return Err("invalid HTTP-date".into()),
+    };
+    let year = fields[3].parse::<i64>().map_err(|_| "invalid HTTP-date")?;
+    let time = fields[4].split(':').collect::<Vec<_>>();
+    if time.len() != 3 {
+        return Err("invalid HTTP-date".into());
+    }
+    let hour = time[0].parse::<i64>().map_err(|_| "invalid HTTP-date")?;
+    let minute = time[1].parse::<i64>().map_err(|_| "invalid HTTP-date")?;
+    let second = time[2].parse::<i64>().map_err(|_| "invalid HTTP-date")?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return Err("invalid HTTP-date".into());
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let timestamp = days * 86400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(timestamp).map_err(|_| "HTTP-date predates Unix epoch".into())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct Request {
+    pub key: String,
+    pub directives: Directives,
+    pub authorization: bool,
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(default)]
 pub struct Response {
     pub status: u16,
-    #[serde(default)]
     pub directives: Directives,
-    #[serde(default)]
     pub date: u64,
-    #[serde(default)]
     pub age: u64,
-    #[serde(default)]
     pub etag: Option<String>,
-    #[serde(default)]
     pub last_modified: Option<u64>,
-    #[serde(default)]
     pub bytes: u64,
 }
 
@@ -105,6 +170,8 @@ pub struct Policy {
     pub heuristic_fraction: u64,
     #[serde(default = "default_true")]
     pub serve_stale_on_error: bool,
+    #[serde(default)]
+    pub shared_cache: bool,
 }
 fn default_limit() -> usize {
     100_000
@@ -122,6 +189,7 @@ impl Default for Policy {
             heuristic_freshness: false,
             heuristic_fraction: default_heuristic(),
             serve_stale_on_error: true,
+            shared_cache: true,
         }
     }
 }
@@ -140,8 +208,9 @@ pub enum Decision {
     Hit,
     Revalidated,
     StaleServed,
-    Invalidated,
+    Bypassed,
     NotStored,
+    Invalidated,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -153,6 +222,7 @@ pub struct EventResult {
     pub current_age: Option<u64>,
     pub origin_request: bool,
     pub origin_bytes: u64,
+    pub explanation: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -161,11 +231,11 @@ pub struct Metrics {
     pub misses: u64,
     pub revalidations: u64,
     pub invalidations: u64,
+    pub bypasses: u64,
     pub origin_requests: u64,
     pub origin_bytes: u64,
     pub bytes_saved: u64,
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub struct Replay {
     pub events: Vec<EventResult>,
@@ -173,8 +243,10 @@ pub struct Replay {
 }
 
 fn lifetime(r: &Response, policy: &Policy) -> u64 {
-    if let Some(v) = r.directives.s_maxage {
-        return v;
+    if policy.shared_cache {
+        if let Some(v) = r.directives.s_maxage {
+            return v;
+        }
     }
     if let Some(v) = r.directives.max_age {
         return v;
@@ -187,7 +259,6 @@ fn lifetime(r: &Response, policy: &Policy) -> u64 {
         0
     }
 }
-
 pub fn replay(events: &[Event], policy: Policy) -> Result<Replay, String> {
     if events.len() > policy.max_events {
         return Err(format!(
@@ -201,7 +272,7 @@ pub fn replay(events: &[Event], policy: Policy) -> Result<Replay, String> {
     let mut metrics = Metrics::default();
     let mut last_time = Clock(0);
     for (index, event) in events.iter().enumerate() {
-        let (at, key, decision, age, origin, bytes) = match event {
+        let result = match event {
             Event::Invalidate { at, key } => {
                 if *at < last_time {
                     return Err("event timestamps must be nondecreasing".into());
@@ -209,7 +280,16 @@ pub fn replay(events: &[Event], policy: Policy) -> Result<Replay, String> {
                 last_time = *at;
                 cache.remove(key);
                 metrics.invalidations += 1;
-                (*at, key.clone(), Decision::Invalidated, None, false, 0)
+                EventResult {
+                    index,
+                    at: *at,
+                    key: key.clone(),
+                    decision: Decision::Invalidated,
+                    current_age: None,
+                    origin_request: false,
+                    origin_bytes: 0,
+                    explanation: "explicit invalidation removed the cached entry".into(),
+                }
             }
             Event::Fetch {
                 at,
@@ -225,25 +305,66 @@ pub fn replay(events: &[Event], policy: Policy) -> Result<Replay, String> {
                     e.corrected_initial_age
                         .saturating_add(at.0.saturating_sub(e.stored_at.0))
                 });
-                let req = &request.directives;
-                let reusable = !response.directives.no_store
-                    && !response.directives.private
+                let response_reusable = !response.directives.no_store
+                    && !(policy.shared_cache && response.directives.private)
                     && !(request.authorization
                         && !response.directives.public
                         && response.directives.s_maxage.is_none());
-                let is_fresh = old.as_ref().zip(age).is_some_and(|(e, a)| {
-                    !req.no_cache
-                        && !e.response.directives.no_cache
-                        && a.saturating_add(req.min_fresh.unwrap_or(0))
-                            < lifetime(&e.response, &policy)
+                let request_bypass = request.directives.no_store;
+                let freshness = old.as_ref().zip(age).is_some_and(|(entry, current)| {
+                    !request.directives.no_cache
+                        && !entry.response.directives.no_cache
+                        && current.saturating_add(request.directives.min_fresh.unwrap_or(0))
+                            < lifetime(&entry.response, &policy)
                 });
-                if is_fresh {
+                if request_bypass {
+                    metrics.bypasses += 1;
+                    metrics.origin_requests += 1;
+                    metrics.origin_bytes += response.bytes;
+                    if !response_reusable {
+                        cache.remove(&request.key);
+                    }
+                    EventResult {
+                        index,
+                        at: *at,
+                        key: request.key.clone(),
+                        decision: Decision::Bypassed,
+                        current_age: age,
+                        origin_request: true,
+                        origin_bytes: response.bytes,
+                        explanation: "request no-store directive bypassed cache lookup".into(),
+                    }
+                } else if freshness {
                     metrics.hits += 1;
-                    metrics.bytes_saved += old.as_ref().map_or(0, |e| e.response.bytes);
-                    (*at, request.key.clone(), Decision::Hit, age, false, 0)
+                    metrics.bytes_saved += old.as_ref().map_or(0, |entry| entry.response.bytes);
+                    EventResult {
+                        index,
+                        at: *at,
+                        key: request.key.clone(),
+                        decision: Decision::Hit,
+                        current_age: age,
+                        origin_request: false,
+                        origin_bytes: 0,
+                        explanation:
+                            "cached response is fresh under its effective freshness lifetime".into(),
+                    }
                 } else {
-                    let is_304 = response.status == 304 && old.is_some();
-                    let origin_bytes = if is_304 { 0 } else { response.bytes };
+                    let conditional = old.as_ref().is_some_and(|entry| {
+                        request.if_none_match.as_ref().is_some_and(|tag| {
+                            entry.response.etag.as_ref().is_some_and(|actual| {
+                                tag == "*" || tag.split(',').any(|v| v.trim() == actual)
+                            })
+                        }) || request
+                            .if_modified_since
+                            .zip(entry.response.last_modified)
+                            .is_some_and(|(since, modified)| modified <= since)
+                    });
+                    let is_304 = response.status == 304 && old.is_some() && conditional;
+                    let origin_bytes = if response.status == 304 {
+                        0
+                    } else {
+                        response.bytes
+                    };
                     metrics.origin_requests += 1;
                     metrics.origin_bytes += origin_bytes;
                     let decision = if is_304 {
@@ -254,45 +375,73 @@ pub fn replay(events: &[Event], policy: Policy) -> Result<Replay, String> {
                         Decision::Miss
                     } else if policy.serve_stale_on_error
                         && response.status >= 500
-                        && old.as_ref().is_some_and(|e| {
-                            !e.response.directives.must_revalidate
-                                && !e.response.directives.proxy_revalidate
+                        && old.as_ref().is_some_and(|entry| {
+                            !entry.response.directives.must_revalidate
+                                && !(policy.shared_cache
+                                    && entry.response.directives.proxy_revalidate)
                         })
                     {
                         Decision::StaleServed
                     } else {
+                        metrics.misses += 1;
                         Decision::Miss
                     };
-                    if reusable
-                        && response.status != 304
+                    if is_304 {
+                        if let Some(entry) = cache.get_mut(&request.key) {
+                            if response.directives != Directives::default() {
+                                entry.response.directives = response.directives.clone();
+                            }
+                            if response.date != 0 {
+                                entry.response.date = response.date;
+                            }
+                            entry.response.age = response.age;
+                            entry.corrected_initial_age = response
+                                .age
+                                .saturating_add(at.0.saturating_sub(response.date));
+                            entry.stored_at = *at;
+                        }
+                    } else if decision == Decision::StaleServed {
+                        // The stale object remains available for the next simulated request.
+                    } else if response_reusable
                         && (response.status == 200 || response.directives.public)
                     {
+                        let initial_age = response.age.max(at.0.saturating_sub(response.date));
                         cache.insert(
                             request.key.clone(),
                             CacheEntry {
-                                corrected_initial_age: response
-                                    .age
-                                    .saturating_add(at.0.saturating_sub(response.date)),
+                                corrected_initial_age: initial_age,
                                 stored_at: *at,
                                 response: response.as_ref().clone(),
                             },
                         );
-                    } else if !reusable {
+                    } else {
                         cache.remove(&request.key);
                     }
-                    (*at, request.key.clone(), decision, age, true, origin_bytes)
+                    let explanation = if is_304 {
+                        "conditional validator matched and origin returned 304; cached metadata was refreshed"
+                    } else if conditional {
+                        "conditional request did not receive a 304 response"
+                    } else if old.is_none() {
+                        "no cached representation was available"
+                    } else if response.status >= 500 && decision == Decision::StaleServed {
+                        "origin error allowed stale response because revalidation was not mandatory"
+                    } else {
+                        "cached representation was stale or request directives required validation"
+                    };
+                    EventResult {
+                        index,
+                        at: *at,
+                        key: request.key.clone(),
+                        decision,
+                        current_age: age,
+                        origin_request: true,
+                        origin_bytes,
+                        explanation: explanation.into(),
+                    }
                 }
             }
         };
-        output.push(EventResult {
-            index,
-            at,
-            key,
-            decision,
-            current_age: age,
-            origin_request: origin,
-            origin_bytes: bytes,
-        });
+        output.push(result);
     }
     Ok(Replay {
         events: output,
@@ -314,50 +463,76 @@ mod tests {
             bytes,
         }
     }
-    fn fetch(at: u64, r: Response) -> Event {
+    fn fetch(at: u64, req: Request, r: Response) -> Event {
         Event::Fetch {
             at: Clock(at),
-            request: Request {
-                key: "/x".into(),
-                directives: Directives::default(),
-                authorization: false,
-            },
+            request: req,
             response: Box::new(r),
         }
     }
+    fn request(key: &str) -> Request {
+        Request {
+            key: key.into(),
+            ..Request::default()
+        }
+    }
     #[test]
-    fn fresh_hit_and_conditional_revalidation_are_accounted() {
-        let replayed = replay(
+    fn freshness_revalidation_and_age_are_accounted() {
+        let mut conditional = request("/x");
+        conditional.if_none_match = Some("\"v1\"".into());
+        let result = replay(
             &[
-                fetch(0, response(200, "max-age=5", Some("v1"), 12)),
-                fetch(2, response(200, "", None, 0)),
-                fetch(8, response(304, "max-age=10", None, 0)),
+                fetch(
+                    0,
+                    request("/x"),
+                    response(200, "max-age=5", Some("\"v1\""), 12),
+                ),
+                fetch(2, request("/x"), response(200, "", None, 0)),
+                fetch(8, conditional, response(304, "max-age=10", None, 0)),
             ],
             Policy::default(),
         )
         .unwrap();
         assert_eq!(
-            replayed
+            result
                 .events
                 .iter()
                 .map(|e| e.decision.clone())
                 .collect::<Vec<_>>(),
             vec![Decision::Miss, Decision::Hit, Decision::Revalidated]
         );
-        assert_eq!(replayed.metrics.origin_requests, 2);
-        assert_eq!(replayed.metrics.bytes_saved, 12);
+        assert_eq!(result.events[1].current_age, Some(2));
+        assert_eq!(result.metrics.origin_requests, 2);
+        assert_eq!(result.metrics.bytes_saved, 12);
     }
     #[test]
-    fn no_store_response_is_never_reused() {
-        let replayed = replay(
+    fn request_no_store_bypasses_and_response_no_store_is_not_cached() {
+        let mut bypass = request("/x");
+        bypass.directives.no_store = true;
+        let result = replay(
             &[
-                fetch(0, response(200, "no-store, max-age=100", None, 4)),
-                fetch(1, response(200, "no-store", None, 4)),
+                fetch(0, request("/x"), response(200, "max-age=90", None, 4)),
+                fetch(1, bypass, response(200, "max-age=90", None, 4)),
+                fetch(2, request("/x"), response(200, "no-store", None, 4)),
             ],
             Policy::default(),
         )
         .unwrap();
-        assert_eq!(replayed.metrics.origin_requests, 2);
-        assert_eq!(replayed.metrics.hits, 0);
+        assert_eq!(result.events[1].decision, Decision::Bypassed);
+        assert_eq!(result.metrics.origin_requests, 2);
+    }
+    #[test]
+    fn parses_http_cache_fields_and_dates() {
+        assert_eq!(
+            parse_cache_control("max-age=60, extension=ok, no-cache")
+                .unwrap()
+                .max_age,
+            Some(60)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap(),
+            784111777
+        );
+        assert!(parse_cache_control("max-age=wat").is_err());
     }
 }
