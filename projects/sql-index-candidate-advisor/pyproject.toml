@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sql-index-candidate-advisor"
+version = "0.1.0"
+description = "Offline, explainable index candidate ranking for bounded SQL workloads"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+sql-index-advisor = "sql_index_advisor.cli:main"
+
+[tool.setuptools]
+packages = ["sql_index_advisor"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100

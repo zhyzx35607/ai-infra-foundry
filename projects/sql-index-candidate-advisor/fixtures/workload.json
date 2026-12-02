@@ -1,0 +1,12 @@
+{
+  "queries": [
+    {"id": "orders_recent", "sql": "SELECT id FROM orders WHERE customer_id = 7 ORDER BY created_at DESC", "frequency": 100},
+    {"id": "orders_lookup", "sql": "SELECT id FROM orders WHERE customer_id = 9", "frequency": 35},
+    {"id": "line_join", "sql": "SELECT l.id FROM line_items l JOIN orders o ON l.order_id = o.id WHERE l.status = 'open'", "frequency": 18},
+    {"id": "unsupported", "sql": "SELECT id FROM orders WHERE customer_id = 1 OR status = 'x'", "frequency": 2}
+  ],
+  "tables": [
+    {"name": "orders", "rows": 10000, "bytes_per_row": 160, "write_rate": 3, "columns": {"id": 8, "customer_id": 8, "created_at": 8}},
+    {"name": "line_items", "rows": 30000, "bytes_per_row": 96, "write_rate": 0.5, "columns": {"id": 8, "order_id": 8, "status": 4}}
+  ]
+}
