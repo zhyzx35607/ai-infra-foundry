@@ -1,0 +1,4 @@
+{"type":"acquire","transaction":"tx-a","resource":"accounts:1","mode":"exclusive"}
+{"type":"acquire","transaction":"tx-b","resource":"accounts:2","mode":"exclusive"}
+{"type":"wait","transaction":"tx-a","resource":"accounts:2","mode":"exclusive"}
+{"type":"wait","transaction":"tx-b","resource":"accounts:1","mode":"exclusive"}

@@ -1,0 +1,6 @@
+{"type":"acquire","transaction":"tx-a","resource":"accounts","mode":"exclusive"}
+{"type":"acquire","transaction":"tx-a","resource":"ledger","mode":"exclusive"}
+{"type":"release","transaction":"tx-a","resource":"ledger"}
+{"type":"release","transaction":"tx-a","resource":"accounts"}
+{"type":"acquire","transaction":"tx-b","resource":"ledger","mode":"exclusive"}
+{"type":"acquire","transaction":"tx-b","resource":"accounts","mode":"exclusive"}

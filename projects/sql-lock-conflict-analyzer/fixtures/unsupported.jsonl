@@ -1,0 +1,2 @@
+{"type":"acquire","transaction":"tx-a","resource":"accounts","mode":"exclusive"}
+{"type":"unsupported","construct":"select_for_update","detail":"SQL statement intent is not interpreted"}

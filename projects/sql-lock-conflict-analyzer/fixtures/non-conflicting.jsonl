@@ -1,0 +1,3 @@
+{"type":"acquire","transaction":"tx-a","resource":"accounts:1","mode":"shared"}
+{"type":"acquire","transaction":"tx-b","resource":"accounts:1","mode":"shared"}
+{"type":"wait","transaction":"tx-c","resource":"accounts:1","mode":"shared"}
