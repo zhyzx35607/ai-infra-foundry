@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "server": "weather",
+  "version": "1.4.0",
+  "tools": [
+    {
+      "name": "forecast",
+      "description": "Get a forecast for a city",
+      "input_schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false
+      },
+      "transport": {"kind": "stdio", "command": "weatherd", "args": ["--stdio"]}
+    }
+  ]
+}

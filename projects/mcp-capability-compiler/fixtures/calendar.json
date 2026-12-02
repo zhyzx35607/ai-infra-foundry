@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "server": "calendar",
+  "version": "2.1.0",
+  "tools": [
+    {
+      "name": "events.list",
+      "description": "List events for a date",
+      "input_schema": {
+        "type": "object",
+        "properties": {"date": {"type": "string", "format": "date"}},
+        "required": ["date"],
+        "additionalProperties": false
+      },
+      "transport": {"kind": "http", "url": "https://calendar.example/api/mcp"}
+    }
+  ]
+}
