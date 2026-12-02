@@ -36,6 +36,14 @@ impl RequestMetadata {
         }
         Ok(request)
     }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_method(&self.method)?;
+        for name in self.headers.keys() {
+            validate_header_name(name)?;
+        }
+        Ok(())
+    }
 }
 
 fn validate_method(method: &str) -> Result<(), ValidationError> {
@@ -51,6 +59,22 @@ fn validate_method(method: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::InvalidMethod(method.into()));
     }
     Ok(())
+}
+
+fn validate_method_prefix(method: &str) -> Result<(), ValidationError> {
+    if let Some(service) = method.strip_suffix('/') {
+        if service.len() > 1
+            && service.starts_with('/')
+            && !service[1..].contains('/')
+            && service[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        {
+            return Ok(());
+        }
+        return Err(ValidationError::InvalidMethod(method.into()));
+    }
+    validate_method(method)
 }
 fn validate_header_name(name: &str) -> Result<(), ValidationError> {
     if name.is_empty()
@@ -85,18 +109,36 @@ impl RoutePolicy {
             return Err(ValidationError::EmptyMatch);
         }
         for method in &self.methods {
-            let value = match method {
-                MatchValue::Exact(v) | MatchValue::Prefix(v) => v,
-            };
-            validate_method(value)?;
+            match method {
+                MatchValue::Exact(value) => validate_method(value)?,
+                MatchValue::Prefix(value) => validate_method_prefix(value)?,
+            }
         }
         for name in self.headers.keys() {
             validate_header_name(name)?;
         }
-        if self.backends.iter().any(|b| b.id.is_empty()) {
+        if self.name.trim().is_empty() {
             return Err(ValidationError::InvalidHeader(
-                "backend id must not be empty".into(),
+                "policy name must not be empty".into(),
             ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if self
+            .backends
+            .iter()
+            .any(|backend| backend.id.trim().is_empty() || !ids.insert(&backend.id))
+        {
+            return Err(ValidationError::InvalidHeader(
+                "backend ids must be non-empty and unique within a policy".into(),
+            ));
+        }
+        for expected in self.headers.values() {
+            let (MatchValue::Prefix(value) | MatchValue::Exact(value)) = expected;
+            if value.is_empty() {
+                return Err(ValidationError::InvalidHeader(
+                    "header match value must not be empty".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -154,6 +196,15 @@ pub struct SimulationInput {
     pub request_key: String,
     pub policies: Vec<RoutePolicy>,
 }
+impl SimulationInput {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.request.validate()?;
+        for policy in &self.policies {
+            policy.validate()?;
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendRejection {
     pub backend: String,
@@ -168,6 +219,14 @@ pub struct RoutingDecision {
 }
 
 pub fn route(input: &SimulationInput) -> RoutingDecision {
+    if let Err(error) = input.validate() {
+        return RoutingDecision {
+            selected_backend: None,
+            matched_policy: None,
+            reason: Some(format!("invalid_input: {error}")),
+            rejections: vec![],
+        };
+    }
     let Some(policy) = input.policies.iter().find(|p| p.matches(&input.request)) else {
         return RoutingDecision {
             selected_backend: None,
