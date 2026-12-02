@@ -1,0 +1,13 @@
+[package]
+name = "logical-clock-toolkit"
+version = "0.1.0"
+edition = "2021"
+description = "Hybrid logical clocks and deterministic causal stream merging"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "hlc-replay"
+path = "src/main.rs"
