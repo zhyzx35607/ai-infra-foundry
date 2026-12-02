@@ -65,6 +65,7 @@ impl Default for Config {
 pub struct QuantizationPlan {
     pub bits: u8,
     pub signed: bool,
+    pub symmetric: bool,
     pub scales: Vec<f64>,
     pub zero_points: Vec<i64>,
     pub low: Vec<f64>,
@@ -89,6 +90,11 @@ struct Stats {
     histogram_min: f64,
     histogram_max: f64,
     histogram_count: u64,
+    clipped: u64,
+    absolute_error: f64,
+    squared_error: f64,
+    max_error: f64,
+    measured: u64,
 }
 impl Stats {
     fn new(cfg: &Config) -> Self {
@@ -103,6 +109,11 @@ impl Stats {
             histogram_min: f64::INFINITY,
             histogram_max: f64::NEG_INFINITY,
             histogram_count: 0,
+            clipped: 0,
+            absolute_error: 0.0,
+            squared_error: 0.0,
+            max_error: 0.0,
+            measured: 0,
         }
     }
 }
@@ -149,6 +160,8 @@ pub struct Calibrator {
     cfg: Config,
     stats: Vec<Stats>,
     rng: u64,
+    stream_offset: usize,
+    measure_offset: usize,
 }
 impl Calibrator {
     pub fn new(cfg: Config) -> Result<Self, Error> {
@@ -166,7 +179,13 @@ impl Calibrator {
         }
         let stats = (0..cfg.channels).map(|_| Stats::new(&cfg)).collect();
         let rng = cfg.seed.max(1);
-        Ok(Self { cfg, stats, rng })
+        Ok(Self {
+            cfg,
+            stats,
+            rng,
+            stream_offset: 0,
+            measure_offset: 0,
+        })
     }
     fn random(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
@@ -177,7 +196,7 @@ impl Calibrator {
     /// Stream values in channel-interleaved order; `channel` is selected by index modulo configured channels.
     pub fn update(&mut self, values: &[f32]) -> Result<(), Error> {
         for (i, &x) in values.iter().enumerate() {
-            let ch = i % self.cfg.channels;
+            let ch = (self.stream_offset + i) % self.cfg.channels;
             if !x.is_finite() {
                 if self.cfg.non_finite == NonFinitePolicy::Reject {
                     return Err(Error::InvalidConfig("non-finite activation encountered"));
@@ -203,6 +222,7 @@ impl Calibrator {
                 }
             }
         }
+        self.stream_offset += values.len();
         Ok(())
     }
     pub fn retained_sample_values(&self) -> usize {
@@ -210,6 +230,106 @@ impl Calibrator {
     }
     pub fn sample_memory_bytes(&self) -> usize {
         self.retained_sample_values() * std::mem::size_of::<f64>()
+    }
+
+    /// Start measuring a fresh input pass against a plan.
+    pub fn begin_measurement(&mut self) {
+        self.measure_offset = 0;
+        for stats in &mut self.stats {
+            stats.clipped = 0;
+            stats.absolute_error = 0.0;
+            stats.squared_error = 0.0;
+            stats.max_error = 0.0;
+            stats.measured = 0;
+        }
+    }
+
+    /// Record quantization errors for every finite value in a subsequent stream.
+    /// Range selection still uses the bounded calibration sample collected by `update`.
+    pub fn measure(&mut self, values: &[f32], plan: &mut QuantizationPlan) -> Result<(), Error> {
+        if plan.scales.len() != self.stats.len() && plan.scales.len() != 1 {
+            return Err(Error::ShapeMismatch);
+        }
+        if self.cfg.non_finite == NonFinitePolicy::Reject && values.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidConfig("non-finite activation encountered"));
+        }
+        for (i, &value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                continue;
+            }
+            let channel = (self.measure_offset + i) % self.cfg.channels;
+            let output = if plan.scales.len() == 1 { 0 } else { channel };
+            let signed = plan.signed;
+            let (qmin, qmax) = if signed && plan.symmetric {
+                (
+                    -(1i64 << (plan.bits - 1)) + 1,
+                    (1i64 << (plan.bits - 1)) - 1,
+                )
+            } else if signed {
+                (-(1i64 << (plan.bits - 1)), (1i64 << (plan.bits - 1)) - 1)
+            } else {
+                (0, (1i64 << plan.bits) - 1)
+            };
+            let scale = plan.scales[output];
+            let zero_point = plan.zero_points[output];
+            let raw = (value as f64 / scale + zero_point as f64).round();
+            let clipped = raw < qmin as f64 || raw > qmax as f64;
+            let reconstructed = (raw.clamp(qmin as f64, qmax as f64) - zero_point as f64) * scale;
+            let error = (value as f64 - reconstructed).abs();
+            let stats = &mut self.stats[channel];
+            stats.clipped += u64::from(clipped);
+            stats.measured += 1;
+            stats.absolute_error += error;
+            stats.squared_error += error * error;
+            stats.max_error = stats.max_error.max(error);
+        }
+        self.measure_offset += values.len();
+        Ok(())
+    }
+
+    /// Copy accumulated full-stream metrics into a plan after its final chunk.
+    pub fn finish_measurement(&self, plan: &mut QuantizationPlan) -> Result<(), Error> {
+        if plan.scales.len() != self.stats.len() && plan.scales.len() != 1 {
+            return Err(Error::ShapeMismatch);
+        }
+        for output in 0..plan.scales.len() {
+            let channels: Vec<usize> = if plan.scales.len() == 1 {
+                (0..self.stats.len()).collect()
+            } else {
+                vec![output]
+            };
+            let count: u64 = channels.iter().map(|&ch| self.stats[ch].measured).sum();
+            let clipped: u64 = channels.iter().map(|&ch| self.stats[ch].clipped).sum();
+            let absolute_error: f64 = channels
+                .iter()
+                .map(|&ch| self.stats[ch].absolute_error)
+                .sum();
+            let squared_error: f64 = channels
+                .iter()
+                .map(|&ch| self.stats[ch].squared_error)
+                .sum();
+            plan.finite_values[output] = count;
+            plan.saturation_fraction[output] = if count == 0 {
+                0.0
+            } else {
+                clipped as f64 / count as f64
+            };
+            plan.mean_absolute_error[output] = if count == 0 {
+                0.0
+            } else {
+                absolute_error / count as f64
+            };
+            plan.mean_squared_error[output] = if count == 0 {
+                0.0
+            } else {
+                squared_error / count as f64
+            };
+            plan.max_absolute_error[output] = channels
+                .iter()
+                .map(|&ch| self.stats[ch].max_error)
+                .fold(0.0, f64::max);
+        }
+        Ok(())
     }
     pub fn plan(
         &self,
@@ -354,22 +474,11 @@ impl Calibrator {
             } else {
                 ((qmin as f64 - low / scale).round()).clamp(qmin as f64, qmax as f64) as i64
             };
-            let mut sat = 0u64;
-            let (mut err, mut squared_err, mut maxerr, mut n) = (0.0_f64, 0.0_f64, 0.0_f64, 0u64);
-            for s in &active {
-                for &v in &s.sample {
-                    let raw = (v / scale + zp as f64).round();
-                    if raw < qmin as f64 || raw > qmax as f64 {
-                        sat += 1;
-                    }
-                    let recon = (raw.clamp(qmin as f64, qmax as f64) - zp as f64) * scale;
-                    let e = (v - recon).abs();
-                    err += e;
-                    squared_err += e * e;
-                    maxerr = maxerr.max(e);
-                    n += 1;
-                }
-            }
+            let n: u64 = active.iter().map(|s| s.count).sum();
+            let sat: u64 = active.iter().map(|s| s.clipped).sum();
+            let err: f64 = active.iter().map(|s| s.absolute_error).sum();
+            let squared_err: f64 = active.iter().map(|s| s.squared_error).sum();
+            let maxerr: f64 = active.iter().map(|s| s.max_error).fold(0.0, f64::max);
             lows.push(low);
             highs.push(high);
             scales.push(scale);
@@ -383,6 +492,7 @@ impl Calibrator {
         Ok(QuantizationPlan {
             bits,
             signed,
+            symmetric: scheme == Scheme::Symmetric,
             scales,
             zero_points: zps,
             low: lows,
@@ -434,5 +544,24 @@ mod tests {
             .unwrap();
         assert_eq!(p.ignored_non_finite, 1);
         assert_eq!(p.finite_values, vec![0, 1]);
+    }
+
+    #[test]
+    fn measurement_accumulates_all_chunks() {
+        let mut calibrator = Calibrator::new(Config {
+            sample_capacity: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        calibrator.update(&[0.0, 1.0, 0.51]).unwrap();
+        let mut plan = calibrator
+            .plan(RangeMethod::MinMax, 2, true, Granularity::Tensor)
+            .unwrap();
+        calibrator.begin_measurement();
+        calibrator.measure(&[0.0], &mut plan).unwrap();
+        calibrator.measure(&[1.0, 0.51], &mut plan).unwrap();
+        calibrator.finish_measurement(&mut plan).unwrap();
+        assert_eq!(plan.finite_values, vec![3]);
+        assert!(plan.mean_absolute_error[0] > 0.0);
     }
 }
