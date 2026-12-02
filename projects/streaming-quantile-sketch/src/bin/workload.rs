@@ -1,13 +1,16 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{self, BufRead};
+use std::io::{self, Read};
 use streaming_quantile_sketch::Sketch;
 
 #[derive(Deserialize)]
 struct Workload {
+    #[serde(default)]
     seed: u64,
-    count: usize,
-    distribution: String,
+    #[serde(default)]
+    count: Option<usize>,
+    #[serde(default)]
+    distribution: Option<String>,
     #[serde(default = "default_capacity")]
     capacity: usize,
     #[serde(default = "default_shards")]
@@ -78,12 +81,14 @@ fn run(w: Workload) -> Result<Value, String> {
         return Err("quantiles must be finite values in [0,1]".into());
     }
     let mut rng = Rng(w.seed);
+    let count = w.count.unwrap_or(0);
+    let distribution = w.distribution.as_deref();
     let mut sketches = (0..w.shards)
         .map(|_| Sketch::new(w.capacity).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut values = Vec::with_capacity(w.count);
-    for i in 0..w.count {
-        let x = rng.sample(&w.distribution)?;
+    let mut values = Vec::with_capacity(count);
+    for i in 0..count {
+        let x = rng.sample(distribution.ok_or("distribution is required when count is set")?)?;
         sketches[i % w.shards]
             .insert(x)
             .map_err(|e| e.to_string())?;
@@ -117,20 +122,63 @@ fn run(w: Workload) -> Result<Value, String> {
     Ok(
         json!({"seed": w.seed, "distribution": w.distribution, "count": n,
         "shards": w.shards, "capacity": w.capacity, "quantiles": results,
-        "retained_state": merged.retained_len()}),
+        "retained_state": merged.retained_len(), "retained_state_bytes": merged.retained_state_bytes(),
+        "configured_rank_error_bound": merged.rank_error_bound()}),
+    )
+}
+
+fn run_values(input: &str) -> Result<Value, String> {
+    let values = input
+        .lines()
+        .filter(|entry| !entry.trim().is_empty())
+        .map(|entry| {
+            serde_json::from_str::<f64>(entry)
+                .map_err(|e| format!("invalid numeric JSONL value: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut sketch = Sketch::new(256)?;
+    let mut exact = Vec::with_capacity(values.len());
+    for value in values {
+        sketch.insert(value)?;
+        exact.push(value);
+    }
+    exact.sort_by(f64::total_cmp);
+    let quantiles = [0.5, 0.9, 0.99]
+        .into_iter()
+        .map(|q| {
+            let estimate = sketch.quantile(q)?;
+            let rank_error = estimate.map(|value| {
+                let rank = exact.partition_point(|sample| *sample < value);
+                (rank as f64 / exact.len().max(1) as f64 - q).abs()
+            });
+            Ok(json!({"q": q, "estimated": estimate, "rank_error": rank_error}))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(
+        json!({"count": sketch.observations(), "quantiles": quantiles,
+        "retained_state": sketch.retained_len(), "retained_state_bytes": sketch.retained_state_bytes(),
+        "configured_rank_error_bound": sketch.rank_error_bound()}),
     )
 }
 fn main() {
-    let stdin = io::stdin();
-    for (line_no, line) in stdin.lock().lines().enumerate() {
-        let result = line
+    let mut input = String::new();
+    if let Err(error) = io::stdin().read_to_string(&mut input) {
+        println!("{}", json!({"error": error.to_string()}));
+        return;
+    }
+    let first = input.lines().find(|line| !line.trim().is_empty());
+    if first.is_some_and(|line| serde_json::from_str::<Value>(line).is_ok_and(|v| v.is_number())) {
+        match run_values(&input) {
+            Ok(output) => println!("{}", output),
+            Err(error) => println!("{}", json!({"error": error})),
+        }
+        return;
+    }
+    for (line_no, line) in input.lines().enumerate() {
+        let result = serde_json::from_str::<Workload>(line)
             .map_err(|e| e.to_string())
-            .and_then(|line| serde_json::from_str::<Workload>(&line).map_err(|e| e.to_string()))
             .and_then(run);
-        let output = match result {
-            Ok(v) => v,
-            Err(e) => json!({"error": e, "line": line_no + 1}),
-        };
+        let output = result.unwrap_or_else(|error| json!({"error": error, "line": line_no + 1}));
         println!("{}", output);
     }
 }
