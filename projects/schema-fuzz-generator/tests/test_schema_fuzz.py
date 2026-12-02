@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import schema_fuzz as fuzz
 
@@ -25,6 +27,27 @@ def test_reducer_preserves_predicate_and_schema():
     reduced = fuzz.reduce_case(initial, lambda v: v.get("count", 0) >= 3, schema=SCHEMA)
     assert reduced == {"account": "xx", "count": 3}
     assert fuzz.is_valid(SCHEMA, reduced)
+
+
+def test_nested_reducer_and_schema_validation():
+    schema = {
+        "type": "object",
+        "required": ["payload"],
+        "properties": {
+            "payload": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {"items": {"type": "array", "minItems": 1,
+                                            "items": {"type": "integer", "minimum": 0}}},
+            }
+        },
+    }
+    initial = {"payload": {"items": [9, 4]}}
+    reduced = fuzz.reduce_case(initial, lambda value: value["payload"]["items"][0] >= 3, schema=schema)
+    assert reduced == {"payload": {"items": [3]}}
+    assert fuzz.is_valid(schema, reduced)
+    with pytest.raises(fuzz.SchemaError):
+        fuzz.validate_schema({"type": "integer", "enum": ["wrong"]})
 
 
 def test_cli_jsonl_and_reducer(tmp_path):

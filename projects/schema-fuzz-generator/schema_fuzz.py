@@ -34,7 +34,11 @@ def validate_schema(schema: Any, path: str = "$", *, root: bool = True) -> None:
         raise SchemaError(f"{path}: unsupported or missing type")
     if "enum" in schema and (not isinstance(schema["enum"], list) or not schema["enum"]):
         raise SchemaError(f"{path}: enum must be a non-empty array")
+    if "enum" in schema and any(not _matches_type(kind, value) for value in schema["enum"]):
+        raise SchemaError(f"{path}: enum values must match the declared type")
     if "const" in schema:
+        if not _matches_type(kind, schema["const"]):
+            raise SchemaError(f"{path}: const must match the declared type")
         return
     if kind == "object":
         props = schema.get("properties", {})
@@ -62,6 +66,23 @@ def validate_schema(schema: Any, path: str = "$", *, root: bool = True) -> None:
         hi = schema.get("exclusiveMaximum", schema.get("maximum"))
         if lo is not None and hi is not None and lo > hi:
             raise SchemaError(f"{path}: lower bound exceeds upper bound")
+        _number_bounds(schema, kind == "integer")
+
+
+def _matches_type(kind: str, value: Any) -> bool:
+    if kind == "object":
+        return isinstance(value, dict)
+    if kind == "array":
+        return isinstance(value, list)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    return value is None
 
 
 def _check_bounds(schema: dict[str, Any], path: str, low: str, high: str) -> None:
@@ -103,14 +124,15 @@ def _valid_value(s: dict[str, Any], rng: random.Random, depth: int = 0) -> Any:
         return [_valid_value(s["items"], rng, depth + 1) for _ in range(n)]
     if kind == "string":
         n = s.get("minLength", 0)
+        if "enum" in s:
+            return rng.choice(s["enum"])
         return "x" * n
     if kind in {"integer", "number"}:
         lo, hi = _number_bounds(s, kind == "integer")
-        if lo is not None:
-            return lo
-        if hi is not None:
-            return hi
-        return 0
+        value = lo if lo is not None else hi if hi is not None else 0
+        if "number" == kind and isinstance(value, int):
+            return float(value)
+        return value
     return {"boolean": False, "null": None}[kind]
 
 
@@ -179,8 +201,11 @@ def generate(schema: dict[str, Any], seed: int) -> list[dict[str, Any]]:
         if digest in seen:
             continue
         seen.add(digest)
-        records.append({"version": VERSION, "case_id": digest, "seed": seed, "valid": mutation == "valid_baseline",
-                        "mutation": mutation, "path": path, "body": body})
+        records.append({"version": VERSION, "case_id": digest, "seed": seed,
+                        "valid": is_valid(schema, body), "mutation": mutation, "path": path,
+                        "provenance": {"parent": "valid_baseline" if index else None,
+                                       "operation": mutation, "path": path, "ordinal": index},
+                        "body": body})
     return records
 
 
@@ -218,6 +243,8 @@ def is_valid(schema: dict[str, Any], value: Any) -> bool:
 def reduce_case(value: Any, predicate: Callable[[Any], bool], *, schema: dict[str, Any] | None = None) -> Any:
     """Greedily remove object members and simplify values while predicate holds."""
     current = json.loads(json.dumps(value))
+    if schema is not None:
+        validate_schema(schema)
     if not predicate(current):
         raise ValueError("predicate does not hold for initial value")
 
@@ -286,13 +313,43 @@ def reduce_case(value: Any, predicate: Callable[[Any], bool], *, schema: dict[st
                 if attempt(candidate):
                     changed = True
                     break
+        else:
+            for candidate in _schema_reductions(current, schema):
+                if attempt(candidate):
+                    changed = True
+                    break
     return current
 
 
-def _schema_simplifications(root: Any, schema: dict[str, Any], key: str, path: tuple[Any, ...] = ()) -> Iterator[tuple[str, Any]]:
+def _schema_reductions(value: Any, schema: dict[str, Any]) -> Iterator[Any]:
+    """Yield schema-valid nested shrink candidates in deterministic order."""
+    if schema["type"] == "object" and isinstance(value, dict):
+        for key, child_schema in schema.get("properties", {}).items():
+            if key not in value:
+                continue
+            for _, candidate in _schema_simplifications(value, child_schema, key):
+                yield candidate
+            for nested in _schema_reductions(value[key], child_schema):
+                yield {**value, key: nested}
+            if key not in schema.get("required", []):
+                candidate = dict(value)
+                del candidate[key]
+                yield candidate
+    elif schema["type"] == "array" and isinstance(value, list):
+        minimum = schema.get("minItems", 0)
+        if len(value) > minimum:
+            yield value[:-1]
+        for index, item in enumerate(value):
+            for nested in _schema_reductions(item, schema["items"]):
+                yield value[:index] + [nested] + value[index + 1:]
+            for _, candidate in _schema_simplifications(value, schema["items"], "", (index,)):
+                yield candidate
+
+
+def _schema_simplifications(root: Any, schema: dict[str, Any], key: str | int, path: tuple[Any, ...] = ()) -> Iterator[tuple[str, Any]]:
     """Propose schema-valid shrink operations at the selected child path."""
     value = root
-    full_path = (key,) + path
+    full_path = (() if key == "" else (key,)) + path
     for part in full_path:
         value = value[part]
     kind = schema["type"]
@@ -306,12 +363,16 @@ def _schema_simplifications(root: Any, schema: dict[str, Any], key: str, path: t
         proposals = [target] if value != target else []
     elif kind == "array":
         proposals = [value[:schema.get("minItems", 0)]]
-        if value and schema["items"]["type"] in {"integer", "number", "string"}:
-            for i, item in enumerate(value):
-                child = _valid_value(schema["items"], random.Random(0))
-                if item != child:
-                    clone = _set_path(root, full_path + (i,), child)
-                    yield ".".join(map(str, full_path + (i,))), clone
+        for i, item in enumerate(value):
+            child_schema = schema["items"]
+            child_value = _valid_value(child_schema, random.Random(0))
+            if child_schema["type"] in {"integer", "number"}:
+                low, high = _number_bounds(child_schema, child_schema["type"] == "integer")
+                child_value = max(low, 3) if low is not None and (high is None or low <= 3 <= high) else (low if low is not None else (0 if high is None or high >= 0 else high))
+            elif child_schema["type"] == "string":
+                child_value = "x" * child_schema.get("minLength", 0)
+            if child_value != item:
+                yield ".".join(map(str, full_path + (i,))), _set_path(root, full_path + (i,), child_value)
     elif kind == "object":
         for child_key, child_schema in schema.get("properties", {}).items():
             if child_key in value:
