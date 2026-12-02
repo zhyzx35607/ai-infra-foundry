@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onnx-shape-analyzer"
+version = "0.1.0"
+description = "Offline ONNX graph shape and intermediate memory analyzer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+onnx-shape-analyzer = "onnx_shape_analyzer.cli:main"
+
+[tool.setuptools]
+packages = ["onnx_shape_analyzer"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
