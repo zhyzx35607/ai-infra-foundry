@@ -1,0 +1,2 @@
+use std::{env,fs,process};
+fn main(){let mut args=env::args().skip(1);let Some(path)=args.next() else{eprintln!("usage: oci-attestation-auditor INPUT.json");process::exit(2)};if args.next().is_some(){eprintln!("usage: oci-attestation-auditor INPUT.json");process::exit(2)}let bytes=match fs::read(path){Ok(b)=>b,Err(e)=>{eprintln!("cannot read input: {e}");process::exit(2)}};let report=oci_attestation_auditor::audit(&bytes);let failed=!report.policy_passed;println!("{}",serde_json::to_string(&report).unwrap());if failed{process::exit(1)}}
