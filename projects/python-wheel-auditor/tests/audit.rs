@@ -106,6 +106,13 @@ fn reports_unsafe_paths_and_script_members_and_cli_statuses() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert!(report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "script_member"));
     let unsafe_path = wheel(&[("../escape", b"x"), ("demo-1.0.dist-info/METADATA", b"Name: demo\n"), ("demo-1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\nTag: py3-none-any\n"), ("demo-1.0.dist-info/RECORD", b"../escape,,\ndemo-1.0.dist-info/METADATA,,\ndemo-1.0.dist-info/WHEEL,,\ndemo-1.0.dist-info/RECORD,,\n")]);
     let report = python_wheel_auditor::audit_path(&unsafe_path, &Default::default()).unwrap();
     assert!(report.findings.iter().any(|f| f.code == "unsafe_path"));
@@ -122,7 +129,28 @@ fn reports_unsafe_paths_and_script_members_and_cli_statuses() {
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing.stdout).contains("archive_error"));
+    let report: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(report["valid"], false);
+    assert_eq!(report["findings"][0]["code"], "archive_error");
     fs::remove_file(path).unwrap();
     fs::remove_file(unsafe_path).unwrap();
+}
+
+#[test]
+fn rejects_incomplete_metadata_and_malformed_record_rows() {
+    let path = wheel(&[
+        ("demo-1.0.dist-info/METADATA", b"Name: demo\n"),
+        (
+            "demo-1.0.dist-info/WHEEL",
+            b"Wheel-Version: 1.0\nTag: py3-none-any\n",
+        ),
+        (
+            "demo-1.0.dist-info/RECORD",
+            b"demo-1.0.dist-info/METADATA,\n",
+        ),
+    ]);
+    let report = python_wheel_auditor::audit_path(&path, &Default::default()).unwrap();
+    assert!(report.findings.iter().any(|f| f.code == "metadata_headers"));
+    assert!(report.findings.iter().any(|f| f.code == "record_csv"));
+    fs::remove_file(path).unwrap();
 }
