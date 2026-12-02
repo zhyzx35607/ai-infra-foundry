@@ -115,6 +115,7 @@ pub struct Report {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Message {
+    sent_at: u64,
     deliver_at: u64,
     order: u64,
     from: u64,
@@ -172,7 +173,15 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
 
     for action in &scenario.events {
         time += 1;
-        deliver(&mut messages, time, &mut nodes, &mut trace, &mut metrics);
+        deliver(
+            &mut messages,
+            time,
+            &mut nodes,
+            &members,
+            &mut committed,
+            &mut metrics,
+            &mut trace,
+        );
         match action {
             Action::Elect { node } => {
                 metrics.elections += 1;
@@ -270,6 +279,7 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                         metrics.delayed_messages += 1;
                     }
                     messages.push(Message {
+                        sent_at: time,
                         deliver_at: time
                             + delay
                             + if scenario.faults.reorder {
@@ -287,18 +297,15 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                             .and_then(|i| from_node.log.get(i).cloned()),
                     });
                 }
-                let mut immediate = Vec::new();
-                while messages
-                    .peek()
-                    .is_some_and(|message| message.deliver_at <= time)
-                {
-                    immediate.push(messages.pop().unwrap());
-                }
-                for message in immediate {
-                    if append_entry(nodes.get_mut(&message.to).unwrap(), &message) {
-                        // Acknowledgements are counted below from matching logs.
-                    }
-                }
+                deliver(
+                    &mut messages,
+                    time,
+                    &mut nodes,
+                    &members,
+                    &mut committed,
+                    &mut metrics,
+                    &mut trace,
+                );
                 acknowledgements += members
                     .iter()
                     .filter(|id| {
@@ -308,7 +315,7 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                     })
                     .count();
                 let committed_now = acknowledgements >= quorum(&members);
-                if committed_now {
+                if committed_now && committed.len() < index {
                     committed.push(entry);
                     for node in nodes.values_mut() {
                         if node.log.len() >= index {
@@ -416,6 +423,34 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
             safe,
         });
     }
+    while let Some(message) = messages.peek() {
+        time = time.max(message.deliver_at);
+        deliver(
+            &mut messages,
+            time,
+            &mut nodes,
+            &members,
+            &mut committed,
+            &mut metrics,
+            &mut trace,
+        );
+    }
+    let safe = nodes
+        .values()
+        .filter(|node| node.commit_index > 0)
+        .all(|node| {
+            committed
+                .get(..node.commit_index)
+                .is_some_and(|prefix| node.log.get(..node.commit_index) == Some(prefix))
+        });
+    if !safe {
+        metrics.safety_violations += 1;
+    }
+    trace.push(TraceEvent::Invariant {
+        time,
+        name: "committed_prefix_preserved".into(),
+        safe,
+    });
     Ok(Report {
         trace,
         nodes,
@@ -442,8 +477,10 @@ fn deliver(
     heap: &mut BinaryHeap<Message>,
     time: u64,
     nodes: &mut BTreeMap<u64, Node>,
-    trace: &mut Vec<TraceEvent>,
+    members: &[u64],
+    committed: &mut Vec<Entry>,
     metrics: &mut Metrics,
+    trace: &mut Vec<TraceEvent>,
 ) {
     while heap.peek().is_some_and(|m| m.deliver_at <= time) {
         let message = heap.pop().unwrap();
@@ -451,7 +488,8 @@ fn deliver(
         if !target.alive || target.isolated {
             continue;
         }
-        if !append_entry(target, &message) {
+        let appended = append_entry(target, &message);
+        if !appended {
             continue;
         }
         trace.push(TraceEvent::Message {
@@ -459,9 +497,41 @@ fn deliver(
             from: message.from,
             to: message.to,
             dropped: false,
-            delay: message.deliver_at.saturating_sub(time),
+            delay: time.saturating_sub(message.sent_at),
         });
-        let _ = metrics;
+        let leader_has_entry = nodes
+            .get(&message.from)
+            .and_then(|leader| leader.log.get(message.index - 1))
+            == Some(&message.entry);
+        let acknowledgements = if leader_has_entry {
+            members
+                .iter()
+                .filter(|id| {
+                    nodes.get(id).is_some_and(|node| {
+                        node.alive && node.log.get(message.index - 1) == Some(&message.entry)
+                    })
+                })
+                .count()
+        } else {
+            0
+        };
+        if acknowledgements >= quorum(members) && message.index > committed.len() {
+            let leader_log = nodes[&message.from].log.clone();
+            committed.extend(leader_log[committed.len()..message.index].iter().cloned());
+            for node in nodes.values_mut() {
+                if node.log.get(..message.index) == Some(&leader_log[..message.index]) {
+                    node.commit_index = node.commit_index.max(message.index);
+                }
+            }
+            metrics.committed_entries = committed.len() as u64;
+            trace.push(TraceEvent::Replication {
+                time,
+                leader: message.from,
+                index: message.index,
+                acknowledgements,
+                committed: true,
+            });
+        }
     }
 }
 
@@ -577,6 +647,34 @@ mod tests {
         );
         assert!(first.metrics.safety_violations == 0);
         assert!(first.nodes[&2].commit_index <= first.nodes[&1].commit_index);
+    }
+    #[test]
+    fn delayed_messages_can_complete_a_commit_after_the_proposal_action() {
+        let s = scenario(
+            vec![
+                Action::Elect { node: 1 },
+                Action::Propose {
+                    node: 1,
+                    value: "delayed".into(),
+                },
+            ],
+            FaultModel {
+                drop_every: 4,
+                max_delay: 2,
+                reorder: true,
+            },
+        );
+        let report = simulate(&s).unwrap();
+        assert_eq!(report.metrics.committed_entries, 1);
+        assert_eq!(report.nodes[&1].commit_index, 1);
+        assert!(report.trace.iter().any(|event| matches!(
+            event,
+            TraceEvent::Replication {
+                committed: true,
+                time: 3..,
+                ..
+            }
+        )));
     }
     #[test]
     fn conflicting_uncommitted_log_is_replaced_by_recovery_prefix() {
