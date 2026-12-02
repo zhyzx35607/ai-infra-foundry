@@ -1,0 +1,8 @@
+{"version":1,"request":{"id":"r-001","tenant":"gold","method":"unary","arrival":0,"deadline":30,"estimated_cost":12,"priority":3}}
+{"version":1,"request":{"id":"r-002","tenant":"bronze","method":"unary","arrival":1,"deadline":8,"estimated_cost":10,"priority":0}}
+{"version":1,"request":{"id":"r-003","tenant":"silver","method":"unary","arrival":2,"deadline":35,"estimated_cost":6,"priority":2}}
+{"version":1,"request":{"id":"r-004","tenant":"bronze","method":"unary","arrival":3,"deadline":16,"estimated_cost":7,"priority":0}}
+{"version":1,"request":{"id":"r-005","tenant":"gold","method":"unary","arrival":4,"deadline":40,"estimated_cost":9,"priority":3}}
+{"version":1,"request":{"id":"r-006","tenant":"silver","method":"unary","arrival":5,"deadline":12,"estimated_cost":8,"priority":2}}
+{"version":1,"request":{"id":"r-007","tenant":"bronze","method":"unary","arrival":6,"deadline":22,"estimated_cost":6,"priority":0}}
+{"version":1,"request":{"id":"r-008","tenant":"gold","method":"unary","arrival":7,"deadline":50,"estimated_cost":10,"priority":3}}
