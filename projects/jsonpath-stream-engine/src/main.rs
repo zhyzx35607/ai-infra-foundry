@@ -64,7 +64,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn benchmark() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
-    let query = compile("$.records[*][?(@.active == true)].score")?;
+    let query = compile("$.records[?(@.active == true)].score")?;
     let mut records = Vec::new();
     for i in 0..10_000 {
         records.push(json!({"active":i%3==0,"score":i,"meta":{"group":i%17}}));
@@ -74,7 +74,7 @@ fn benchmark() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (streamed, stats) = evaluate(input.as_slice(), &query, &Limits::default())?;
     let streaming_us = start.elapsed().as_micros();
-    let tree_query = compile("$.records[*][?(@.active == true)].score")?;
+    let tree_query = compile("$.records[?(@.active == true)].score")?;
     let start = Instant::now();
     let expected = evaluate_tree(&doc, &tree_query);
     let tree_us = start.elapsed().as_micros();

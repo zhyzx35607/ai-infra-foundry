@@ -1,8 +1,8 @@
 # jsonpath-stream-engine
 
-A version 1 JSONPath subset compiler and evaluator. The accepted syntax includes root paths, dotted and quoted fields, array indices, wildcards, recursive descent, Python-style array slices, and filters with typed JSON literal comparisons or existence checks. Filter paths support dotted fields and single-quoted bracket fields.
+A version 1 JSONPath subset compiler and evaluator. Compilation produces a serializable query IR. The accepted syntax includes root paths, dotted and quoted fields, array indices, wildcards, recursive descent, Python-style array slices, and filters with typed JSON literal comparisons or existence checks. Filter paths support dotted fields and single-quoted bracket fields.
 
-The evaluator uses a serde streaming deserializer with explicit depth and byte caps, then retains the parsed JSON value tree during path evaluation. The CLI accepts JSONL records and emits one structured JSON result per record. Results follow source order, including object member order as supplied by serde_json's map representation.
+The evaluator reads from a capped serde streaming deserializer with explicit depth, input-byte, and match-count limits. It currently retains one parsed JSON value tree while evaluating a record, so memory use is bounded by the configured input-byte cap plus the parsed tree and capped results; it does not provide constant-memory token-by-token path evaluation. The CLI accepts JSONL records and emits one structured JSON result per record. Results follow source order, including object member order as supplied by serde_json's map representation.
 
 ```sh
 cargo test --manifest-path projects/jsonpath-stream-engine/Cargo.toml --locked
@@ -12,4 +12,4 @@ cargo run --manifest-path projects/jsonpath-stream-engine/Cargo.toml -- eval '$.
 cargo run --manifest-path projects/jsonpath-stream-engine/Cargo.toml -- bench
 ```
 
-The benchmark creates a fixed 10,000-record workload, compares query results with a tree traversal reference, and prints runtime counters. Timing values vary by host. Workload shape and result count are deterministic.
+The benchmark creates a fixed 10,000-record workload, compares query results with a separate tree traversal reference evaluator, and prints runtime counters. The integration tests also verify compiled IR shape, output parity, and byte-cap enforcement. Timing values vary by host; workload shape and result count are deterministic.

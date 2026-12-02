@@ -1,5 +1,5 @@
-use jsonpath_stream_engine::{compile, evaluate, Limits, QueryError};
-use serde_json::json;
+use jsonpath_stream_engine::{compile, evaluate, Limits, QueryError, Step};
+use serde_json::{json, Value};
 
 #[test]
 fn nested_filter_recursive_order_and_limits() {
@@ -43,4 +43,36 @@ fn slices_invalid_queries_and_depth_limit() {
         &limits
     )
     .is_err());
+}
+
+#[test]
+fn compiled_ir_and_streaming_reader_match_reference_with_byte_cap() {
+    let input =
+        br#"{"items":[{"score":3,"name":"a"},{"score":8,"name":"b"},{"score":12,"name":"c"}]}"#;
+    let query = compile("$.items[?(@.score >= 8)].name").unwrap();
+    assert_eq!(query.version, 1);
+    assert!(matches!(query.steps[1], Step::Filter { .. }));
+
+    let (actual, stats) = evaluate(input.as_slice(), &query, &Limits::default()).unwrap();
+    let tree: Value = serde_json::from_slice(input).unwrap();
+    let expected = tree["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["score"].as_i64().unwrap() >= 8)
+        .map(|item| item["name"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    assert_eq!(stats.input_bytes, input.len());
+    assert!(matches!(
+        evaluate(
+            input.as_slice(),
+            &query,
+            &Limits {
+                max_input_bytes: input.len() - 1,
+                ..Limits::default()
+            }
+        ),
+        Err(QueryError::Limit(_))
+    ));
 }

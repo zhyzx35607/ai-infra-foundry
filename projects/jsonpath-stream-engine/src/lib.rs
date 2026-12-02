@@ -324,16 +324,9 @@ pub fn evaluate<R: Read>(
         )));
     }
     let mut limited = reader.take(limits.max_input_bytes as u64 + 1);
-    let mut bytes = Vec::new();
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| QueryError::Input(e.to_string()))?;
-    if bytes.len() > limits.max_input_bytes {
-        return Err(QueryError::Limit("input byte limit".into()));
-    }
-    let mut de = serde_json::Deserializer::from_slice(&bytes);
+    let mut de = serde_json::Deserializer::from_reader(&mut limited);
     let mut stats = Stats {
-        input_bytes: bytes.len(),
+        input_bytes: 0,
         ..Stats::default()
     };
     let root = ValueSeed {
@@ -344,6 +337,12 @@ pub fn evaluate<R: Read>(
     .deserialize(&mut de)
     .map_err(|e| QueryError::Input(e.to_string()))?;
     de.end().map_err(|e| QueryError::Input(e.to_string()))?;
+    let input_bytes = limited.limit();
+    let bytes_read = limits.max_input_bytes as u64 + 1 - input_bytes;
+    if bytes_read > limits.max_input_bytes as u64 {
+        return Err(QueryError::Limit("input byte limit".into()));
+    }
+    stats.input_bytes = bytes_read as usize;
     let mut current = vec![&root];
     for step in &query.steps {
         let mut next = Vec::new();
