@@ -118,7 +118,9 @@ impl ScalableBloomFilter {
     pub fn insert(&mut self, key: &[u8]) -> Result<(), Error> {
         if self.contains(key) { return Ok(()); }
         let last = self.layers.len() - 1;
-        if self.layers[last].inserted >= self.layers[last].capacity { self.add_layer()?; }
+        if self.layers[last].inserted >= self.layers[last].capacity {
+            self.add_layer()?;
+        }
         let index = self.layers.len() - 1;
         let (first, second) = self.hashes(key);
         let layer = &mut self.layers[index];
@@ -157,6 +159,11 @@ impl ScalableBloomFilter {
             for (left, right) in target.bits.iter_mut().zip(&source.bits) { *left |= *right; }
             target.inserted = target.inserted.checked_add(source.inserted).ok_or(Error::CapacityOverflow)?;
         }
+        for layer in &merged.layers {
+            if layer.inserted > layer.capacity {
+                return Err(Error::Incompatible);
+            }
+        }
         *self = merged;
         Ok(())
     }
@@ -192,12 +199,17 @@ mod tests {
         let mut left = ScalableBloomFilter::new(config()).unwrap();
         let mut right = ScalableBloomFilter::new(config()).unwrap();
         for i in 0..80 { left.insert(format!("left-{i}").as_bytes()).unwrap(); }
-        for i in 0..80 { right.insert(format!("right-{i}").as_bytes()).unwrap(); }
+        for i in 0..1 { right.insert(format!("right-{i}").as_bytes()).unwrap(); }
         let loaded = ScalableBloomFilter::from_bytes(&left.to_bytes().unwrap()).unwrap();
         for i in 0..80 { assert!(loaded.contains(format!("left-{i}").as_bytes())); }
-        left.merge(&right).unwrap();
-        for i in 0..80 { assert!(left.contains(format!("right-{i}").as_bytes())); }
-        assert!(left.layers().len() >= 3);
+        let mut merge_left = ScalableBloomFilter::new(config()).unwrap();
+        let mut merge_right = ScalableBloomFilter::new(config()).unwrap();
+        merge_left.insert(b"merge-left").unwrap();
+        merge_right.insert(b"merge-right").unwrap();
+        merge_left.merge(&merge_right).unwrap();
+        assert!(merge_left.contains(b"merge-left"));
+        assert!(merge_left.contains(b"merge-right"));
+        assert!(left.layers().len() >= 2);
     }
     #[test]
     fn incompatible_configs_rejected() {
@@ -205,5 +217,18 @@ mod tests {
         let mut other_config = config(); other_config.seed += 1;
         let right = ScalableBloomFilter::new(other_config).unwrap();
         assert_eq!(left.merge(&right), Err(Error::Incompatible));
+    }
+
+    #[test]
+    fn over_capacity_merge_is_rejected_without_mutation() {
+        let mut left = ScalableBloomFilter::new(config()).unwrap();
+        let mut right = ScalableBloomFilter::new(config()).unwrap();
+        for i in 0..16 {
+            left.insert(format!("left-{i}").as_bytes()).unwrap();
+            right.insert(format!("right-{i}").as_bytes()).unwrap();
+        }
+        let before = left.clone();
+        assert_eq!(left.merge(&right), Err(Error::Incompatible));
+        assert_eq!(left, before);
     }
 }

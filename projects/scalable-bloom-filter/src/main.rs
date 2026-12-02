@@ -9,7 +9,7 @@ struct Cli { #[command(subcommand)] command: Command }
 #[derive(Subcommand)]
 enum Command {
     Bench { #[arg(long, default_value_t = 100_000)] items: usize, #[arg(long, default_value_t = 100_000)] queries: usize,
-        #[arg(long, default_value_t = 0.01)] fpp: f64, #[arg(long, default_value_t = 20_000)] capacity,
+        #[arg(long, default_value_t = 0.01)] fpp: f64, #[arg(long, default_value_t = 20_000)] capacity: usize,
         #[arg(long, default_value_t = 0.2)] overlap: f64, #[arg(long, default_value_t = 317)] seed: u64 },
     Inspect { file: String },
 }
@@ -23,7 +23,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for i in 0..items { left.insert(format!("key-{i}").as_bytes())?; }
             let shared = (items as f64 * overlap).round() as usize;
             for i in 0..items { right.insert(format!("key-{}", if i < shared { i } else { i + items }).as_bytes())?; }
-            let mut merged = left.clone(); merged.merge(&right)?;
+            let mut merged = left.clone();
+            if let Err(error) = merged.merge(&right) {
+                return Err(format!("partition merge exceeds compatible layer capacity; reduce --items or increase --capacity: {error}").into());
+            }
             for i in 0..items { if !merged.contains(format!("key-{i}").as_bytes()) { return Err("false negative among inserted keys".into()); } }
             for i in 0..items { if !merged.contains(format!("key-{}", if i < shared { i } else { i + items }).as_bytes()) { return Err("false negative among merged keys".into()); } }
             let absent: Vec<String> = (0..queries).map(|i| format!("absent-{i}")).collect();
