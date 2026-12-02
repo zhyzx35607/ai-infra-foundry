@@ -1,0 +1,16 @@
+[package]
+name = "incremental-token-stream"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "incremental_token_stream"
+path = "src/lib.rs"
+
+[[bin]]
+name = "incremental-token-stream"
+path = "src/main.rs"
+
+[[bin]]
+name = "token-stream-bench"
+path = "src/bin/bench.rs"

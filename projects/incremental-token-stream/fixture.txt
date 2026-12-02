@@ -1,0 +1,1 @@
+Boundary-safe tokenization across chunk sizes: UTF-8 café and emoji 🙂.
