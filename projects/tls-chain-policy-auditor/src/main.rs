@@ -31,15 +31,16 @@ fn main() -> ExitCode {
         max_encoded_bytes: args.max_encoded_bytes,
     };
     let result = (|| {
-        let mut paths = std::iter::once(&args.leaf)
+        let paths = std::iter::once(&args.leaf)
             .chain(args.anchor.iter())
             .chain(args.intermediate.iter());
-        let total_bytes = paths.try_fold(0usize, |total, path| {
+        let mut total_bytes = 0usize;
+        for path in paths {
             let size = usize::try_from(fs::metadata(path)?.len()).unwrap_or(usize::MAX);
-            Ok::<usize, std::io::Error>(total.saturating_add(size))
-        })?;
-        if total_bytes > limits.max_encoded_bytes {
-            return Err(tls_chain_policy_auditor::AuditError::ByteLimit);
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > limits.max_encoded_bytes {
+                return Err(tls_chain_policy_auditor::AuditError::ByteLimit);
+            }
         }
         let (mut leafs, mut diagnostics) = load_bundle(&args.leaf, &limits)?;
         if leafs.len() != 1 {

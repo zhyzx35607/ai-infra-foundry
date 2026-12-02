@@ -37,6 +37,13 @@ pub struct Report {
     pub certificates: Vec<String>,
     pub chain: Vec<String>,
     pub findings: Vec<Finding>,
+    pub evidence: Vec<DecisionEvidence>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionEvidence {
+    pub check: String,
+    pub outcome: String,
+    pub certificates: Vec<String>,
 }
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -86,10 +93,29 @@ pub fn parse_bundle(
     if data.len() > limits.max_encoded_bytes {
         return Err(AuditError::ByteLimit);
     }
-    let text = std::str::from_utf8(data).map_err(|e| AuditError::Pem {
-        offset: e.valid_up_to(),
-        reason: "bundle is not UTF-8".into(),
-    })?;
+    // Accept a single binary DER certificate as well as PEM. DER is self-delimiting;
+    // concatenated DER objects are intentionally rejected to avoid ambiguous framing.
+    let text = match std::str::from_utf8(data) {
+        Ok(text) => text,
+        Err(error) => {
+            if EndEntityCert::try_from(&CertificateDer::from(data.to_vec())).is_ok() {
+                return Ok((vec![CertificateDer::from(data.to_vec())], Vec::new()));
+            }
+            return Err(AuditError::Pem {
+                offset: error.valid_up_to(),
+                reason: "input is neither a PEM bundle nor a DER certificate".into(),
+            });
+        }
+    };
+    if !text.trim_start().starts_with("-----BEGIN ") {
+        if EndEntityCert::try_from(&CertificateDer::from(data.to_vec())).is_ok() {
+            return Ok((vec![CertificateDer::from(data.to_vec())], Vec::new()));
+        }
+        return Err(AuditError::Pem {
+            offset: 0,
+            reason: "input is neither a PEM bundle nor a DER certificate".into(),
+        });
+    }
     let mut certs = Vec::new();
     let mut findings = Vec::new();
     let mut seen = HashSet::new();
@@ -154,10 +180,10 @@ pub fn parse_bundle(
                     Some(fp),
                 ));
             } else {
-                certs.push(CertificateDer::from(der));
-                if certs.len() > limits.max_certificates {
+                if certs.len() >= limits.max_certificates {
                     return Err(AuditError::CertificateLimit);
                 }
+                certs.push(CertificateDer::from(der));
             }
             cursor = end + END.len();
         } else {
@@ -205,6 +231,10 @@ pub fn load_bundle(
     path: &Path,
     limits: &Limits,
 ) -> Result<(Vec<CertificateDer<'static>>, Vec<Finding>), AuditError> {
+    let size = fs::metadata(path)?.len();
+    if size > limits.max_encoded_bytes as u64 {
+        return Err(AuditError::ByteLimit);
+    }
     let data = fs::read(path)?;
     parse_bundle(&data, limits)
 }
@@ -262,6 +292,7 @@ pub fn audit(
         webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
     ];
     let mut findings = Vec::new();
+    let mut evidence = Vec::new();
     let mut path = vec![fingerprint(leaf.as_ref())];
     let mut path_verified = false;
     match end.verify_for_usage(
@@ -281,6 +312,11 @@ pub fn audit(
                     .map(|c| fingerprint(c.der().as_ref())),
             );
             path.push("explicit-trust-anchor".into());
+            evidence.push(DecisionEvidence {
+                check: "path_and_server_policy".into(),
+                outcome: "passed".into(),
+                certificates: path.clone(),
+            });
         }
         Err(e) => {
             let detail = format!("{e:?}");
@@ -301,6 +337,11 @@ pub fn audit(
                 "invalid_certificate"
             };
             findings.push(finding(code, detail, Some(fingerprint(leaf.as_ref()))));
+            evidence.push(DecisionEvidence {
+                check: "path_and_server_policy".into(),
+                outcome: "failed".into(),
+                certificates: vec![fingerprint(leaf.as_ref())],
+            });
         }
     }
     if path_verified {
@@ -321,6 +362,17 @@ pub fn audit(
             format!("{e:?}"),
             Some(fingerprint(leaf.as_ref())),
         ));
+        evidence.push(DecisionEvidence {
+            check: "hostname".into(),
+            outcome: "failed".into(),
+            certificates: vec![fingerprint(leaf.as_ref())],
+        });
+    } else {
+        evidence.push(DecisionEvidence {
+            check: "hostname".into(),
+            outcome: "passed".into(),
+            certificates: vec![fingerprint(leaf.as_ref())],
+        });
     }
     let mut cert_fingerprints = vec![fingerprint(leaf.as_ref())];
     cert_fingerprints.extend(intermediates.iter().map(|c| fingerprint(c.as_ref())));
@@ -332,5 +384,6 @@ pub fn audit(
         certificates: cert_fingerprints,
         chain: path,
         findings,
+        evidence,
     })
 }

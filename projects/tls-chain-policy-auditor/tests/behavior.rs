@@ -100,6 +100,22 @@ fn parser_reports_duplicate_unrelated_and_malformed_blocks() {
     .is_err());
 }
 #[test]
+fn parses_bounded_der_certificate() {
+    let pem = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/leaf.crt")).unwrap();
+    let (certs, _) = parse_bundle(&pem, &Limits::default()).unwrap();
+    let (der_certs, findings) = parse_bundle(certs[0].as_ref(), &Limits::default()).unwrap();
+    assert!(findings.is_empty());
+    assert_eq!(der_certs[0].as_ref(), certs[0].as_ref());
+    let tight = Limits {
+        max_encoded_bytes: certs[0].as_ref().len() - 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        parse_bundle(certs[0].as_ref(), &tight).unwrap_err().code(),
+        "byte_limit"
+    );
+}
+#[test]
 fn cli_is_offline_and_emits_stable_fingerprints() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(env!("CARGO_BIN_EXE_tls-chain-policy-auditor"))
@@ -121,4 +137,18 @@ fn cli_is_offline_and_emits_stable_fingerprints() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["valid"], true);
     assert!(report["certificates"][0].as_str().unwrap().len() == 64);
+    let repeat = Command::new(env!("CARGO_BIN_EXE_tls-chain-policy-auditor"))
+        .args(["--leaf"])
+        .arg(root.join("fixtures/leaf.crt"))
+        .args(["--anchor"])
+        .arg(root.join("fixtures/root.crt"))
+        .args([
+            "--hostname",
+            "service.example",
+            "--at",
+            "2030-01-01T00:00:00Z",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, repeat.stdout);
 }
