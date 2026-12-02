@@ -7,8 +7,8 @@ fn structural_fields(fields: &[protobuf_wire_auditor::Field]) -> Vec<Value> {
     fields.iter().map(|field| {
         let value = match &field.value {
             protobuf_wire_auditor::Value::Varint { value, span } => json!({"kind":"varint","value":value,"span":span}),
-            protobuf_wire_auditor::Value::Fixed32 { span, .. } => json!({"kind":"fixed32","span":span}),
-            protobuf_wire_auditor::Value::Fixed64 { span, .. } => json!({"kind":"fixed64","span":span}),
+            protobuf_wire_auditor::Value::Fixed32 { span } => json!({"kind":"fixed32","span":span}),
+            protobuf_wire_auditor::Value::Fixed64 { span } => json!({"kind":"fixed64","span":span}),
             protobuf_wire_auditor::Value::Bytes { length, span, fields, .. } => json!({
                 "kind":"bytes", "length":length, "span":span,
                 "fields":fields.as_deref().map(structural_fields)
@@ -46,11 +46,7 @@ fn run() -> Result<(), i32> {
     while i < args.len() {
         match args[i].as_str() {
             "--hex" => is_hex = true,
-            flag @ ("--max-bytes"
-            | "--max-depth"
-            | "--max-fields"
-            | "--max-payload-bytes"
-            | "--max-preview") => {
+            flag @ ("--max-bytes" | "--max-depth" | "--max-fields" | "--max-payload-bytes") => {
                 i += 1;
                 let n = args
                     .get(i)
@@ -67,8 +63,7 @@ fn run() -> Result<(), i32> {
                     "--max-bytes" => limits.max_bytes = n,
                     "--max-depth" => limits.max_depth = n,
                     "--max-fields" => limits.max_fields = n,
-                    "--max-payload-bytes" => limits.max_payload_bytes = n,
-                    _ => limits.max_preview_bytes = n,
+                    _ => limits.max_payload_bytes = n,
                 }
             }
             "--input" => {
@@ -83,7 +78,7 @@ fn run() -> Result<(), i32> {
                 );
             }
             _ => {
-                eprintln!("usage: protobuf-wire-auditor [--input FILE] [--hex] [--max-bytes N] [--max-depth N] [--max-fields N] [--max-payload-bytes N] [--max-preview N]");
+                eprintln!("usage: protobuf-wire-auditor [--input FILE] [--hex] [--max-bytes N] [--max-depth N] [--max-fields N] [--max-payload-bytes N]");
                 return Err(2);
             }
         }
@@ -168,6 +163,44 @@ mod tests {
         assert!(output.contains("\"span\""));
         assert!(!output.contains("deadbeef"));
         assert!(!output.contains("0102030405060708"));
-        assert!(!output.contains("preview_hex"));
+    }
+
+    #[test]
+    fn json_output_is_deterministic_and_reports_precise_spans() {
+        let input = [10, 2, 8, 7, 17, 1, 2, 3, 4, 5, 6, 7, 8];
+        let result = inspect(&input, Limits::default()).unwrap();
+        let output = serde_json::to_string(&json!({
+            "ok": true,
+            "fields": structural_fields(&result.fields),
+            "bytes_read": result.bytes_read
+        }))
+        .unwrap();
+        assert_eq!(
+            output,
+            serde_json::to_string(&json!({
+                "ok": true,
+                "fields": structural_fields(&result.fields),
+                "bytes_read": result.bytes_read
+            }))
+            .unwrap()
+        );
+        assert!(output.contains("\"end\":4,\"start\":0"));
+        assert!(output.contains("\"end\":13,\"start\":4"));
+        assert!(!output.contains("0807"));
+    }
+
+    #[test]
+    fn length_limit_rejection_serializes_structured_diagnostic() {
+        let error = inspect(
+            &[10, 3, 1, 2, 3],
+            Limits {
+                max_payload_bytes: 2,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        let output = serde_json::to_string(&json!({"ok":false,"error":error})).unwrap();
+        assert!(output.contains("\"kind\":\"payload_limit\""));
+        assert!(output.contains("\"offset\":1"));
     }
 }

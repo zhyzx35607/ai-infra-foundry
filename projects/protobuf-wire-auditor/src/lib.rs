@@ -8,7 +8,6 @@ pub struct Limits {
     pub max_depth: usize,
     pub max_fields: usize,
     pub max_payload_bytes: usize,
-    pub max_preview_bytes: usize,
 }
 
 impl Default for Limits {
@@ -18,7 +17,6 @@ impl Default for Limits {
             max_depth: 16,
             max_fields: 100_000,
             max_payload_bytes: 8 * 1024 * 1024,
-            max_preview_bytes: 32,
         }
     }
 }
@@ -37,17 +35,13 @@ pub enum Value {
         span: Span,
     },
     Fixed32 {
-        hex: String,
         span: Span,
     },
     Fixed64 {
-        hex: String,
         span: Span,
     },
     Bytes {
         length: usize,
-        preview_hex: String,
-        preview_truncated: bool,
         span: Span,
         fields: Option<Vec<Field>>,
     },
@@ -214,17 +208,15 @@ impl Parser<'_> {
                             format!("fixed-width value requires {size} bytes"),
                         ));
                     }
-                    let bytes = &self.data[self.pos..end];
                     let span = Span {
                         start: self.pos,
                         end,
                     };
                     self.pos = end;
-                    let hex = to_hex(bytes);
                     if wire == 1 {
-                        Value::Fixed64 { hex, span }
+                        Value::Fixed64 { span }
                     } else {
-                        Value::Fixed32 { hex, span }
+                        Value::Fixed32 { span }
                     }
                 }
                 2 => {
@@ -262,9 +254,7 @@ impl Parser<'_> {
                             ),
                         ));
                     }
-                    let payload = &self.data[payload_start..end];
-                    let preview_len = payload.len().min(self.limits.max_preview_bytes);
-                    let nested = if !payload.is_empty() && depth < self.limits.max_depth {
+                    let nested = if length > 0 && depth < self.limits.max_depth {
                         let saved = self.pos;
                         self.pos = payload_start;
                         let result = self.fields(end, depth + 1, None);
@@ -286,8 +276,6 @@ impl Parser<'_> {
                     self.pos = end;
                     Value::Bytes {
                         length,
-                        preview_hex: to_hex(&payload[..preview_len]),
-                        preview_truncated: preview_len < length,
                         span: Span {
                             start: payload_start,
                             end,
@@ -341,16 +329,6 @@ impl Parser<'_> {
         }
         Ok((fields, None))
     }
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 15) as usize] as char);
-    }
-    output
 }
 
 pub fn inspect(data: &[u8], limits: Limits) -> Result<Inspection, Error> {
@@ -434,6 +412,23 @@ mod tests {
         ] {
             assert!(inspect(bytes, limits()).is_err(), "accepted {bytes:?}");
         }
+        assert_eq!(
+            inspect(
+                &[8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2],
+                limits()
+            )
+            .unwrap_err()
+            .kind,
+            "varint_overflow"
+        );
+        assert_eq!(
+            inspect(&[8, 0x80, 0x80], limits()).unwrap_err().kind,
+            "truncated_varint"
+        );
+        assert_eq!(
+            inspect(&[11, 20], limits()).unwrap_err().kind,
+            "mismatched_end_group"
+        );
     }
 
     #[test]
