@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-typing-api-diff"
+version = "0.1.0"
+description = "AST-based public Python typing API compatibility diff"
+requires-python = ">=3.10"
+
+[project.scripts]
+typing-api-diff = "typing_api_diff.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
