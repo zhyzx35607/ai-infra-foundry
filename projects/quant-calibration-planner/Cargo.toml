@@ -1,0 +1,14 @@
+[package]
+name = "quant-calibration-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Offline representative calibration sample selection for post-training quantization"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "quant-calibration-planner"
+path = "src/main.rs"
