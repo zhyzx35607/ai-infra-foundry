@@ -1,0 +1,7 @@
+{"victim_policy":"lowest_id"}
+{"type":"begin","tx":1}
+{"type":"begin","tx":2}
+{"type":"acquire","tx":1,"resource":"a","mode":"exclusive","hold":20}
+{"type":"acquire","tx":2,"resource":"b","mode":"exclusive","hold":20}
+{"type":"acquire","tx":1,"resource":"b","mode":"exclusive","at":1}
+{"type":"acquire","tx":2,"resource":"a","mode":"exclusive","at":2}

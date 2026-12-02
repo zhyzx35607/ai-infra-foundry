@@ -1,0 +1,7 @@
+{"fairness":"fifo"}
+{"type":"begin","tx":1}
+{"type":"begin","tx":2}
+{"type":"begin","tx":3}
+{"type":"acquire","tx":1,"resource":"account","mode":"shared","hold":4}
+{"type":"acquire","tx":2,"resource":"account","mode":"shared","hold":4}
+{"type":"acquire","tx":3,"resource":"account","mode":"exclusive","at":1,"hold":1}

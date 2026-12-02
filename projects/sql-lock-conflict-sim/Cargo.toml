@@ -1,0 +1,18 @@
+[package]
+name = "sql-lock-conflict-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic SQL lock conflict and deadlock simulator"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "sql_lock_conflict_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sql-lock-conflict-sim"
+path = "src/main.rs"
