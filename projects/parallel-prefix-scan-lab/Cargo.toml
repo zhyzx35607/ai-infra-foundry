@@ -1,0 +1,10 @@
+[package]
+name = "parallel-prefix-scan-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic work and memory cost models for integer prefix scans"
+license = "MIT"
+
+[[bin]]
+name = "prefix-scan-lab"
+path = "src/main.rs"
