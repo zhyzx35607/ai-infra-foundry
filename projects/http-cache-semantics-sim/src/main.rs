@@ -8,10 +8,20 @@ use std::{
 
 fn run() -> Result<(), String> {
     let mut path = None;
-    let args = env::args().skip(1);
-    for arg in args {
+    let mut max_events = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--max-events" => {}
+            "--max-events" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--max-events requires a value".to_string())?;
+                max_events = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| "--max-events must be a nonnegative integer".to_string())?,
+                );
+            }
             "-h" | "--help" => {
                 println!("Usage: http-cache-semantics-sim [FILE]\nReads JSONL events (and optional policy record) from FILE or stdin; emits deterministic JSON.");
                 return Ok(());
@@ -28,6 +38,9 @@ fn run() -> Result<(), String> {
     let mut events = Vec::new();
     let mut policy = Policy::default();
     for (n, line) in reader.lines().enumerate() {
+        if max_events.is_some_and(|limit| events.len() >= limit) {
+            break;
+        }
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
@@ -44,6 +57,9 @@ fn run() -> Result<(), String> {
             );
         }
     }
+    if let Some(limit) = max_events {
+        policy.max_events = policy.max_events.max(events.len()).min(limit);
+    }
     let result = replay(&events, policy)?;
     println!(
         "{}",
@@ -51,6 +67,7 @@ fn run() -> Result<(), String> {
     );
     Ok(())
 }
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
