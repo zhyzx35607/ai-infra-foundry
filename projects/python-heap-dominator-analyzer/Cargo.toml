@@ -1,0 +1,10 @@
+[package]
+name = "python-heap-dominator-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded Python heap snapshot reachability and dominator analyzer"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
