@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "graph": {
+    "operators": [
+      {"id":"projection","kind":"matmul","inputs":["hidden","weight"],"outputs":["projected"]},
+      {"id":"gelu","kind":"gelu","inputs":["projected"],"outputs":["activated"],"output_contract":{"shape":["batch","out","extra"],"dtype":"fp32","layout":"strided"}},
+      {"id":"tap","kind":"other","inputs":["projected"],"outputs":["observed"]}
+    ],
+    "tensors": [
+      {"id":"hidden","shape":["batch","width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"weight","shape":["width","out"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"projected","shape":["batch","out"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"activated","shape":["batch","out","extra"],"dtype":"fp32","layout":"strided"},
+      {"id":"observed","shape":["batch","out"],"dtype":"fp16","layout":"contiguous","alias_of":"projected"}
+    ],
+    "outputs":["projected","activated","observed"]
+  }
+}

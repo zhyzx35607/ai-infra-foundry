@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "graph": {
+    "operators": [
+      {"id":"projection","kind":"matmul","inputs":["hidden","weight"],"outputs":["projected"]},
+      {"id":"bias","kind":"bias_add","inputs":["projected","bias_value"],"outputs":["biased"]},
+      {"id":"gelu","kind":"gelu","inputs":["biased"],"outputs":["activated"]},
+      {"id":"norm","kind":"layer_norm","inputs":["activated"],"outputs":["normalized"]},
+      {"id":"scale","kind":"scale","inputs":["scores"],"outputs":["scaled"]},
+      {"id":"mask","kind":"mask","inputs":["scaled"],"outputs":["masked"]},
+      {"id":"softmax","kind":"softmax","inputs":["masked"],"outputs":["probabilities"]}
+    ],
+    "tensors": [
+      {"id":"hidden","shape":["batch","sequence","width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"weight","shape":["width","output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"bias_value","shape":["output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"projected","shape":["batch","sequence","output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"biased","shape":["batch","sequence","output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"activated","shape":["batch","sequence","output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"normalized","shape":["batch","sequence","output_width"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"scores","shape":["batch","heads","sequence","sequence"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"scaled","shape":["batch","heads","sequence","sequence"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"masked","shape":["batch","heads","sequence","sequence"],"dtype":"fp16","layout":"contiguous"},
+      {"id":"probabilities","shape":["batch","heads","sequence","sequence"],"dtype":"fp16","layout":"contiguous"}
+    ],
+    "outputs":["normalized","probabilities"]
+  }
+}
