@@ -34,7 +34,7 @@ struct Args {
     top: usize,
     #[arg(long)]
     lowercase: bool,
-    #[arg(long, default_value = "")]
+    #[arg(long)]
     budget: Vec<String>,
     #[arg(long)]
     benchmark_samples: Option<u64>,
