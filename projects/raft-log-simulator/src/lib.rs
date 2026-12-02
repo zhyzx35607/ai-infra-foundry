@@ -121,6 +121,7 @@ struct Message {
     to: u64,
     entry: Entry,
     index: usize,
+    previous: Option<Entry>,
 }
 impl Ord for Message {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -182,12 +183,33 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                 candidate.voted_for = Some(*node);
                 let candidate_term = candidate.term;
                 let candidate_available = candidate.alive && !candidate.isolated;
+                let candidate_last = candidate.log.last().map(|entry| entry.term).unwrap_or(0);
+                let candidate_len = candidate.log.len();
+                let candidate_id = candidate.id;
                 let _ = candidate;
-                let up = members
-                    .iter()
-                    .filter(|id| nodes.get(id).is_some_and(|n| n.alive && !n.isolated))
-                    .count();
-                let votes = if candidate_available { up } else { 0 };
+                let mut votes = usize::from(candidate_available);
+                if candidate_available {
+                    for id in members.iter().filter(|id| **id != candidate_id) {
+                        let voter = nodes.get_mut(id).unwrap();
+                        if !voter.alive || voter.isolated || voter.term > candidate_term {
+                            continue;
+                        }
+                        if voter.term < candidate_term {
+                            voter.term = candidate_term;
+                            voter.voted_for = None;
+                        }
+                        let voter_last = voter.log.last();
+                        let voter_is_current = voter_last
+                            .map(|entry| (entry.term, voter.log.len()))
+                            .unwrap_or((0, 0));
+                        if voter.voted_for.is_none()
+                            && (candidate_last, candidate_len) >= voter_is_current
+                        {
+                            voter.voted_for = Some(candidate_id);
+                            votes += 1;
+                        }
+                    }
+                }
                 let won = votes >= quorum(&members);
                 if won {
                     leader = Some(*node);
@@ -260,6 +282,9 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                         to: *target,
                         entry: entry.clone(),
                         index,
+                        previous: index
+                            .checked_sub(2)
+                            .and_then(|i| from_node.log.get(i).cloned()),
                     });
                 }
                 let mut immediate = Vec::new();
@@ -270,20 +295,8 @@ pub fn simulate(scenario: &Scenario) -> Result<Report, String> {
                     immediate.push(messages.pop().unwrap());
                 }
                 for message in immediate {
-                    let target = nodes.get_mut(&message.to).unwrap();
-                    if !target.alive || target.isolated {
-                        continue;
-                    }
-                    if message.index <= target.log.len() {
-                        if target.log[message.index - 1] != message.entry
-                            && target.commit_index >= message.index
-                        {
-                            continue;
-                        }
-                        target.log.truncate(message.index - 1);
-                    }
-                    if target.log.len() + 1 == message.index {
-                        target.log.push(message.entry);
+                    if append_entry(nodes.get_mut(&message.to).unwrap(), &message) {
+                        // Acknowledgements are counted below from matching logs.
                     }
                 }
                 acknowledgements += members
@@ -438,16 +451,8 @@ fn deliver(
         if !target.alive || target.isolated {
             continue;
         }
-        if message.index <= target.log.len() {
-            if target.log[message.index - 1] != message.entry
-                && target.commit_index >= message.index
-            {
-                continue;
-            }
-            target.log.truncate(message.index - 1);
-        }
-        if target.log.len() + 1 == message.index {
-            target.log.push(message.entry);
+        if !append_entry(target, &message) {
+            continue;
         }
         trace.push(TraceEvent::Message {
             time,
@@ -458,6 +463,26 @@ fn deliver(
         });
         let _ = metrics;
     }
+}
+
+fn append_entry(target: &mut Node, message: &Message) -> bool {
+    let prev_index = message.index - 1;
+    if target.log.len() < prev_index
+        || target.log.get(prev_index.saturating_sub(1)) != message.previous.as_ref()
+    {
+        return false;
+    }
+    if message.index <= target.log.len() {
+        if target.log[message.index - 1] == message.entry {
+            return true;
+        }
+        if target.commit_index >= message.index {
+            return false;
+        }
+        target.log.truncate(message.index - 1);
+    }
+    target.log.push(message.entry.clone());
+    true
 }
 
 pub fn run_jsonl(input: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -575,5 +600,45 @@ mod tests {
         );
         let report = simulate(&s).unwrap();
         assert!(report.nodes.values().all(|n| n.commit_index <= n.log.len()));
+    }
+
+    #[test]
+    fn stale_candidate_cannot_win_and_append_repairs_a_divergent_suffix() {
+        let s = scenario(
+            vec![
+                Action::Crash { node: 1 },
+                Action::Elect { node: 2 },
+                Action::Propose {
+                    node: 2,
+                    value: "current-1".into(),
+                },
+                Action::Propose {
+                    node: 2,
+                    value: "current-2".into(),
+                },
+                Action::Recover { node: 1 },
+                Action::Elect { node: 1 },
+                Action::Elect { node: 2 },
+                Action::Propose {
+                    node: 2,
+                    value: "current-4".into(),
+                },
+            ],
+            FaultModel::default(),
+        );
+        let report = simulate(&s).unwrap();
+        let stale_election = report.trace.iter().any(|event| {
+            matches!(
+                event,
+                TraceEvent::Election {
+                    candidate: 1,
+                    won: false,
+                    votes: 1,
+                    ..
+                }
+            )
+        });
+        assert!(stale_election);
+        assert_eq!(report.nodes[&1].log, report.nodes[&2].log);
     }
 }
