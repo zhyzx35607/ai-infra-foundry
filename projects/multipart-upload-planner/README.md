@@ -6,7 +6,7 @@ Run verification offline with `cargo test --manifest-path projects/multipart-upl
 
 Plan from a model JSON file with `cargo run --quiet --manifest-path projects/multipart-upload-planner/Cargo.toml --offline -- plan projects/multipart-upload-planner/fixtures/small.json`. `search_candidates` bounds a uniform search of legal part sizes, with endpoints and the memory boundary added. The objective minimizes expected transferred bytes plus a fixed 64 KiB-equivalent request cost per expected request. Retry waste assumes each non-final part independently incurs up to `max_retries` attempts with the supplied per-attempt retry probability.
 
-Create a checkpoint JSON file by saving the plan's `parts` layout in application state and using the checkpoint format shown below as a resume manifest. Completed parts map their one-based part numbers to non-empty digest strings. Checkpoint version 1 binds the upload to object size, part size, and part count. The planner checks completed part ranges and digests for emptiness before recovery.
+Create a checkpoint JSON file by saving the plan's `parts` layout in application state and using the checkpoint format shown below as a resume manifest. Completed parts map their one-based part numbers to SHA-256 digests encoded as `sha256:` plus 64 hexadecimal characters. The caller must compute each digest from the exact part bytes independently before recording it; the planner validates algorithm and encoding but does not have the part bytes to recompute the digest. Checkpoint version 1 binds the upload to object size, part size, and part count.
 
 ```json
 {

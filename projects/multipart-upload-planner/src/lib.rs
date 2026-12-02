@@ -146,7 +146,7 @@ impl Checkpoint {
         }
         for (&number, digest) in &self.completed_parts {
             if number == 0 || number > self.part_count { return Err(format!("completed part {number} is out of range")); }
-            if digest.trim().is_empty() { return Err(format!("completed part {number} has an empty digest")); }
+            if !valid_sha256_digest(digest) { return Err(format!("completed part {number} has an invalid SHA-256 digest")); }
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ impl Checkpoint {
     pub fn record_completed(&mut self, part_number: u32, digest: &str, plan: &Plan) -> Result<(), String> {
         self.validate(plan)?;
         if part_number == 0 || part_number > self.part_count { return Err(format!("part {part_number} is out of range")); }
-        if digest.trim().is_empty() { return Err("digest must not be empty".into()); }
+        if !valid_sha256_digest(digest) { return Err("digest must be sha256 followed by 64 hexadecimal characters".into()); }
         self.completed_parts.insert(part_number, digest.to_owned());
         Ok(())
     }
@@ -163,6 +163,10 @@ impl Checkpoint {
         self.validate(plan)?;
         Ok(plan.parts.iter().filter(|part| !self.completed_parts.contains_key(&part.number)).collect())
     }
+}
+
+fn valid_sha256_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 pub fn simulate_recovery(checkpoint: &Checkpoint, plan: &Plan, failed_part: u32, retries: u32) -> Result<Recovery, String> {
@@ -209,7 +213,7 @@ mod tests {
         assert!(!plan(&model).unwrap().feasible);
         let model = sample(); let result = plan(&model).unwrap();
         let mut checkpoint = Checkpoint::new(&result, model.object_size_bytes).unwrap();
-        checkpoint.record_completed(1, "sha256:part-1", &result).unwrap();
+        checkpoint.record_completed(1, &format!("sha256:{}", "a".repeat(64)), &result).unwrap();
         let json = serde_json::to_string(&checkpoint).unwrap();
         let mut restored: Checkpoint = serde_json::from_str(&json).unwrap();
         let recovery = simulate_recovery(&restored, &result, 2, model.max_retries).unwrap();
@@ -217,6 +221,20 @@ mod tests {
         assert_eq!(recovery.retry_attempts, model.max_retries + 1);
         assert_eq!(recovery.resumable_progress_bytes, result.parts[0].size_bytes);
         assert!(restored.record_completed(1, "", &result).is_err());
+    }
+
+    #[test]
+    fn completed_part_digest_algorithm_encoding_and_value_are_validated() {
+        let model = sample();
+        let result = plan(&model).unwrap();
+        let mut checkpoint = Checkpoint::new(&result, model.object_size_bytes).unwrap();
+        for invalid in ["sha1:0000000000000000000000000000000000000000", "sha256:not-hex", "sha256:abcd"] {
+            assert!(checkpoint.record_completed(1, invalid, &result).is_err(), "accepted {invalid}");
+        }
+        checkpoint.completed_parts.insert(1, format!("sha256:{}", "b".repeat(64)));
+        assert!(checkpoint.validate(&result).is_ok());
+        checkpoint.completed_parts.insert(1, format!("sha256:{}", "g".repeat(64)));
+        assert!(checkpoint.validate(&result).is_err());
     }
 
     #[test]
