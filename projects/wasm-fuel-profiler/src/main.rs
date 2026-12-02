@@ -1,16 +1,30 @@
-use std::{env, fs::File, io::BufReader, process::ExitCode};
-use wasm_fuel_profiler::{profile, CostTable, Limits};
-
+use std::{env, fs, process::ExitCode};
+use wasm_fuel_profiler::{profile_bytes, CostTable, Limits};
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args.len() > 3 { return Err("usage: wasm-fuel-profiler <trace.jsonl> [cost-table.json]".into()); }
-    let table = if args.len() == 3 {
-        let file=File::open(&args[2]).map_err(|e|e.to_string())?;
-        serde_json::from_reader(file).map_err(|e|e.to_string())?
-    } else { CostTable::default() };
-    let trace=BufReader::new(File::open(&args[1]).map_err(|e|e.to_string())?);
-    let result=profile(trace,&table,&Limits::default()).map_err(|e|e.to_string())?;
-    println!("{}",serde_json::to_string_pretty(&result).map_err(|e|e.to_string())?);
+    if args.len() < 2 || args.len() > 3 {
+        return Err("usage: wasm-fuel-profiler <module.wasm> [cost-table.json]".into());
+    }
+    let table = if let Some(path) = args.get(2) {
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?
+    } else {
+        CostTable::default()
+    };
+    let bytes = fs::read(&args[1]).map_err(|e| e.to_string())?;
+    let report = profile_bytes(&bytes, &table, &Limits::default()).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
-fn main() -> ExitCode { match run() { Ok(())=>ExitCode::SUCCESS, Err(error)=>{ eprintln!("{error}"); ExitCode::FAILURE } } }
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
