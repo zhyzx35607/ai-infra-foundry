@@ -108,12 +108,16 @@ fn expression_taint(expr: &str, env: &BTreeMap<String, Taint>, line: usize) -> O
     let mut found: Option<Taint> = None;
     for name in words(expr) {
         if let Some(value) = env.get(&name) {
-            if found.is_none() { found = Some(value.clone()); }
+            if let Some(current) = &mut found {
+                for part in &value.path { if !current.path.contains(part) { current.path.push(part.clone()); } }
+                current.sanitized &= value.sanitized;
+                current.dynamic |= value.dynamic;
+            } else { found = Some(value.clone()); }
         }
     }
     if let Some(mut taint) = found {
         if is_sanitizer { taint.sanitized = true; }
-        if query_is_dynamic(expr) { taint.dynamic = true; }
+        if query_is_dynamic(expr) || expr.contains('[') || expr.contains('{') { taint.dynamic = true; }
         Some(taint)
     } else { None }
 }
@@ -232,7 +236,10 @@ fn analyze_text(file: &str, source: &str, limits: &Limits, configured_sinks: &[S
             let call_open = trimmed.find('(').unwrap_or(trimmed.len());
             let args = trimmed[call_open.saturating_add(1)..].trim_end_matches(')').trim();
             let first_arg = args.split(',').next().unwrap_or("");
-            let bound = args.split_once(',').is_some_and(|(_, rest)| !rest.trim().is_empty());
+            let bound = args.split_once(',').is_some_and(|(_, rest)| {
+                let value = rest.trim();
+                value.starts_with('(') || value.starts_with('[') || value.starts_with('{')
+            });
             let dynamic_query = query_is_dynamic(first_arg) || env.get(first_arg.trim()).is_some_and(|taint| taint.dynamic);
             let mut sink_value = expression_taint(first_arg, &env, line_no);
             if sink_value.is_none() {
@@ -269,7 +276,7 @@ fn analyze_text(file: &str, source: &str, limits: &Limits, configured_sinks: &[S
             }
             if let Some(mut taint) = sink_value {
                 taint.path.push(format!("{}@{}", sink, line_no));
-                if (dynamic_query || taint.dynamic || taint.path.iter().any(|step| step.contains("()@"))) && !bound && !taint.sanitized {
+                if !bound && !taint.sanitized {
                     let severity = "high".to_string();
                     let fingerprint = format!("{}:{}:{}:{}", file, line_no, sink, taint.path.join("->"));
                     let id = format!("sqltaint-{}", hex(&sha256(fingerprint.as_bytes())[..10]));
@@ -412,5 +419,21 @@ mod tests {
         let findings = analyze_text("helper.py", src, &Limits { file_bytes: 10000, ast_depth: 32, steps: 100 }, &[]).unwrap();
         assert_eq!(findings.len(), 1);
         assert!(findings[0].taint_path.iter().any(|part| part.starts_with("build()@")));
+    }
+
+    #[test]
+    fn follows_assignments_concat_containers_and_parameters() {
+        let src = "def build(value):\n    saved = [value]\n    return 'SELECT * FROM t WHERE x=' + saved[0]\nraw = input()\nquery = build(raw)\ncursor.execute(query)\n";
+        let findings = analyze_text("flow.py", src, &Limits { file_bytes: 10000, ast_depth: 32, steps: 100 }, &[]).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].taint_path.iter().any(|part| part.starts_with("build()@")));
+    }
+
+    #[test]
+    fn parameter_binding_needs_a_parameter_collection() {
+        let src = "raw = input()\ncursor.execute('SELECT * FROM t WHERE x=?', (raw,))\ncursor.execute('SELECT * FROM t WHERE x=?', raw)\n";
+        let findings = analyze_text("binding.py", src, &Limits { file_bytes: 10000, ast_depth: 32, steps: 100 }, &[]).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, 3);
     }
 }
