@@ -1,0 +1,16 @@
+{
+  "seed": 442,
+  "strategy": "round-robin",
+  "endpoints": [
+    {"id":"east","weight":1,"healthy":true,"ready":true,"latency_ms":5},
+    {"id":"west","weight":1,"healthy":true,"ready":true,"latency_ms":7}
+  ],
+  "events": [
+    {"type":"request","at_ms":0,"id":"r1"},
+    {"type":"request","at_ms":0,"id":"r2"},
+    {"type":"request","at_ms":1,"id":"r3"},
+    {"type":"request","at_ms":2,"id":"r4"},
+    {"type":"request","at_ms":4,"id":"r5"},
+    {"type":"request","at_ms":6,"id":"r6"}
+  ]
+}

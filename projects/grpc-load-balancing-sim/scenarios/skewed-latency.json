@@ -1,0 +1,19 @@
+{
+  "seed": 442,
+  "strategy": "weighted-latency",
+  "endpoints": [
+    {"id":"fast","weight":1,"healthy":true,"ready":true,"latency_ms":3},
+    {"id":"slow","weight":1,"healthy":true,"ready":true,"latency_ms":30}
+  ],
+  "events": [
+    {"type":"request","at_ms":0,"id":"r1"},
+    {"type":"request","at_ms":0,"id":"r2"},
+    {"type":"request","at_ms":0,"id":"r3"},
+    {"type":"request","at_ms":0,"id":"r4"},
+    {"type":"request","at_ms":1,"id":"r5"},
+    {"type":"request","at_ms":2,"id":"r6"},
+    {"type":"request","at_ms":3,"id":"r7"},
+    {"type":"request","at_ms":4,"id":"r8"},
+    {"type":"request","at_ms":5,"id":"r9"}
+  ]
+}

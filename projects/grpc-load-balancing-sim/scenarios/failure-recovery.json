@@ -1,0 +1,19 @@
+{
+  "seed": 442,
+  "strategy": "least-request",
+  "endpoints": [
+    {"id":"primary","weight":1,"healthy":true,"ready":true,"latency_ms":5},
+    {"id":"backup","weight":1,"healthy":true,"ready":true,"latency_ms":8}
+  ],
+  "events": [
+    {"type":"health","at_ms":1,"endpoint":"primary","healthy":false},
+    {"type":"health","at_ms":1,"endpoint":"backup","healthy":false},
+    {"type":"request","at_ms":2,"id":"during-outage-1","max_retries":2,"retry_delay_ms":3},
+    {"type":"request","at_ms":3,"id":"during-outage-2","max_retries":1,"retry_delay_ms":2},
+    {"type":"health","at_ms":8,"endpoint":"primary","healthy":true},
+    {"type":"health","at_ms":8,"endpoint":"backup","healthy":true},
+    {"type":"request","at_ms":9,"id":"recovered"},
+    {"type":"readiness","at_ms":10,"endpoint":"backup","ready":false},
+    {"type":"request","at_ms":11,"id":"single-ready"}
+  ]
+}
