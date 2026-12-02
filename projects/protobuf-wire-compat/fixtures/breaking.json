@@ -1,0 +1,1 @@
+{"package":"example.v1","messages":[{"name":"Record","fields":[{"name":"id","number":1,"wire_type":"length_delimited","cardinality":"singular"},{"name":"renamed","number":3,"wire_type":"varint","cardinality":"required"}],"reserved_ranges":[[2,2]]}],"enums":[]}
