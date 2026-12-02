@@ -1,0 +1,1 @@
+{"ociVersion":"1.0.2","process":{"args":["/bin/true"],"user":{"uid":1000,"gid":1000},"noNewPrivileges":true},"root":{"path":"rootfs","readonly":true},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"}]}}

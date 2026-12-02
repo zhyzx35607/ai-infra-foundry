@@ -1,0 +1,1 @@
+{"ociVersion":"1.0.2","process":{"args":[],"noNewPrivileges":false,"capabilities":{"bounding":[],"effective":["CAP_SYS_ADMIN"]}},"root":{"path":"rootfs","readonly":false},"mounts":[{"destination":"/host","source":"/","options":["rw"]},{"destination":"/host","source":"/tmp","options":["rw"]}]}
