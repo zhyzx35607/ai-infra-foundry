@@ -1,0 +1,1 @@
+{"base":{"version":1,"operations":1000,"seed":42,"queue_depth":8,"submit_batch":16,"poll_batch":8,"poll_interval":2,"workload":{"read":60,"write":25,"mixed":15},"read_latency":{"kind":"uniform","min":2,"max":8},"write_latency":{"kind":"uniform","min":3,"max":12},"mixed_latency":{"kind":"uniform","min":2,"max":10}},"queue_depths":[2,4,8,16,32]}

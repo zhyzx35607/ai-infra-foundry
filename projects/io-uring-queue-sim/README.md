@@ -1,0 +1,9 @@
+# io_uring Queue and Completion Simulator
+
+A deterministic, seeded discrete-event simulator for reasoning about queue pressure without kernel access. It models a bounded in-flight submission queue, delayed completion production, a bounded completion queue, periodic batched polling, and submission backpressure. Completion production beyond available CQ capacity is retained in a bounded overflow backlog and counted as overflow pressure; polling drains CQ entries in batches and frees room for queued completions.
+
+Build and verify with `cargo test --manifest-path projects/io-uring-queue-sim/Cargo.toml` and `cargo clippy --manifest-path projects/io-uring-queue-sim/Cargo.toml --all-targets -- -D warnings`.
+
+The CLI reads one JSON object per stdin line and prints one machine-readable JSON result per input line. A scenario has `version` (currently 1), `operations`, `seed`, `queue_depth`, `submit_batch`, `poll_batch`, `poll_interval`, workload weights (`read`, `write`, `mixed`), and three latency distributions. A latency is `{"kind":"fixed","ticks":N}` or `{"kind":"uniform","min":N,"max":M}`. Uniform sampling and workload selection use the scenario seed. A sweep wraps a `base` scenario and a non-empty `queue_depths` list; each result retains its seed and emits identical metric fields for direct comparison.
+
+For example, run the checked-in capacity sweep with `cargo run --manifest-path projects/io-uring-queue-sim/Cargo.toml --release < projects/io-uring-queue-sim/sweep.jsonl`. Metrics include throughput, maximum and mean queue occupancies, blocked submission slots, CQ overflow events, completion latency percentiles, and completion batch size. Time is modeled in integer ticks. Latency percentiles use nearest-rank ordering; throughput is completed operations divided by elapsed ticks.
