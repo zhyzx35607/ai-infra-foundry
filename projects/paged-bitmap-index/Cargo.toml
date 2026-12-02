@@ -1,0 +1,13 @@
+[package]
+name = "paged-bitmap-index"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "paged_bitmap_index"
+
+[[bin]]
+name = "bitmap-bench"
+path = "src/main.rs"
+
+[dependencies]
