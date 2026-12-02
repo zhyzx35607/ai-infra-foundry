@@ -1,0 +1,13 @@
+{
+  "devices": [
+    {"name":"cpu","memory_limit_bytes":4096,"supported_ops":["Conv","Relu","MatMul"],"compute_costs":{"Conv":8,"Relu":3,"MatMul":10}},
+    {"name":"gpu","memory_limit_bytes":2048,"supported_ops":["Conv","Relu","MatMul"],"compute_costs":{"Conv":2,"Relu":1,"MatMul":2}}
+  ],
+  "transfer_cost_per_byte": 1,
+  "tensors": {"features":{"shape":[16,16,8]},"active":{"shape":[16,16,8]},"scores":{"shape":[16,10]}},
+  "nodes": [
+    {"id":"conv","op":"Conv","inputs":["image"],"outputs":["features"],"compute":100,"workspace_bytes":1024},
+    {"id":"relu","op":"Relu","inputs":["features"],"outputs":["active"],"compute":20,"workspace_bytes":512},
+    {"id":"head","op":"MatMul","inputs":["active"],"outputs":["scores"],"compute":80,"workspace_bytes":768}
+  ]
+}

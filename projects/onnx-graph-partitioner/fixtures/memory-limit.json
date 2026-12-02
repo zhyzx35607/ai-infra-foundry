@@ -1,0 +1,5 @@
+{
+  "devices": [{"name":"small","memory_limit_bytes":64,"supported_ops":["MatMul"]}],
+  "tensors": {},
+  "nodes": [{"id":"large","op":"MatMul","inputs":[],"outputs":["result"],"workspace_bytes":128}]
+}
