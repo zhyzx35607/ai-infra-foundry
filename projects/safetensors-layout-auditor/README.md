@@ -1,7 +1,13 @@
-# Safetensors Layout Auditor
+# SafeTensors Header and Tensor-Layout Auditor
 
-A bounded structural checker for safetensors files. It reads the 8-byte little-endian header length and at most the configured header limit, parses the JSON header, then audits tensor metadata and payload ranges using file size only. Tensor payload bytes are never read.
+The CLI reads the eight-byte little-endian header length, buffers only the bounded JSON header, and streams the payload in fixed 64 KiB chunks. It reports JSON findings with stable codes and absolute file byte offsets. Semantic header findings point to the beginning of the JSON header at byte 8. Findings about ranges point to the corresponding payload position.
 
-Run `cargo run --manifest-path Cargo.toml -- artifact.safetensors`. JSON reports use schema version 1 and include per-tensor dtype, shape, offsets, expected byte size, span length, diagnostics, and aggregate payload accounting. Exit codes are `0` for valid, `1` for suspicious layout findings such as alignment or gaps, and `2` for malformed input. Options are `--max-header`, `--max-tensors`, `--max-metadata`, `--max-rank`, and `--max-nesting`. Defaults are 16 MiB header, 100,000 tensors, 1 MiB metadata, rank 64, and nesting depth 8.
+```text
+cargo run --offline --release -- projects/safetensors-layout-auditor/fixtures/valid.safetensors
+cargo run --offline -- - < artifact.safetensors
+cargo run --offline -- --max-header-bytes 1048576 --max-tensors 50000 --max-rank 32 --max-dimension 1000000000 model.safetensors
+```
 
-Generate synthetic fixtures with `python3 fixtures/generate.py`. This creates valid, overlapping, gapped, length-mismatched, overflowing-shape, duplicate-name, truncated-payload, truncated-header, oversized-header, and invalid-JSON files under `fixtures/generated/`. The oversized-header fixture can be checked with `--max-header 1024`. Generated files are local test artifacts and should not be committed.
+Exit status is 0 for a structurally clean file, 1 when audit findings invalidate the layout, and 2 for framing, I/O, or limit errors. A gap or unclaimed trailing payload is a warning. Unsupported dtypes, inconsistent lengths, out-of-bounds ranges, overlaps, duplicate names, and arithmetic overflow are errors.
+
+Run `python3 tools/make_fixtures.py` to regenerate binary fixtures. `python3 tools/benchmark.py` measures header parsing on generated files and reports elapsed throughput and peak process RSS. The benchmark keeps tensor payloads sparse/generated and does not materialize them in the auditor.
