@@ -1,0 +1,18 @@
+[package]
+name = "build-context-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Static reachability and risk analysis for container build contexts"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "build_context_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "build-context-analyzer"
+path = "src/main.rs"
