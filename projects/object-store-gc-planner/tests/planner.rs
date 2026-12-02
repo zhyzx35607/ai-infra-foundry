@@ -1,4 +1,4 @@
-use object_store_gc_planner::{parse_index, parse_manifest, plan, MAX_MANIFEST_BYTES};
+use object_store_gc_planner::{parse_index, parse_manifest, plan, validate, MAX_MANIFEST_BYTES};
 use std::io::Cursor;
 
 #[test]
@@ -28,4 +28,29 @@ fn dangling_and_malformed_records_fail_closed() {
 fn bounded_manifest_is_rejected() {
     let oversized = vec![b' '; MAX_MANIFEST_BYTES + 1];
     assert!(parse_manifest(Cursor::new(oversized)).unwrap_err().contains("exceeds"));
+}
+
+#[test]
+fn leases_expire_and_plans_carry_generations_and_bytes() {
+    let manifest = parse_manifest(Cursor::new(br#"{"roots":["root"],"leases":[{"root":"leased","expires_generation":10}],"snapshot_generation":10,"grace_generations":2}"#)).unwrap();
+    let input = b"{\"id\":\"root\",\"bytes\":1,\"generation\":1}\n{\"id\":\"leased\",\"bytes\":2,\"generation\":1}\n{\"id\":\"old\",\"bytes\":7,\"generation\":1}\n";
+    let (records, malformed) = parse_index(Cursor::new(input)).unwrap();
+    let report = plan(&manifest, &records, malformed);
+    assert_eq!(report.reachable, ["leased", "root"]);
+    assert_eq!(report.reclaim_candidate_bytes, 7);
+    assert_eq!(report.deletion_phase_one[0].expected_generation, 1);
+    assert_eq!(report.deletion_phase_two, report.deletion_phase_one);
+    assert!(validate(&report, &manifest, &records, &[]).valid);
+}
+
+#[test]
+fn changed_generation_rejects_stale_plan() {
+    let manifest = parse_manifest(Cursor::new(br#"{"roots":[],"snapshot_generation":10,"grace_generations":0}"#)).unwrap();
+    let (before, malformed) = parse_index(Cursor::new(b"{\"id\":\"old\",\"bytes\":7,\"generation\":1}\n")).unwrap();
+    let report = plan(&manifest, &before, malformed);
+    let (after, malformed) = parse_index(Cursor::new(b"{\"id\":\"old\",\"bytes\":7,\"generation\":2}\n")).unwrap();
+    let validation = validate(&report, &manifest, &after, &malformed);
+    assert!(!validation.valid);
+    assert_eq!(validation.rejected, ["old"]);
+    assert_eq!(validation.reclaimed_bytes, 0);
 }
