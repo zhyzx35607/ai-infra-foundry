@@ -95,6 +95,13 @@ pub struct Config {
     pub starvation_limit: u64,
     #[serde(default = "default_reclaim")]
     pub tombstone_reclaim_percent: u8,
+    #[serde(default = "default_fanout")]
+    pub fanout: usize,
+    #[serde(default)]
+    pub level_capacities: BTreeMap<u32, u64>,
+}
+fn default_fanout() -> usize {
+    4
 }
 fn default_reclaim() -> u8 {
     100
@@ -107,6 +114,8 @@ pub struct Decision {
     pub input_segments: Vec<String>,
     pub input_bytes: u64,
     pub overlap_bytes: u64,
+    pub estimated_read_bytes: u64,
+    pub temporary_space_bytes: u64,
     pub score: u128,
     pub predicted_read_amplification_delta: f64,
     pub predicted_write_amplification: f64,
@@ -122,6 +131,9 @@ pub struct Plan {
     pub read_amplification_delta: f64,
     pub write_amplification: f64,
     pub reclaimed_bytes: u64,
+    pub space_amplification: f64,
+    pub temporary_space_bytes: u64,
+    pub estimated_read_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +160,16 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
     if config.max_concurrent == 0 {
         return Err("max_concurrent must be positive".into());
     }
+    if config.fanout == 0 {
+        return Err("fanout must be positive".into());
+    }
+    if config
+        .level_capacities
+        .values()
+        .any(|capacity| *capacity == 0)
+    {
+        return Err("level capacities must be positive".into());
+    }
     if config.tombstone_reclaim_percent > 100 {
         return Err("tombstone_reclaim_percent must be at most 100".into());
     }
@@ -159,17 +181,53 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         }
         let target_num = level.number.checked_add(1).ok_or("level number overflow")?;
         let target = by_level.get(&target_num).copied();
-        for segment in &level.segments {
+        let mut ordered = level.segments.clone();
+        ordered.sort_by(|a, b| (a.min_key, a.max_key, &a.id).cmp(&(b.min_key, b.max_key, &b.id)));
+        let batch_size = if policy == Policy::SizeTiered {
+            config.fanout
+        } else {
+            1
+        };
+        for group in ordered.chunks(batch_size) {
+            let segment = &group[0];
+            let group_min = group
+                .iter()
+                .map(|s| s.min_key)
+                .min()
+                .unwrap_or(segment.min_key);
+            let group_max = group
+                .iter()
+                .map(|s| s.max_key)
+                .max()
+                .unwrap_or(segment.max_key);
             let overlap: Vec<Segment> = target
                 .into_iter()
                 .flat_map(|l| l.segments.iter())
-                .filter(|s| segment.overlaps(s))
+                .filter(|s| group_min <= s.max_key && s.min_key <= group_max)
                 .cloned()
                 .collect();
-            let mut inputs = vec![segment.clone()];
+            let mut inputs = group.to_vec();
             inputs.extend(overlap.iter().cloned());
             let bytes = sum_bytes(inputs.iter()).ok_or("candidate byte count overflow")?;
             if bytes > config.byte_budget {
+                continue;
+            }
+            let overlap_bytes: u64 = overlap.iter().map(|s| s.bytes).sum();
+            let target_bytes: u64 = target
+                .into_iter()
+                .flat_map(|l| &l.segments)
+                .map(|s| s.bytes)
+                .sum();
+            if config
+                .level_capacities
+                .get(&target_num)
+                .is_some_and(|capacity| {
+                    target_bytes
+                        .saturating_sub(overlap_bytes)
+                        .saturating_add(bytes)
+                        > *capacity
+                })
+            {
                 continue;
             }
             let overlap_bytes = sum_bytes(overlap.iter()).ok_or("overlap byte count overflow")?;
@@ -180,11 +238,11 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             let age = segment.age;
             let base = match policy {
                 Policy::SizeTiered => {
-                    (segment.bytes as u128).saturating_mul(1_000_000) / (1 + overlap.len() as u128)
+                    (bytes as u128).saturating_mul(1_000_000) / (1 + overlap.len() as u128)
                 }
                 Policy::Leveled => {
                     (overlap_bytes as u128).saturating_mul(1_000_000)
-                        + (segment.bytes as u128 / (1 + overlap.len() as u128))
+                        + (bytes as u128 / (1 + overlap.len() as u128))
                 }
                 Policy::TombstoneFirst => {
                     (tombstones as u128).saturating_mul(1_000_000) / bytes as u128
@@ -239,7 +297,14 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         } else {
             1.0 / (candidate.overlap.len() as f64 + 1.0)
         };
-        let write_amp = candidate.bytes as f64 / candidate.inputs[0].bytes as f64;
+        let source_bytes: u64 = candidate
+            .inputs
+            .iter()
+            .filter(|s| s.id.starts_with(&format!("l{}-", candidate.source)))
+            .map(|s| s.bytes)
+            .sum();
+        let write_amp = candidate.bytes as f64 / source_bytes.max(1) as f64;
+        let estimated_read_bytes = candidate.bytes;
         let mut ids: Vec<_> = candidate.inputs.iter().map(|s| s.id.clone()).collect();
         ids.sort();
         let explanation = format!("policy {:?} score {}; {} overlapping target bytes, {} tombstone bytes, starvation age {} capped at {}", policy, candidate.score, candidate.overlap_bytes, candidate.tombstones, candidate.inputs[0].age, config.starvation_limit);
@@ -249,6 +314,8 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             input_segments: ids,
             input_bytes: candidate.bytes,
             overlap_bytes: candidate.overlap_bytes,
+            estimated_read_bytes,
+            temporary_space_bytes: candidate.bytes,
             score: candidate.score,
             predicted_read_amplification_delta: read_delta,
             predicted_write_amplification: write_amp,
@@ -267,6 +334,18 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         .sum::<f64>()
         / n;
     let reclaimed_bytes = decisions.iter().map(|d| d.reclaimed_bytes).sum();
+    let estimated_read_bytes = decisions.iter().map(|d| d.estimated_read_bytes).sum();
+    let temporary_space_bytes = decisions
+        .iter()
+        .map(|d| d.temporary_space_bytes)
+        .max()
+        .unwrap_or(0);
+    let live_bytes: u64 = metadata
+        .levels
+        .iter()
+        .flat_map(|l| &l.segments)
+        .map(|s| s.bytes)
+        .sum();
     Ok(Plan {
         policy,
         decisions,
@@ -274,6 +353,10 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         read_amplification_delta,
         write_amplification,
         reclaimed_bytes,
+        space_amplification: live_bytes as f64
+            / live_bytes.saturating_sub(reclaimed_bytes).max(1) as f64,
+        temporary_space_bytes,
+        estimated_read_bytes,
     })
 }
 
@@ -372,6 +455,8 @@ mod tests {
             max_concurrent: 10,
             starvation_limit: 100,
             tombstone_reclaim_percent: 100,
+            fanout: 4,
+            level_capacities: BTreeMap::new(),
         }
     }
     #[test]

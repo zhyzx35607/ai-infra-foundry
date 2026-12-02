@@ -31,6 +31,8 @@ fn main() {
                 max_concurrent: 8,
                 starvation_limit: 80,
                 tombstone_reclaim_percent: 100,
+                fanout: 4,
+                level_capacities: Default::default(),
             };
             let mut results = Vec::new();
             for policy in [Policy::Leveled, Policy::TombstoneFirst] {
