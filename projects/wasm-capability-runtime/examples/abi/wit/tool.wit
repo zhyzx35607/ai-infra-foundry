@@ -1,5 +1,9 @@
 package example:tool;
 
 world tool {
+    import kv: interface {
+        get: func(namespace: string, key: string) -> string;
+        put: func(namespace: string, key: string, value: string);
+    }
     export run: func(input: string) -> string;
 }

@@ -112,6 +112,12 @@ pub struct DecisionRecord {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvocationResult {
+    pub output: String,
+    pub decisions: Vec<DecisionRecord>,
+}
+
 /// Stateful deny-by-default authorizer with an ordered, serializable audit log.
 pub struct HostCallAuthorizer<'a> {
     manifest: &'a CapabilityManifest,
@@ -260,17 +266,19 @@ pub enum Failure {
 #[error("{0:?}")]
 pub struct HostError(pub Failure);
 
-pub struct HostState {
+pub struct HostState<'a> {
     wasi: WasiCtx,
     table: wasmtime::component::ResourceTable,
     limits: StoreLimits,
+    authorizer: HostCallAuthorizer<'a>,
+    key_value: BTreeMap<(String, String), String>,
 }
-impl IoView for HostState {
+impl IoView for HostState<'_> {
     fn table(&mut self) -> &mut wasmtime::component::ResourceTable {
         &mut self.table
     }
 }
-impl WasiView for HostState {
+impl WasiView for HostState<'_> {
     fn ctx(&mut self) -> &mut WasiCtx {
         &mut self.wasi
     }
@@ -283,7 +291,7 @@ pub fn invoke(
     manifest: &CapabilityManifest,
     limits: &Limits,
     input: &str,
-) -> Result<String, Failure> {
+) -> Result<InvocationResult, Failure> {
     // Parse and canonicalize the request before loading an untrusted module. This
     // keeps malformed requests from consuming compilation or instantiation work.
     let input =
@@ -400,13 +408,52 @@ pub fn invoke(
             wasi,
             table: Default::default(),
             limits: store_limits,
+            authorizer: HostCallAuthorizer::new(manifest, limits),
+            key_value: BTreeMap::new(),
         },
     );
     store.limiter(|state| &mut state.limits);
     store.set_fuel(limits.fuel).map_err(runtime)?;
     store.set_epoch_deadline(1);
-    let mut linker = Linker::new(&engine);
+    let mut linker: Linker<HostState<'_>> = Linker::new(&engine);
     wasmtime_wasi::add_to_linker_sync(&mut linker).map_err(runtime)?;
+    let mut root = linker.root();
+    let mut kv = root.instance("kv").map_err(runtime)?;
+    kv.func_wrap("get", |mut store, (namespace, key): (String, String)| {
+        let call = HostCall::KeyValueGet {
+            namespace: namespace.clone(),
+            key: key.clone(),
+        };
+        let decision = store.data_mut().authorizer.authorize(call).clone();
+        if !decision.allowed {
+            return Err(anyhow::anyhow!("capability denied: {}", decision.reason));
+        }
+        let value = store
+            .data()
+            .key_value
+            .get(&(namespace, key))
+            .cloned()
+            .unwrap_or_default();
+        Ok((value,))
+    })
+    .map_err(runtime)?;
+    kv.func_wrap(
+        "put",
+        |mut store, (namespace, key, value): (String, String, String)| {
+            let call = HostCall::KeyValuePut {
+                namespace: namespace.clone(),
+                key: key.clone(),
+                value_bytes: value.len(),
+            };
+            let decision = store.data_mut().authorizer.authorize(call).clone();
+            if !decision.allowed {
+                return Err(anyhow::anyhow!("capability denied: {}", decision.reason));
+            }
+            store.data_mut().key_value.insert((namespace, key), value);
+            Ok(())
+        },
+    )
+    .map_err(runtime)?;
     let encoded = serde_json::to_string(&input).map_err(runtime)?;
     // Include instantiation and guest start functions in the same hard deadline.
     let deadline_engine = engine.clone();
@@ -435,7 +482,10 @@ pub fn invoke(
                     message: format!("component returned invalid JSON: {e}"),
                 }
             })?;
-            Ok(result.0)
+            Ok(InvocationResult {
+                output: result.0,
+                decisions: store.data().authorizer.decisions().to_vec(),
+            })
         })();
         let _ = cancel_timer.send(());
         let _ = deadline_thread.join();

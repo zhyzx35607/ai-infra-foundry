@@ -71,7 +71,10 @@ fn main() {
         .expect("clap requires component for invocation");
     let input = args.input.unwrap_or_else(|| "null".into());
     match invoke(&component, &manifest, &limits, &input) {
-        Ok(output) => println!("{output}"),
+        Ok(output) => println!(
+            "{}",
+            serde_json::json!({"result":output.output,"decisions":output.decisions})
+        ),
         Err(error) => fail(error, 1),
     }
 }
