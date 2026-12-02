@@ -1,0 +1,9 @@
+[package]
+name = "wasm-component-linker"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded static linker for component interface descriptions"
+
+[[bin]]
+name = "wasm-component-linker"
+path = "src/main.rs"

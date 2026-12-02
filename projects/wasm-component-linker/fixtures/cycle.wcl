@@ -1,0 +1,8 @@
+component alpha {
+import beta_api resource beta;
+export alpha_api resource alpha;
+}
+component beta {
+import alpha_api resource alpha;
+export beta_api resource beta;
+}

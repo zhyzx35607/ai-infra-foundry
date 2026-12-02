@@ -1,0 +1,6 @@
+component app {
+import run func(string)->(u32);
+}
+component library {
+export run func(u32)->(u32);
+}
