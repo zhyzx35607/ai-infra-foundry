@@ -1,19 +1,15 @@
 # NUMA Affinity Planner
 
-A deterministic JSON planner for assigning worker threads to CPUs and NUMA nodes. It supports `locality_first` and `balanced_load` strategies, optional preferred-node locality, hard CPU pins and allowed CPU sets, plus best-effort isolation.
+A deterministic CLI for proposing worker-to-CPU affinity from a declared machine topology. It never changes host affinity or requires privileges.
 
-## Input
+Topology input explicitly models sockets, NUMA nodes, physical cores, and sibling CPU IDs. Nodes may reserve core IDs; workers can specify positive scheduling weight, memory exposure, a preferred NUMA node, and an optional allowed CPU set. Invalid references and duplicate topology identifiers are rejected.
+
+Strategies are `compact` (prefer already-loaded nodes), `spread` (prefer less-loaded nodes), and `locality_weighted` (minimize weighted remote memory exposure before contention). Every plan reports remote memory bytes and penalty, sibling contention, reserved-core violations, total cost, and unsatisfied constraints. Reserved cores remain eligible as a last resort and are reported when used. Oversubscription is explicit in the sibling contention score.
+
+Run `cargo run --release -- [input.json]`; without a path, JSON is read from stdin. `fixture.json` demonstrates multi-socket locality and a reserved core.
+
+Example topology fragment:
 
 ```json
-{
-  "schema_version": 1,
-  "strategy": "locality_first",
-  "remote_memory_penalty": 2,
-  "topology": {"nodes": [{"id": 0, "memory_bytes": 1073741824, "cpus": [0, 1]}]},
-  "workers": [{"id": "worker-0", "weight": 4, "memory_bytes": 1048576, "preferred_node": 0}]
-}
+{"sockets":[{"id":0,"nodes":[{"id":0,"reserved_cores":[3],"cores":[{"id":0,"threads":[0,8]},{"id":3,"threads":[3,11]}]}]}]}
 ```
-
-`pinned_cpu`, `allowed_cpus`, `preferred_node`, `isolated`, and `remote_memory_penalty` are optional. CPU identifiers must occur in exactly one node, and all affinity references must name topology CPUs. Empty nodes are valid. Worker weight must be positive. Topology is limited to 256 nodes and 65,536 CPUs, and worker count to 100,000.
-
-Run `cargo run --release -- [input.json]`. With no file argument, input is read from stdin. Output JSON includes assignments, per-node loads, cross-node memory bytes and penalty, max-minus-min node load imbalance, and unsatisfied constraints. `load` in an assignment is the worker's demand contribution.
