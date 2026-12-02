@@ -248,7 +248,7 @@ pub fn inspect(
                     Some(current),
                     "multiple issuer certificates have the matching subject",
                 ));
-            } else if chain_der.len() == 1 {
+            } else {
                 findings.push(f(
                     "missing_intermediate",
                     Some(current),
@@ -326,7 +326,22 @@ pub fn inspect(
                 None
             }
         });
-        let verified_link = link.map(|j| verify_cert_signature(der, &chain_der[j]));
+        let linked_issuer = link.map(|j| chain_der[j].as_slice()).or_else(|| {
+            roots.iter().find_map(|root| {
+                parse_x509_certificate(root.as_ref())
+                    .ok()
+                    .is_some_and(|(_, issuer_cert)| cert.issuer() == issuer_cert.subject())
+                    .then_some(root.as_ref())
+            })
+        });
+        let verified_link = linked_issuer.map(|issuer| verify_cert_signature(der, issuer));
+        if verified_link == Some(false) {
+            findings.push(f(
+                "signature_invalid",
+                Some(i),
+                "certificate signature does not verify with the linked issuer key",
+            ));
+        }
         diags.push(CertificateDiagnostic {
             index: i,
             subject,
@@ -380,8 +395,24 @@ pub fn inspect(
         Err(e) => Some(e),
     };
     let trusted = path_error.is_none();
-    if trusted {
+    if trusted && !verified_path.is_empty() {
         path = verified_path;
+        for i in 0..chain_der.len() {
+            if path.contains(&i) {
+                continue;
+            }
+            if path.last().is_some_and(|current| {
+                parse_x509_certificate(&chain_der[*current])
+                    .ok()
+                    .is_some_and(|(_, c)| {
+                        parse_x509_certificate(&chain_der[i])
+                            .ok()
+                            .is_some_and(|(_, issuer)| c.issuer() == issuer.subject())
+                    })
+            }) {
+                path.push(i);
+            }
+        }
     }
     if !trusted {
         let code = match path_error.as_ref() {
@@ -418,20 +449,22 @@ pub fn inspect(
 }
 
 fn verify_cert_signature(cert: &[u8], issuer: &[u8]) -> bool {
-    let der = CertificateDer::from(cert);
-    let Ok(ee) = webpki::EndEntityCert::try_from(&der) else {
+    let issuer_der = CertificateDer::from(issuer);
+    let Ok(issuer_cert) = webpki::EndEntityCert::try_from(&issuer_der) else {
         return false;
     };
-    // The path verifier performs supported algorithm checks. This direct check
-    // covers common RSA/ECDSA signatures for link diagnostics.
-    let Ok((_, issuer_cert)) = parse_x509_certificate(issuer) else {
+    let Ok((_, parsed)) = parse_x509_certificate(cert) else {
         return false;
     };
-    let key = issuer_cert.public_key().subject_public_key.data.as_ref();
     let algs: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] =
         webpki::ALL_VERIFICATION_ALGS;
     algs.iter().any(|a| {
-        ee.verify_signature(*a, key, &issuer_cert.signature_value.data)
+        issuer_cert
+            .verify_signature(
+                *a,
+                parsed.tbs_certificate.as_ref(),
+                parsed.signature_value.data.as_ref(),
+            )
             .is_ok()
     })
 }
