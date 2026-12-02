@@ -1,0 +1,1 @@
+{"entry":["main"],"objects":[{"name":"main.o","defines":[{"name":"main","binding":"strong"}],"references":["a"]}],"archives":[{"name":"liba.a","members":[{"name":"a.o","defines":[{"name":"a","binding":"strong"}],"references":["b"]}]},{"name":"libb.a","members":[{"name":"b.o","defines":[{"name":"b","binding":"strong"}],"references":[]}]}]}

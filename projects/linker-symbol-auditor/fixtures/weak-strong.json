@@ -1,0 +1,1 @@
+{"entry":[],"objects":[{"name":"weak.o","defines":[{"name":"api","binding":"weak"}],"references":[]},{"name":"strong.o","defines":[{"name":"api","binding":"strong","visibility":"hidden"}],"references":[]}]}
