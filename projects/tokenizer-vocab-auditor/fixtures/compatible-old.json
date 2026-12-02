@@ -1,0 +1,1 @@
+{"format_version":1,"tokens":[{"token":"a","id":0},{"token":"ab","id":1},{"token":"<unk>","id":2}],"merges":[{"left":"a","right":"b","rank":0}],"normalization":{"unicode_form":"NFC","lowercase":false,"strip_accents":false},"special_tokens":{"unk":{"token":"<unk>","id":2}}}

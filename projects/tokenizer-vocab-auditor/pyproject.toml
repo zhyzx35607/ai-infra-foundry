@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenizer-vocab-auditor"
+version = "0.1.0"
+description = "Offline semantic compatibility auditor for tokenizer vocabularies"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+tokenizer-vocab-auditor = "tokenizer_vocab_auditor.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
