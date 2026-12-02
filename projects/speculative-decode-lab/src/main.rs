@@ -165,6 +165,14 @@ fn workload_result(workload: &Workload, strategy: &Strategy, seed: u64) -> Resul
             request.arrival_ms.is_finite() && request.arrival_ms >= 0.0,
             "arrival_ms must be finite and non-negative"
         );
+        ensure!(
+            !request.acceptance.is_empty()
+                && request
+                    .acceptance
+                    .iter()
+                    .all(|p| p.is_finite() && (0.0..=1.0).contains(p)),
+            "request acceptance probabilities must be finite values in [0, 1]"
+        );
         let config = Config {
             draft_length: strategy.draft_length,
             acceptance_probability: 0.0,
@@ -190,8 +198,13 @@ fn workload_result(workload: &Workload, strategy: &Strategy, seed: u64) -> Resul
             latency_ms: completion_ms - request.arrival_ms,
         });
     }
-    requests.sort_by(|left, right| left.completion_ms.total_cmp(&right.completion_ms));
-    let latencies: Vec<f64> = requests.iter().map(|result| result.latency_ms).collect();
+    requests.sort_by(|left, right| {
+        left.completion_ms
+            .total_cmp(&right.completion_ms)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut latencies: Vec<f64> = requests.iter().map(|result| result.latency_ms).collect();
+    latencies.sort_by(f64::total_cmp);
     let output_tokens = requests
         .iter()
         .map(|result| result.metrics.emitted_tokens)
@@ -208,7 +221,14 @@ fn workload_result(workload: &Workload, strategy: &Strategy, seed: u64) -> Resul
         .iter()
         .map(|result| result.metrics.verifier_calls)
         .sum();
-    let makespan = requests.last().map_or(0.0, |result| result.completion_ms);
+    let start_ms = workload
+        .requests
+        .iter()
+        .map(|request| request.arrival_ms)
+        .fold(f64::INFINITY, f64::min);
+    let makespan = requests
+        .last()
+        .map_or(0.0, |result| result.completion_ms - start_ms);
     Ok(WorkloadResult {
         strategy: strategy.name.clone(),
         requests: requests.len(),

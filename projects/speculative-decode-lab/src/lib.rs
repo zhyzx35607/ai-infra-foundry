@@ -35,6 +35,11 @@ pub struct TraceStep {
 pub struct Metrics {
     pub emitted_tokens: usize,
     pub accepted_prefixes: usize,
+    /// Number of verification rounds that accepted at least one draft token.
+    pub accepted_rounds: usize,
+    /// Histogram indexed by accepted draft-prefix length. Index zero includes
+    /// fully rejected batches.
+    pub acceptance_depth: Vec<usize>,
     pub correction_tokens: usize,
     pub proposed_draft_tokens: usize,
     pub wasted_draft_tokens: usize,
@@ -114,6 +119,8 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
     let mut rng = Rng(config.seed);
     let mut emitted = 0usize;
     let mut accepted_prefixes = 0usize;
+    let mut accepted_rounds = 0usize;
+    let mut acceptance_depth = vec![0usize; config.draft_length + 1];
     let mut corrections = 0usize;
     let mut target_work = 0usize;
     let mut proposed_total = 0usize;
@@ -136,9 +143,18 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
             }
         }
         let correction_tokens = usize::from(accepted < proposed);
+        if accepted > 0 {
+            accepted_rounds += 1;
+        }
+        acceptance_depth[accepted] += 1;
         let round_emitted = (accepted + correction_tokens).min(config.max_tokens - emitted);
         let round_target_work = proposed + correction_tokens;
-        let round_latency = proposed as f64 * config.draft_token_ms
+        let draft_work = if config.draft_length == 1 {
+            0
+        } else {
+            proposed
+        };
+        let round_latency = draft_work as f64 * config.draft_token_ms
             + config.verifier_batch_ms
             + round_target_work as f64 * config.verifier_token_ms;
         emitted += round_emitted;
@@ -165,6 +181,8 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
     Ok(Metrics {
         emitted_tokens: emitted,
         accepted_prefixes,
+        accepted_rounds,
+        acceptance_depth,
         correction_tokens: corrections,
         proposed_draft_tokens: proposed_total,
         wasted_draft_tokens: wasted,
@@ -227,5 +245,17 @@ mod tests {
         let rejected = simulate(&cfg, &AcceptanceTrace::constant(0.0)).unwrap();
         assert_eq!(rejected.accepted_prefixes, 0);
         assert_eq!(rejected.correction_tokens, 6);
+        assert_eq!(rejected.acceptance_depth[0], rejected.verifier_calls);
+        assert_eq!(
+            full.acceptance_depth.iter().sum::<usize>(),
+            full.verifier_calls
+        );
+        assert_eq!(full.accepted_rounds, full.verifier_calls);
+    }
+
+    #[test]
+    fn invalid_acceptance_values_are_rejected() {
+        let error = simulate(&config(), &AcceptanceTrace::constant(f64::NAN)).unwrap_err();
+        assert!(error.to_string().contains("finite and in [0, 1]"));
     }
 }
