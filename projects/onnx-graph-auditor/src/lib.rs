@@ -1,7 +1,8 @@
+use memmap2::MmapOptions;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -64,7 +65,6 @@ struct Tensor {
     dims: Vec<i64>,
     data_type: i64,
     external: Vec<String>,
-    raw_bytes: usize,
 }
 #[derive(Default)]
 struct ValueInfo {
@@ -192,7 +192,7 @@ fn parse_tensor(b: &[u8], lim: &Limits) -> Result<Tensor, String> {
                 if end > w.bytes.len() {
                     return Err("truncated tensor payload".into());
                 }
-                t.raw_bytes = n;
+                // Advance over raw_data without touching or allocating its bytes.
                 w.pos = end;
             }
             13 => {
@@ -316,9 +316,14 @@ fn parse_graph(b: &[u8], lim: &Limits, depth: usize) -> Result<Graph, String> {
             1 => g
                 .nodes
                 .push(parse_node(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
-            5 => g
-                .initializers
-                .push(parse_tensor(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            5 => {
+                let tensor_field_limit = lim
+                    .tensor_bytes
+                    .saturating_add(lim.tensor_metadata_bytes as u64)
+                    .min(usize::MAX as u64) as usize;
+                g.initializers
+                    .push(parse_tensor(w.bytes(tensor_field_limit)?, lim)?);
+            }
             11 => g
                 .inputs
                 .push(parse_value(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
@@ -456,13 +461,6 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
                     "initializer element count overflows",
                 ))
             }
-        }
-        if t.raw_bytes > limits.tensor_metadata_bytes {
-            diags.push(diag(
-                "E_TENSOR_LIMIT",
-                &path,
-                "tensor metadata limit exceeded",
-            ))
         }
         for loc in &t.external {
             summary.external_data.push(format!("{}:{}", t.name, loc));
@@ -826,19 +824,19 @@ pub fn audit_file(path: impl AsRef<Path>, limits: &Limits) -> io::Result<Report>
             diagnostics: vec![diag("E_FILE_LIMIT", "model", "file size limit exceeded")],
         });
     }
-    let capacity = usize::try_from(size).map_err(|_| {
+    let len = usize::try_from(size).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "model size does not fit memory address space",
         )
     })?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-    f.take(limits.file_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok(audit_bytes(&bytes, limits))
+    if len == 0 {
+        return Ok(audit_bytes(&[], limits));
+    }
+    // The explicit file-size check bounds the mapping. The parser advances over
+    // TensorProto.raw_data by offsets and never reads those mapped pages.
+    let mapping = unsafe { MmapOptions::new().len(len).map(&f)? };
+    Ok(audit_bytes(&mapping, limits))
 }
 
 #[cfg(test)]
@@ -933,7 +931,44 @@ mod tests {
             tensor_metadata_bytes: 1,
             ..Limits::default()
         };
-        assert_eq!(parse_tensor(&tensor, &limits).unwrap().raw_bytes, 4);
+        assert!(parse_tensor(&tensor, &limits).is_ok());
+    }
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        while value >= 128 {
+            out.push((value as u8) | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn length_field(number: u8, payload: &[u8], out: &mut Vec<u8>) {
+        varint(((number as u64) << 3) | 2, out);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    #[test]
+    fn audits_file_with_large_raw_tensor_payload() {
+        let mut tensor = Vec::new();
+        length_field(8, b"weights", &mut tensor);
+        // A 32 MiB raw_data field exceeds the parser's ordinary metadata cap.
+        varint((9 << 3 | 2) as u64, &mut tensor);
+        varint(32 * 1024 * 1024, &mut tensor);
+        tensor.resize(tensor.len() + 32 * 1024 * 1024, 0);
+        let mut graph = Vec::new();
+        length_field(5, &tensor, &mut graph);
+        let mut model = Vec::new();
+        length_field(7, &graph, &mut model);
+        let path =
+            std::env::temp_dir().join(format!("onnx-large-payload-{}.onnx", std::process::id()));
+        std::fs::write(&path, model).unwrap();
+        let limits = Limits {
+            tensor_bytes: 32 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let report = audit_file(&path, &limits).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(!report.diagnostics.iter().any(|d| d.code == "E_PROTOBUF"));
+        assert!(!report.diagnostics.iter().any(|d| d.code == "E_NAME_EMPTY"));
+        assert_eq!(report.summary.parameters, 1);
     }
     #[test]
     fn propagates_identity_and_broadcast_shapes() {
