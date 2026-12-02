@@ -2,6 +2,24 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const FORMAT_VERSION: u32 = 1;
+const MAX_SERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LAYERS: usize = 64;
+const MAX_BITS_PER_LAYER: usize = 512 * 1024 * 1024;
+
+/// Optimal Bloom-filter dimensions rounded up to whole bits and probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerSizing { pub bit_count: usize, pub probes: u32, pub bytes: usize }
+
+pub fn plan_layer(capacity: usize, false_positive_rate: f64) -> Result<LayerSizing, Error> {
+    if capacity == 0 || !false_positive_rate.is_finite() || !(0.0..1.0).contains(&false_positive_rate) {
+        return Err(Error::InvalidConfig("capacity must be positive and false-positive rate between zero and one"));
+    }
+    let bits = -(capacity as f64) * false_positive_rate.ln() / std::f64::consts::LN_2.powi(2);
+    if !bits.is_finite() || bits.ceil() > MAX_BITS_PER_LAYER as f64 { return Err(Error::CapacityOverflow); }
+    let bit_count = (bits.ceil() as usize).max(8);
+    let probes = ((bit_count as f64 / capacity as f64 * std::f64::consts::LN_2).round() as u32).clamp(1, 64);
+    Ok(LayerSizing { bit_count, probes, bytes: bit_count.checked_add(7).ok_or(Error::CapacityOverflow)? / 8 })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Config {
@@ -147,6 +165,19 @@ impl ScalableBloomFilter {
     }
     pub fn estimated_memory_bytes(&self) -> usize { self.layers.iter().map(|layer| layer.bits.len()).sum() }
 
+    pub fn save(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        let payload = serde_json::to_vec(self).map_err(|_| Error::InvalidData("serialization failed"))?;
+        if payload.len() > MAX_SERIALIZED_BYTES { return Err(Error::InvalidData("serialized filter exceeds size limit")); }
+        let checksum = checksum(&payload);
+        let mut result = Vec::with_capacity(payload.len() + 16);
+        result.extend_from_slice(b"SBF1");
+        result.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        result.extend_from_slice(&checksum.to_le_bytes());
+        result.extend_from_slice(&payload);
+        Ok(result)
+    }
+
     pub fn merge(&mut self, other: &Self) -> Result<(), Error> {
         if self.config != other.config { return Err(Error::Incompatible); }
         let mut merged = self.clone();
@@ -168,19 +199,25 @@ impl ScalableBloomFilter {
         Ok(())
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> { serde_json::to_vec(self) }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let filter: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidData("invalid serialized filter"))?;
+        if bytes.len() < 20 || bytes.len() > MAX_SERIALIZED_BYTES + 20 || &bytes[..4] != b"SBF1" {
+            return Err(Error::InvalidData("invalid serialized filter header or size"));
+        }
+        let length = u64::from_le_bytes(bytes[4..12].try_into().unwrap()) as usize;
+        let expected = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+        if length != bytes.len() - 20 || checksum(&bytes[20..]) != expected { return Err(Error::InvalidData("serialized filter length or checksum mismatch")); }
+        let filter: Self = serde_json::from_slice(&bytes[20..]).map_err(|_| Error::InvalidData("invalid serialized filter"))?;
         filter.validate()?;
         Ok(filter)
     }
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != FORMAT_VERSION { return Err(Error::InvalidData("unsupported filter version")); }
         self.config.validate().map_err(|_| Error::InvalidData("invalid serialized configuration"))?;
-        if self.layers.is_empty() { return Err(Error::InvalidData("filter must contain at least one layer")); }
+        if self.layers.is_empty() || self.layers.len() > MAX_LAYERS { return Err(Error::InvalidData("invalid layer count")); }
         let mut expected_capacity = self.config.initial_capacity;
         for layer in &self.layers {
             if layer.capacity != expected_capacity || layer.inserted > layer.capacity || layer.bit_count == 0 || layer.probes == 0
+                || layer.bit_count > MAX_BITS_PER_LAYER || layer.probes > 64
                 || layer.bits.len() != layer.bit_count.saturating_add(7) / 8 {
                 return Err(Error::InvalidData("invalid serialized layer"));
             }
@@ -188,6 +225,11 @@ impl ScalableBloomFilter {
         }
         Ok(())
     }
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    // FNV-1a detects accidental corruption; it is not an authentication mechanism.
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3))
 }
 
 #[cfg(test)]
@@ -200,7 +242,7 @@ mod tests {
         let mut right = ScalableBloomFilter::new(config()).unwrap();
         for i in 0..80 { left.insert(format!("left-{i}").as_bytes()).unwrap(); }
         for i in 0..1 { right.insert(format!("right-{i}").as_bytes()).unwrap(); }
-        let loaded = ScalableBloomFilter::from_bytes(&left.to_bytes().unwrap()).unwrap();
+        let loaded = ScalableBloomFilter::from_bytes(&left.save().unwrap()).unwrap();
         for i in 0..80 { assert!(loaded.contains(format!("left-{i}").as_bytes())); }
         let mut merge_left = ScalableBloomFilter::new(config()).unwrap();
         let mut merge_right = ScalableBloomFilter::new(config()).unwrap();
@@ -230,5 +272,26 @@ mod tests {
         let before = left.clone();
         assert_eq!(left.merge(&right), Err(Error::Incompatible));
         assert_eq!(left, before);
+    }
+
+    #[test]
+    fn planner_matches_standard_case_and_envelope_detects_corruption() {
+        let sizing = plan_layer(1000, 0.01).unwrap();
+        assert_eq!(sizing.bit_count, 9_586);
+        assert_eq!(sizing.probes, 7);
+        assert_eq!(sizing.bytes, 1_199);
+        let filter = ScalableBloomFilter::new(config()).unwrap();
+        let mut bytes = filter.save().unwrap();
+        bytes[20] ^= 1;
+        assert!(ScalableBloomFilter::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn seeded_empirical_rate_stays_within_documented_tolerance() {
+        let mut filter = ScalableBloomFilter::new(Config { initial_capacity: 10_000, false_positive_rate: 0.01, growth_factor: 2, tightening_ratio: 0.5, seed: 7 }).unwrap();
+        for i in 0..10_000 { filter.insert(format!("member-{i}").as_bytes()).unwrap(); }
+        let false_positives = (0..50_000).filter(|i| filter.contains(format!("absent-{i}").as_bytes())).count();
+        let rate = false_positives as f64 / 50_000.0;
+        assert!(rate <= 0.015, "rate {rate} exceeded 1% target + 0.5% tolerance");
     }
 }

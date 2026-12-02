@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use scalable_bloom_filter::{Config, ScalableBloomFilter};
+use scalable_bloom_filter::{plan_layer, Config, ScalableBloomFilter};
 use std::fs;
 use std::time::Instant;
 
@@ -8,6 +8,10 @@ use std::time::Instant;
 struct Cli { #[command(subcommand)] command: Command }
 #[derive(Subcommand)]
 enum Command {
+    Size { #[arg(long)] capacity: usize, #[arg(long)] fpp: f64 },
+    Insert { #[arg(long)] file: String, #[arg(required = true)] keys: Vec<String> },
+    Contains { #[arg(long)] file: String, #[arg(required = true)] keys: Vec<String> },
+    New { #[arg(long)] file: String, #[arg(long)] capacity: usize, #[arg(long)] fpp: f64, #[arg(long, default_value_t = 2)] growth: usize, #[arg(long, default_value_t = 0.5)] tightening: f64, #[arg(long, default_value_t = 317)] seed: u64 },
     Bench { #[arg(long, default_value_t = 100_000)] items: usize, #[arg(long, default_value_t = 100_000)] queries: usize,
         #[arg(long, default_value_t = 0.01)] fpp: f64, #[arg(long, default_value_t = 20_000)] capacity: usize,
         #[arg(long, default_value_t = 0.2)] overlap: f64, #[arg(long, default_value_t = 317)] seed: u64 },
@@ -15,6 +19,23 @@ enum Command {
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
+        Command::Size { capacity, fpp } => {
+            let sizing = plan_layer(capacity, fpp)?;
+            println!("bits={} hashes={} bytes={} kibibytes={:.3}", sizing.bit_count, sizing.probes, sizing.bytes, sizing.bytes as f64 / 1024.0);
+        }
+        Command::New { file, capacity, fpp, growth, tightening, seed } => {
+            let filter = ScalableBloomFilter::new(Config { initial_capacity: capacity, false_positive_rate: fpp, growth_factor: growth, tightening_ratio: tightening, seed })?;
+            fs::write(file, filter.save()?)?;
+        }
+        Command::Insert { file, keys } => {
+            let mut filter = ScalableBloomFilter::from_bytes(&fs::read(&file)?)?;
+            for key in keys { filter.insert(key.as_bytes())?; }
+            fs::write(file, filter.save()?)?;
+        }
+        Command::Contains { file, keys } => {
+            let filter = ScalableBloomFilter::from_bytes(&fs::read(file)?)?;
+            for key in keys { println!("{}\t{}", key, filter.contains(key.as_bytes())); }
+        }
         Command::Bench { items, queries, fpp, capacity, overlap, seed } => {
             if queries == 0 || capacity == 0 || !overlap.is_finite() || !(0.0..=1.0).contains(&overlap) { return Err("queries and capacity must be positive and overlap between zero and one".into()); }
             let config = Config { initial_capacity: capacity, false_positive_rate: fpp, growth_factor: 2, tightening_ratio: 0.5, seed };
