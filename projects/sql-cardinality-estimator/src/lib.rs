@@ -1,19 +1,19 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
     pub tables: BTreeMap<String, TableStats>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableStats {
     pub rows: f64,
     #[serde(default)]
     pub columns: BTreeMap<String, ColumnStats>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnStats {
     pub distinct: f64,
@@ -22,7 +22,7 @@ pub struct ColumnStats {
     #[serde(default)]
     pub histogram: Vec<Bucket>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
     pub upper: f64,
@@ -59,6 +59,27 @@ pub struct Estimate {
     pub assumptions: Vec<String>,
     pub diagnostics: Vec<String>,
     pub intermediate: BTreeMap<String, f64>,
+}
+
+/// Build a deterministic equi-depth histogram with at most `max_bins` buckets.
+/// Sorting uses `total_cmp`; duplicate values stay in one bucket, so bins may be
+/// fewer than requested. Cumulative fractions describe non-null input values.
+pub fn build_histogram(values: &[f64], max_bins: usize) -> Result<Vec<Bucket>, String> {
+    if max_bins == 0 { return Err("max_bins must be positive".into()); }
+    if values.iter().any(|v| !v.is_finite()) { return Err("histogram values must be finite".into()); }
+    if values.is_empty() { return Ok(Vec::new()); }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let target = (((out.len() + 1) * sorted.len()).div_ceil(max_bins)).min(sorted.len());
+        let mut end = target.max(i + 1);
+        while end < sorted.len() && sorted[end] == sorted[end - 1] { end += 1; }
+        out.push(Bucket { upper: sorted[end - 1], cumulative_fraction: end as f64 / sorted.len() as f64 });
+        i = end;
+    }
+    Ok(out)
 }
 
 pub fn parse(sql: &str) -> Result<Query, String> {
@@ -503,6 +524,17 @@ mod tests {
         let q = parse("select * from users u where u.missing = 2").unwrap();
         let e = estimate(&q, &cat()).unwrap();
         assert!(e.confidence < 1.0 && !e.diagnostics.is_empty());
+    }
+    #[test]
+    fn deterministic_bounded_histograms_and_uniform_skew_estimates() {
+        let uniform: Vec<f64> = (0..100).map(|x| x as f64).collect();
+        let h = build_histogram(&uniform, 10).unwrap();
+        assert!(h.len() <= 10);
+        assert_eq!(h, build_histogram(&uniform, 10).unwrap());
+        assert!((h.last().unwrap().cumulative_fraction - 1.0).abs() < 1e-12);
+        let skew = vec![1.0; 90].into_iter().chain(10..20).map(|x| x as f64).collect::<Vec<_>>();
+        assert!(build_histogram(&skew, 5).unwrap().len() <= 5);
+        assert!(build_histogram(&uniform, 0).is_err());
     }
     #[test]
     fn null_filter_uses_fraction() {

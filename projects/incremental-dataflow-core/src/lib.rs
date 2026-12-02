@@ -258,31 +258,33 @@ impl Engine {
                 )));
             };
             let source_rows = staged.sources.get_mut(&update.source).unwrap();
-            let mut deltas = Vec::new();
+            let mut requested = Vec::new();
             for change in update.changes {
                 if change.weight == 0 {
                     return Err(EngineError::Invalid("zero weight".into()));
                 }
                 let identity = identity(&change.row, key)?;
-                let old = source_rows.get(&identity).map_or(0, |(_, count)| *count);
-                let next = old
-                    .checked_add(change.weight)
-                    .ok_or_else(|| EngineError::Overflow("source multiplicity".into()))?;
-                if next < 0 {
-                    return Err(EngineError::Invalid("source multiplicity underflow".into()));
-                }
-                if next == 0 {
-                    source_rows.remove(&identity);
-                } else {
-                    source_rows.insert(identity.clone(), (change.row.clone(), next));
-                }
-                deltas.push(Diff {
+                requested.push(Diff {
                     key: identity,
                     value: change.row,
                     weight: change.weight,
                 });
             }
-            let deltas = consolidate(deltas)?;
+            let deltas = consolidate(requested)?;
+            for delta in &deltas {
+                let old = source_rows.get(&delta.key).map_or(0, |(_, count)| *count);
+                let next = old
+                    .checked_add(delta.weight)
+                    .ok_or_else(|| EngineError::Overflow("source multiplicity".into()))?;
+                if next < 0 {
+                    return Err(EngineError::Invalid("source multiplicity underflow".into()));
+                }
+                if next == 0 {
+                    source_rows.remove(&delta.key);
+                } else {
+                    source_rows.insert(delta.key.clone(), (delta.value.clone(), next));
+                }
+            }
             source_deltas.push((update.source.clone(), deltas.clone()));
             all.entry(update.source).or_default().extend(deltas);
         }
@@ -326,7 +328,9 @@ impl Engine {
                 Operator::Source { .. } => unreachable!(),
             };
             let delta = consolidate(delta)?;
-            apply_arrangement(staged.arrangements.entry(name.clone()).or_default(), &delta)?;
+            let mut next_arrangement = staged.arrangements[&name].clone();
+            apply_arrangement(&mut next_arrangement, &delta)?;
+            staged.arrangements.insert(name.clone(), next_arrangement);
             all.insert(name, delta);
         }
         let emitted = all.values().try_fold(0usize, |sum, d| {
@@ -340,9 +344,13 @@ impl Engine {
             )));
         }
         for (source, deltas) in source_deltas {
-            apply_arrangement(staged.arrangements.get_mut(&source).unwrap(), &deltas)?;
+            let mut next_arrangement = staged.arrangements[&source].clone();
+            apply_arrangement(&mut next_arrangement, &deltas)?;
+            staged.arrangements.insert(source, next_arrangement);
         }
-        staged.step = staged.step.checked_add(1)
+        staged.step = staged
+            .step
+            .checked_add(1)
             .ok_or_else(|| EngineError::Overflow("step counter".into()))?;
         let views = staged
             .arrangements
@@ -396,9 +404,10 @@ impl Engine {
             Operator::Source { .. } => self.sources[name]
                 .values()
                 .flat_map(|(row, n)| {
-                    usize::try_from(*n).ok().into_iter().flat_map(move |count| {
-                        std::iter::repeat_n(row.clone(), count)
-                    })
+                    usize::try_from(*n)
+                        .ok()
+                        .into_iter()
+                        .flat_map(move |count| std::iter::repeat_n(row.clone(), count))
                 })
                 .collect(),
             Operator::Map {
@@ -430,7 +439,9 @@ impl Engine {
                     let key = project(&row, by);
                     let id = serde_json::to_string(&key).unwrap();
                     let entry = counts.entry(id).or_insert((key, 0));
-                    entry.1 = entry.1.checked_add(1)
+                    entry.1 = entry
+                        .1
+                        .checked_add(1)
                         .ok_or_else(|| EngineError::Overflow("reference group count".into()))?;
                 }
                 counts
