@@ -1,0 +1,4 @@
+{"version":1,"shape":[128,128],"dtype":"f32","layout":{"kind":"row_major"},"operation":{"kind":"estimate","tile_shape":[16,32],"origin":[0,0],"memory_transaction_bytes":32,"cache_line_bytes":64}}
+{"version":1,"shape":[1024,256],"dtype":"f16","layout":{"kind":"row_major"},"operation":{"kind":"estimate","tile_shape":[1,256],"origin":[17,0],"memory_transaction_bytes":32,"cache_line_bytes":128}}
+{"version":1,"shape":[8,64,64],"dtype":"f32","layout":{"kind":"strided","strides":[4096,1,64]},"operation":{"kind":"estimate","tile_shape":[1,16,16],"origin":[3,0,0],"memory_transaction_bytes":32,"cache_line_bytes":128,"copy_if_non_contiguous":true}}
+{"version":1,"shape":[32,128,256],"dtype":"bf16","layout":{"kind":"row_major"},"operation":{"kind":"estimate","tile_shape":[4,16,32],"origin":[2,8,32],"memory_transaction_bytes":64,"cache_line_bytes":128}}

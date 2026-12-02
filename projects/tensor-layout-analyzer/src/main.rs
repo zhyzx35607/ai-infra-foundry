@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead};
-use tensor_layout_analyzer::{DType, MemoryFormat, Prediction, TensorLayout};
+use tensor_layout_analyzer::{AccessPattern, DType, MemoryFormat, Prediction, TensorLayout};
 
 fn number(value: &Value, field: &str) -> Result<u64, String> {
     value
@@ -131,6 +131,28 @@ fn process(req: Value) -> Value {
                     .broadcast_batch(number(op, "count")?)
                     .map_err(|e| format!("operation_error:{e}"))?,
             ),
+            "estimate" => {
+                let origin = op
+                    .get("origin")
+                    .map(|_| numbers(op, "origin"))
+                    .transpose()?
+                    .unwrap_or_else(|| vec![0; layout.rank()]);
+                let pattern = AccessPattern {
+                    tile_shape: numbers(op, "tile_shape")?,
+                    memory_transaction_bytes: number(op, "memory_transaction_bytes")?,
+                    cache_line_bytes: number(op, "cache_line_bytes")?,
+                    copy_if_non_contiguous: op
+                        .get("copy_if_non_contiguous")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                };
+                serde_json::to_value(
+                    layout
+                        .estimate_access(&origin, &pattern)
+                        .map_err(|e| format!("operation_error:{e}"))?,
+                )
+                .map_err(|e| e.to_string())?
+            }
             _ => return Err("unsupported_operation".into()),
         };
         Ok(out)

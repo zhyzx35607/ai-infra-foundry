@@ -38,13 +38,27 @@ pub enum MemoryFormat {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LayoutError {
-    RankMismatch { shape: usize, strides: usize },
-    NegativeDimension { axis: usize },
+    RankMismatch {
+        shape: usize,
+        strides: usize,
+    },
+    NegativeDimension {
+        axis: usize,
+    },
     Overflow(&'static str),
     InvalidPermutation,
-    InvalidSlice { axis: usize },
-    ElementCountMismatch { source: u64, target: u64 },
+    InvalidSlice {
+        axis: usize,
+    },
+    ElementCountMismatch {
+        source: u64,
+        target: u64,
+    },
     UnsupportedInferredDimension,
+    InvalidStorageBounds {
+        required_elements: u64,
+        storage_elements: u64,
+    },
 }
 
 impl fmt::Display for LayoutError {
@@ -54,7 +68,7 @@ impl fmt::Display for LayoutError {
 }
 impl std::error::Error for LayoutError {}
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TensorLayout {
     pub shape: Vec<u64>,
@@ -65,7 +79,7 @@ pub struct TensorLayout {
     pub format: MemoryFormat,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Prediction {
     pub requires_copy: bool,
@@ -106,7 +120,27 @@ impl TensorLayout {
             format,
         };
         out.byte_size()?;
+        out.storage_bytes()?;
         Ok(out)
+    }
+    /// Construct a view after checking its maximum addressed element against backing storage.
+    pub fn view(
+        shape: Vec<u64>,
+        strides: Vec<u64>,
+        storage_offset_elements: u64,
+        storage_elements: u64,
+        dtype: DType,
+    ) -> Result<Self, LayoutError> {
+        let mut layout = Self::new(shape, strides, dtype, MemoryFormat::Explicit)?;
+        layout.storage_offset_elements = storage_offset_elements;
+        let required_elements = layout.required_storage_elements()?;
+        if required_elements > storage_elements {
+            return Err(LayoutError::InvalidStorageBounds {
+                required_elements,
+                storage_elements,
+            });
+        }
+        Ok(layout)
     }
     pub fn rank(&self) -> usize {
         self.shape.len()
@@ -122,8 +156,14 @@ impl TensorLayout {
     }
     /// Minimum storage extent in bytes required to address this tensor.
     pub fn storage_bytes(&self) -> Result<u64, LayoutError> {
+        self.required_storage_elements()?
+            .checked_mul(self.dtype.size_bytes())
+            .ok_or(LayoutError::Overflow("storage bytes"))
+    }
+    /// Exclusive upper bound of the addressed element range in the backing allocation.
+    pub fn required_storage_elements(&self) -> Result<u64, LayoutError> {
         if self.numel()? == 0 {
-            return Ok(0);
+            return Ok(self.storage_offset_elements);
         }
         let mut max = 0u64;
         for (&dim, &stride) in self.shape.iter().zip(&self.strides) {
@@ -137,8 +177,61 @@ impl TensorLayout {
         }
         max.checked_add(self.storage_offset_elements)
             .and_then(|n| n.checked_add(1))
-            .and_then(|n| n.checked_mul(self.dtype.size_bytes()))
-            .ok_or(LayoutError::Overflow("storage bytes"))
+            .ok_or(LayoutError::Overflow("storage extent"))
+    }
+    pub fn is_non_overlapping(&self) -> Result<bool, LayoutError> {
+        let numel = self.numel()?;
+        if numel <= 1 {
+            return Ok(true);
+        }
+        if numel <= 1_000_000 {
+            let mut addresses = std::collections::HashSet::with_capacity(numel as usize);
+            let mut index = vec![0u64; self.rank()];
+            for _ in 0..numel {
+                let mut address = self.storage_offset_elements;
+                for axis in 0..self.rank() {
+                    address = address
+                        .checked_add(
+                            index[axis]
+                                .checked_mul(self.strides[axis])
+                                .ok_or(LayoutError::Overflow("address"))?,
+                        )
+                        .ok_or(LayoutError::Overflow("address"))?;
+                }
+                if !addresses.insert(address) {
+                    return Ok(false);
+                }
+                for axis in (0..index.len()).rev() {
+                    index[axis] += 1;
+                    if index[axis] < self.shape[axis] {
+                        break;
+                    }
+                    index[axis] = 0;
+                }
+            }
+            return Ok(true);
+        }
+        let mut axes: Vec<(u64, u64)> = self
+            .shape
+            .iter()
+            .copied()
+            .zip(self.strides.iter().copied())
+            .filter(|(d, _)| *d > 1)
+            .collect();
+        axes.sort_by_key(|(_, stride)| *stride);
+        let mut covered = 1u64;
+        for (dim, stride) in axes {
+            if stride < covered {
+                return Ok(false);
+            }
+            covered = stride
+                .checked_mul(dim)
+                .ok_or(LayoutError::Overflow("overlap extent"))?;
+        }
+        Ok(true)
+    }
+    pub fn is_contiguous_any(&self) -> bool {
+        self.is_contiguous(MemoryFormat::RowMajor) || self.is_contiguous(MemoryFormat::ColumnMajor)
     }
     pub fn is_contiguous(&self, format: MemoryFormat) -> bool {
         if format == MemoryFormat::Explicit {
@@ -227,7 +320,6 @@ impl TensorLayout {
             .ok_or(LayoutError::Overflow("slice offset"))?;
         let mut layout = Self::new(shape, strides, self.dtype, MemoryFormat::Explicit)?;
         layout.storage_offset_elements = offset;
-        layout.storage_bytes()?;
         Ok(Prediction {
             requires_copy: false,
             reason: if step == 1 {
@@ -277,6 +369,103 @@ pub fn checked_numel(shape: &[u64]) -> Result<u64, LayoutError> {
         n.checked_mul(d)
             .ok_or(LayoutError::Overflow("element count"))
     })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AccessPattern {
+    pub tile_shape: Vec<u64>,
+    pub memory_transaction_bytes: u64,
+    pub cache_line_bytes: u64,
+    pub copy_if_non_contiguous: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AccessEstimate {
+    pub logical_elements: u64,
+    pub unique_transactions: u64,
+    pub transaction_bytes: u64,
+    pub cache_lines: u64,
+    pub cache_line_utilization: f64,
+    pub requires_copy: bool,
+    pub temporary_copy_bytes: u64,
+}
+
+impl TensorLayout {
+    /// Estimate a rectangular tile's unique memory transactions by enumerating its addresses.
+    pub fn estimate_access(
+        &self,
+        origin: &[u64],
+        pattern: &AccessPattern,
+    ) -> Result<AccessEstimate, LayoutError> {
+        if origin.len() != self.rank()
+            || pattern.tile_shape.len() != self.rank()
+            || pattern.memory_transaction_bytes == 0
+            || pattern.cache_line_bytes == 0
+        {
+            return Err(LayoutError::InvalidPermutation);
+        }
+        let count = checked_numel(&pattern.tile_shape)?;
+        let mut transactions = std::collections::BTreeSet::new();
+        let mut lines = std::collections::BTreeSet::new();
+        if count > 0 {
+            let mut index = vec![0u64; self.rank()];
+            for _ in 0..count {
+                let mut element = self.storage_offset_elements;
+                for axis in 0..self.rank() {
+                    let coordinate = origin[axis]
+                        .checked_add(index[axis])
+                        .ok_or(LayoutError::Overflow("tile coordinate"))?;
+                    if coordinate >= self.shape[axis] {
+                        return Err(LayoutError::InvalidSlice { axis });
+                    }
+                    element = element
+                        .checked_add(
+                            coordinate
+                                .checked_mul(self.strides[axis])
+                                .ok_or(LayoutError::Overflow("address"))?,
+                        )
+                        .ok_or(LayoutError::Overflow("address"))?;
+                }
+                let byte = element
+                    .checked_mul(self.dtype.size_bytes())
+                    .ok_or(LayoutError::Overflow("byte address"))?;
+                transactions.insert(byte / pattern.memory_transaction_bytes);
+                lines.insert(byte / pattern.cache_line_bytes);
+                for axis in (0..index.len()).rev() {
+                    index[axis] += 1;
+                    if index[axis] < pattern.tile_shape[axis] {
+                        break;
+                    }
+                    index[axis] = 0;
+                }
+            }
+        }
+        let transaction_bytes = (transactions.len() as u64)
+            .checked_mul(pattern.memory_transaction_bytes)
+            .ok_or(LayoutError::Overflow("transactions"))?;
+        let cache_bytes = (lines.len() as u64)
+            .checked_mul(pattern.cache_line_bytes)
+            .ok_or(LayoutError::Overflow("cache lines"))?;
+        let logical_bytes = count
+            .checked_mul(self.dtype.size_bytes())
+            .ok_or(LayoutError::Overflow("logical bytes"))?;
+        let requires_copy = pattern.copy_if_non_contiguous && !self.is_contiguous_any();
+        Ok(AccessEstimate {
+            logical_elements: count,
+            unique_transactions: transactions.len() as u64,
+            transaction_bytes,
+            cache_lines: lines.len() as u64,
+            cache_line_utilization: if cache_bytes == 0 {
+                1.0
+            } else {
+                logical_bytes as f64 / cache_bytes as f64
+            },
+            requires_copy,
+            temporary_copy_bytes: if requires_copy { logical_bytes } else { 0 },
+        })
+    }
 }
 pub fn checked_shape(shape: &[i64]) -> Result<Vec<u64>, LayoutError> {
     shape
