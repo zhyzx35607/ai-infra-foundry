@@ -108,3 +108,33 @@ fn applies_frame_and_diagnostic_limits() {
     assert!(report.diagnostics.is_empty());
     assert_eq!(report.limits_reached, ["max_frames"]);
 }
+
+#[test]
+fn file_limit_is_not_reported_as_source_truncation() {
+    let report = inspect_with_limits(
+        Cursor::new(fixture("")),
+        Limits {
+            max_file_bytes: 32 + 24 + PAGE as u64 / 2,
+            max_frames: 10,
+            max_diagnostics: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.file_bytes_read, 32 + 24 + PAGE as u64 / 2);
+    assert_eq!(report.incomplete_tail_bytes, 0);
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.limits_reached, ["max_file_bytes"]);
+}
+
+#[test]
+fn rejects_limits_that_cannot_fit_the_header() {
+    let error = inspect_with_limits(
+        Cursor::new(fixture("")),
+        Limits {
+            max_file_bytes: 31,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, InspectError::LimitTooSmall { .. }));
+}

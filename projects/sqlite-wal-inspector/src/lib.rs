@@ -36,6 +36,12 @@ pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub file_bytes_read: u64,
     pub limits_reached: Vec<String>,
+    /// Most recent frame ordinal whose checksum, salts, and page number validated.
+    pub last_valid_frame: u64,
+    /// Frame ordinal at which the first corruption was detected, if any.
+    pub first_corrupt_frame: Option<u64>,
+    /// A committed snapshot exists only when this field is populated.
+    pub checkpoint_frame: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +98,7 @@ pub enum InspectError {
     Io(io::Error),
     TruncatedHeader { received: usize },
     InvalidHeader { offset: u64, message: String },
+    LimitTooSmall { limit: u64, minimum: u64 },
 }
 
 impl std::fmt::Display for InspectError {
@@ -105,6 +112,10 @@ impl std::fmt::Display for InspectError {
             Self::InvalidHeader { offset, message } => {
                 write!(f, "invalid WAL header at byte {offset}: {message}")
             }
+            Self::LimitTooSmall { limit, minimum } => write!(
+                f,
+                "max_file_bytes {limit} is smaller than the {minimum}-byte WAL header"
+            ),
         }
     }
 }
@@ -160,6 +171,12 @@ pub fn inspect_with_limits<R: Read>(
     mut reader: R,
     limits: Limits,
 ) -> Result<Analysis, InspectError> {
+    if limits.max_file_bytes < HEADER_SIZE as u64 {
+        return Err(InspectError::LimitTooSmall {
+            limit: limits.max_file_bytes,
+            minimum: HEADER_SIZE as u64,
+        });
+    }
     let mut header_bytes = [0u8; HEADER_SIZE];
     let mut got = 0;
     while got < HEADER_SIZE {
@@ -228,6 +245,9 @@ pub fn inspect_with_limits<R: Read>(
         diagnostics,
         file_bytes_read: HEADER_SIZE as u64,
         limits_reached: Vec::new(),
+        last_valid_frame: 0,
+        first_corrupt_frame: None,
+        checkpoint_frame: None,
     };
     if (h1, h2) != (expected_1, expected_2) {
         analysis.corrupt_ranges.push(FrameRange {
@@ -265,6 +285,10 @@ pub fn inspect_with_limits<R: Read>(
         }
         analysis.frames_seen += 1;
         if n < frame.len() {
+            if analysis.file_bytes_read == limits.max_file_bytes {
+                analysis.limits_reached.push("max_file_bytes".into());
+                break;
+            }
             analysis.incomplete_tail_bytes = n;
             if analysis.diagnostics.len() < limits.max_diagnostics {
                 analysis.diagnostics.push(Diagnostic {
@@ -295,6 +319,7 @@ pub fn inspect_with_limits<R: Read>(
         let stored1 = be(&frame[16..20]);
         let stored2 = be(&frame[20..24]);
         if (salt1, salt2) != (analysis.header.salt_1, analysis.header.salt_2) {
+            analysis.first_corrupt_frame.get_or_insert(analysis.frames_seen);
             if analysis.diagnostics.len() < limits.max_diagnostics {
                 analysis.diagnostics.push(Diagnostic {
                     kind: "salt_mismatch".into(),
@@ -325,6 +350,7 @@ pub fn inspect_with_limits<R: Read>(
         checksum_input.extend_from_slice(&frame[24..]);
         let computed = checksum(&checksum_input, rolling.0, rolling.1, order);
         if computed != (stored1, stored2) {
+            analysis.first_corrupt_frame.get_or_insert(analysis.frames_seen);
             if analysis.diagnostics.len() < limits.max_diagnostics {
                 analysis.diagnostics.push(Diagnostic { kind: "checksum_failure".into(), offset: offset + 16, message: format!("frame {} checksum mismatch: stored ({stored1:08x}, {stored2:08x}), computed ({:08x}, {:08x})", analysis.frames_seen, computed.0, computed.1) });
             }
@@ -349,6 +375,7 @@ pub fn inspect_with_limits<R: Read>(
             continue;
         }
         if page_no == 0 {
+            analysis.first_corrupt_frame.get_or_insert(analysis.frames_seen);
             if analysis.diagnostics.len() < limits.max_diagnostics {
                 analysis.diagnostics.push(Diagnostic {
                     kind: "invalid_page_number".into(),
@@ -373,6 +400,7 @@ pub fn inspect_with_limits<R: Read>(
         }
         rolling = computed;
         analysis.valid_frames += 1;
+        analysis.last_valid_frame = analysis.frames_seen;
         analysis.frames.push(FrameDiagnostic {
             frame: analysis.frames_seen,
             offset,
@@ -393,6 +421,7 @@ pub fn inspect_with_limits<R: Read>(
         }
         if commit_pages != 0 {
             analysis.latest_commit_frame = Some(analysis.frames_seen);
+            analysis.checkpoint_frame = Some(analysis.frames_seen);
             analysis.committed_page_count = Some(commit_pages);
             analysis.commits.push(Commit {
                 frame: analysis.frames_seen,
