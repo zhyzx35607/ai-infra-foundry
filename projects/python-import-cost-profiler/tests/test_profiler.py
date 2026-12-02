@@ -6,7 +6,7 @@ from import_cost_profiler.profiler import ProfileError, capture, diff, load_prof
 
 
 def test_capture_fixture_records_tree_and_metadata():
-    result = capture("import synthetic_app.entry", cwd="tests/fixtures")
+    result = capture("import synthetic_app.entry; import synthetic_app.entry", cwd="tests/fixtures")
     rows = {row["module"]: row for row in result["modules"]}
     assert "synthetic_app.entry" in rows
     assert "synthetic_app.leaf" in rows
@@ -14,6 +14,12 @@ def test_capture_fixture_records_tree_and_metadata():
     assert rows["synthetic_app.entry"]["inclusive_us"] >= rows["synthetic_app.entry"]["self_us"]
     assert rows["synthetic_app.entry"]["inclusive_us"] >= rows["synthetic_app.entry"]["self_us"]
     assert result["metadata"]["python"] and result["metadata"]["platform"]
+    assert result["cached_imports"] == {
+        "available": False,
+        "count": None,
+        "time_us": None,
+        "reason": "CPython importtime excludes sys.modules cache hits",
+    }
 
 
 def test_diff_is_stable_and_thresholded():

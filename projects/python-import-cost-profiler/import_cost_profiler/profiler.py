@@ -86,12 +86,13 @@ def capture(code: str, *, python: str = sys.executable, timeout: float = 10.0,
         raise ProfileError(f"profile subprocess exited with status {result.returncode}: {detail}")
     records = parse_importtime(result.stderr)
     tree = aggregate(records)
-    # Cold imports are emitted once in importtime; explicitly capture cached repeated imports.
+    # CPython's importtime output omits sys.modules cache hits, so this is not measurable here.
     return {"schema": SCHEMA, "metadata": {"python": sys.version, "executable": python,
             "platform": platform.platform(), "implementation": platform.python_implementation(),
             "invocation": args, "cwd": os.path.abspath(cwd or os.getcwd()), "duration_seconds": time.time() - started,
             "returncode": result.returncode}, **tree,
-            "cached_imports": {"requested_code": code, "semantics": "CPython importtime excludes sys.modules cache hits"}}
+            "cached_imports": {"available": False, "count": None, "time_us": None,
+                               "reason": "CPython importtime excludes sys.modules cache hits"}}
 
 
 def load_profile(path: str | Path) -> dict[str, Any]:
