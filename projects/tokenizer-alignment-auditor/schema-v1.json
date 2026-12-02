@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/tokenizer-alignment-auditor/schema-v1.json",
+  "title": "Tokenizer batch snapshot v1",
+  "type": "object",
+  "required": ["version", "samples"],
+  "properties": {
+    "version": { "const": 1 },
+    "padding_id": { "type": ["integer", "null"], "minimum": 0 },
+    "samples": { "type": "array", "items": { "$ref": "#/$defs/sample" } }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "span": { "type": "object", "required": ["start", "end"], "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
+    "token": { "type": "object", "required": ["id", "offset"], "properties": { "id": { "type": "integer", "minimum": 0 }, "offset": { "$ref": "#/$defs/span" }, "special": { "type": "boolean", "default": false }, "padding": { "type": "boolean", "default": false } }, "additionalProperties": false },
+    "sample": { "type": "object", "required": ["id", "text", "tokens"], "properties": { "id": { "type": "string", "minLength": 1 }, "text": { "type": "string" }, "tokens": { "type": "array", "items": { "$ref": "#/$defs/token" } }, "source_spans": { "type": "array", "items": { "$ref": "#/$defs/span" }, "default": [] }, "token_budget": { "type": ["integer", "null"], "minimum": 0 }, "truncated": { "type": "boolean", "default": false }, "original_text_len": { "type": ["integer", "null"], "minimum": 0 } }, "additionalProperties": false }
+  }
+}

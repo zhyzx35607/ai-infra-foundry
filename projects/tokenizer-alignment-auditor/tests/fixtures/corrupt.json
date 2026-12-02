@@ -1,0 +1,1 @@
+{"version":1,"padding_id":0,"samples":[{"id":"unicode","text":"café","tokens":[{"id":31,"offset":{"start":0,"end":3}},{"id":32,"offset":{"start":2,"end":4}}],"source_spans":[{"start":0,"end":8}],"token_budget":1}]}
