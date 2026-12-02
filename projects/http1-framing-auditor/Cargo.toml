@@ -1,0 +1,17 @@
+[package]
+name = "http1-framing-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded HTTP/1 framing differential auditor"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[lib]
+name = "http1_framing_auditor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "http1-framing-auditor"
+path = "src/main.rs"
