@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "tiny-matmul",
+  "lhs": { "rows": 1, "cols": 2, "values": [1.0, 1.0] },
+  "rhs": { "rows": 2, "cols": 2, "values": [0.0, 1.0, 2.0, 3.0] },
+  "quantization": {
+    "bit_widths": [2, 4],
+    "schemes": ["symmetric", "asymmetric"],
+    "granularities": ["per_tensor", "per_channel"],
+    "calibration_range": [0.0, 3.0]
+  }
+}
