@@ -1,0 +1,11 @@
+[package]
+name = "ebpf-bytecode-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Offline bounded analyzer for a documented eBPF instruction subset"
+license = "MIT"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
