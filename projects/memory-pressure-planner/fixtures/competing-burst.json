@@ -1,0 +1,1 @@
+{"steps":4,"reclaim_rate":0.5,"hysteresis_steps":2,"parent_limit_bytes":1000,"competing_demand_bytes":[0,400,500,0],"workloads":[{"name":"app","memory_limit_bytes":1000,"working_set_bytes":[700,700,700,700],"page_cache_bytes":[0,0,0,0],"cache_reclaimability":1.0}]}
