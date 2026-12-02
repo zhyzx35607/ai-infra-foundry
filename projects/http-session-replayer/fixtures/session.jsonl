@@ -1,0 +1,2 @@
+{"schema_version":1,"kind":"http-session","canonicalization":{"selected_headers":["accept"],"sort_query":true},"metadata":{"source":"integration-test"}}
+{"id":"get-item","request":{"method":"GET","url":"https://example.test:443/api/./item?b=2&a=1","headers":{"Accept":"application/json"},"body":""},"response":{"status":200,"headers":{"content-type":"application/json"},"body":"{\"id\":7}"},"elapsed_ms":12,"metadata":{"case":"primary"}}

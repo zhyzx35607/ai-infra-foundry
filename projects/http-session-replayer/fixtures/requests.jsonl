@@ -1,0 +1,2 @@
+{"method":"get","url":"https://EXAMPLE.test/api/item?a=1&b=2","headers":{"accept":"application/json"},"body":""}
+{"method":"GET","url":"https://example.test/missing","headers":{},"body":""}
