@@ -1,0 +1,1 @@
+{"targets":[{"id":"lib","inputs":{"source":"v1"},"action":"compile","duration_ms":12},{"id":"app","dependencies":["lib"],"inputs":{"config":"release"},"action":"link","duration_ms":7},{"id":"docs","inputs":{"source":"guide"},"action":"render","duration_ms":3}]}
