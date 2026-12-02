@@ -1,0 +1,1 @@
+{"membership":["alpha","beta"],"replicas":[{"id":"alpha","vector":{"alpha":5,"beta":1}},{"id":"beta","vector":{"alpha":1,"beta":5}}],"tombstones":[{"id":"concurrent-delete","deletion_context":{"alpha":4,"beta":4},"acknowledgements":{"alpha":{"alpha":5,"beta":1},"beta":{"alpha":1,"beta":5}}}]}
