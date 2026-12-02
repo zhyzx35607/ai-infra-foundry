@@ -120,7 +120,7 @@ fn validate(data: &Dataset, options: &Options) {
                 || feature.histogram.is_empty()
                 || feature.histogram.len() > 4096
                 || feature.histogram.iter().any(|v| !v.is_finite() || *v < 0.0)
-                || feature.histogram.iter().sum::<f64>() <= 0.0
+                || feature.histogram.iter().all(|v| *v == 0.0)
             {
                 fail(&format!("invalid feature for layer {name}"));
             }
@@ -132,18 +132,41 @@ fn validate(data: &Dataset, options: &Options) {
 }
 
 fn distance(a: &[f64], b: &[f64]) -> f64 {
-    let sum_a: f64 = a.iter().sum();
-    let sum_b: f64 = b.iter().sum();
+    // Scaling first prevents overflow when finite histogram counts are large.
+    let max_a = a.iter().copied().fold(0.0_f64, f64::max);
+    let max_b = b.iter().copied().fold(0.0_f64, f64::max);
+    let sum_a: f64 = a.iter().map(|x| x / max_a).sum();
+    let sum_b: f64 = b.iter().map(|x| x / max_b).sum();
     0.5 * a
         .iter()
         .zip(b)
-        .map(|(x, y)| ((x / sum_a) - (y / sum_b)).abs())
+        .map(|(x, y)| ((x / max_a / sum_a) - (y / max_b / sum_b)).abs())
         .sum::<f64>()
+}
+
+fn range_fraction(selected_min: f64, selected_max: f64, all_min: f64, all_max: f64) -> f64 {
+    let scale = selected_min
+        .abs()
+        .max(selected_max.abs())
+        .max(all_min.abs())
+        .max(all_max.abs());
+    if scale == 0.0 {
+        return 1.0;
+    }
+    let full = all_max / scale - all_min / scale;
+    if full == 0.0 {
+        1.0
+    } else {
+        ((selected_max / scale - selected_min / scale) / full).clamp(0.0, 1.0)
+    }
 }
 
 fn score(data: &Dataset, chosen: &[usize], options: &Options) -> f64 {
     let layers = &data.samples[0].layers;
-    let weight_sum = options.coverage_weight + options.diversity_weight;
+    let weight_scale = options.coverage_weight.max(options.diversity_weight);
+    let coverage_weight = options.coverage_weight / weight_scale;
+    let diversity_weight = options.diversity_weight / weight_scale;
+    let weight_sum = coverage_weight + diversity_weight;
     let mut coverage = 0.0;
     let mut diversity = 0.0;
     for name in layers.keys() {
@@ -165,13 +188,10 @@ fn score(data: &Dataset, chosen: &[usize], options: &Options) -> f64 {
             .iter()
             .map(|&i| data.samples[i].layers[name].max)
             .fold(f64::NEG_INFINITY, f64::max);
-        let span = all_max - all_min;
         coverage += if chosen.is_empty() {
             0.0
-        } else if span == 0.0 {
-            1.0
         } else {
-            (selected_max - selected_min) / span
+            range_fraction(selected_min, selected_max, all_min, all_max)
         };
         if chosen.len() > 1 {
             let mut pair = 0.0;
@@ -189,7 +209,7 @@ fn score(data: &Dataset, chosen: &[usize], options: &Options) -> f64 {
         }
     }
     let n = layers.len() as f64;
-    (options.coverage_weight * coverage / n + options.diversity_weight * diversity / n) / weight_sum
+    (coverage_weight * coverage / n + diversity_weight * diversity / n) / weight_sum
 }
 
 fn run(data: Dataset, options: Options) -> Plan {
@@ -264,13 +284,10 @@ fn run(data: Dataset, options: Options) -> Plan {
             .iter()
             .map(|s| s.layers[name].max)
             .fold(f64::NEG_INFINITY, f64::max);
-        let span = all_max - all_min;
         let covered = if chosen.is_empty() {
             0.0
-        } else if span == 0.0 {
-            1.0
         } else {
-            (max - min) / span
+            range_fraction(min, max, all_min, all_max)
         };
         let bins = data.samples[0].layers[name].histogram.len();
         let mut seen = vec![false; bins];
@@ -360,5 +377,37 @@ mod tests {
         let first = serde_json::to_string(&run(data, options)).unwrap();
         let (data, options) = fixture();
         assert_eq!(first, serde_json::to_string(&run(data, options)).unwrap());
+    }
+
+    #[test]
+    fn diversity_breaks_equal_range_coverage_toward_distinct_histograms() {
+        let data = serde_json::from_str(
+            r#"{"version":1,"samples":[
+              {"id":"left","bytes":1,"layers":{"l":{"min":-1,"max":0,"histogram":[10,0]}}},
+              {"id":"similar","bytes":1,"layers":{"l":{"min":-1,"max":0,"histogram":[9,1]}}},
+              {"id":"right","bytes":1,"layers":{"l":{"min":0,"max":1,"histogram":[0,10]}}}]}"#,
+        ).unwrap();
+        let options = serde_json::from_str(
+            r#"{"coverage_weight":0,"diversity_weight":1,"max_samples":2,"seed":0}"#,
+        ).unwrap();
+        let plan = run(data, options);
+        assert_eq!(plan.selected.len(), 2);
+        assert!(plan.selected.iter().any(|s| s.id == "left"));
+        assert!(plan.selected.iter().any(|s| s.id == "right"));
+    }
+
+    #[test]
+    fn finite_extreme_values_keep_scores_finite() {
+        let data = serde_json::from_str(
+            r#"{"version":1,"samples":[
+              {"id":"a","bytes":1,"layers":{"l":{"min":-1e308,"max":0,"histogram":[1e308,1e308]}}},
+              {"id":"b","bytes":1,"layers":{"l":{"min":0,"max":1e308,"histogram":[1e308,1]}}}]}"#,
+        ).unwrap();
+        let options = serde_json::from_str(
+            r#"{"coverage_weight":1e308,"diversity_weight":1e308,"max_samples":2}"#,
+        ).unwrap();
+        let plan = run(data, options);
+        assert!(plan.objective_score.is_finite());
+        assert!((plan.layers[0].covered_range_fraction - 1.0).abs() < 1e-12);
     }
 }
