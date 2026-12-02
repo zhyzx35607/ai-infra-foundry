@@ -58,6 +58,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, Serialize)]
 pub struct Commit {
     pub frame: u64,
+    pub first_frame: u64,
+    pub last_frame: u64,
     pub page_count: u32,
 }
 
@@ -339,7 +341,10 @@ pub fn inspect_with_limits<R: Read>(
                 start_offset: offset,
                 end_offset: offset + frame.len() as u64,
             });
-            rolling = computed;
+            // The next frame's checksum is seeded by the checksum stored in
+            // this frame. Keeping that value lets the inspector distinguish
+            // a single damaged frame from later independently valid frames.
+            rolling = (stored1, stored2);
             offset += frame.len() as u64;
             continue;
         }
@@ -387,10 +392,15 @@ pub fn inspect_with_limits<R: Read>(
             });
         }
         if commit_pages != 0 {
-            analysis.latest_commit_frame = Some(analysis.valid_frames);
+            analysis.latest_commit_frame = Some(analysis.frames_seen);
             analysis.committed_page_count = Some(commit_pages);
             analysis.commits.push(Commit {
-                frame: analysis.valid_frames,
+                frame: analysis.frames_seen,
+                first_frame: analysis
+                    .commits
+                    .last()
+                    .map_or(1, |previous| previous.last_frame + 1),
+                last_frame: analysis.frames_seen,
                 page_count: commit_pages,
             });
             analysis.frames_after_commit = 0;
@@ -399,10 +409,15 @@ pub fn inspect_with_limits<R: Read>(
         }
         offset += frame.len() as u64;
     }
-    if let Some(commit_frame) = analysis.latest_commit_frame {
-        analysis.frames_after_commit = analysis.valid_frames - commit_frame;
-    } else {
-        analysis.frames_after_commit = analysis.valid_frames;
-    }
+    analysis.frames_after_commit = analysis
+        .frames
+        .iter()
+        .filter(|frame| {
+            frame.status == "valid"
+                && analysis
+                    .latest_commit_frame
+                    .is_none_or(|commit_frame| frame.frame > commit_frame)
+        })
+        .count() as u64;
     Ok(analysis)
 }
