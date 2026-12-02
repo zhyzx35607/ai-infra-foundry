@@ -95,10 +95,11 @@ fn rejects_duplicate_entries_and_detects_truncation() {
     duplicate.files.push(duplicate.files[0].clone());
     assert!(verify(dir.path(), &duplicate, limits()).is_err());
     let mut duplicate_json = serde_json::to_value(&manifest).unwrap();
+    let first_file = duplicate_json["files"][0].clone();
     duplicate_json["files"]
         .as_array_mut()
         .unwrap()
-        .push(duplicate_json["files"][0].clone());
+        .push(first_file);
     assert!(parse_manifest(&duplicate_json.to_string()).is_err());
 }
 
