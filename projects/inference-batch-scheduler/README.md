@@ -7,3 +7,42 @@ Input JSON supplies `seed`, a `device` object, and `requests`. Each request has 
 Run `cargo run --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --input projects/inference-batch-scheduler/fixtures/mixed.json`. The CLI prints one JSON object per selected policy. Set `--input -` to read JSON from stdin and `--policies fifo,deadline_aware` to select policies. Summaries report reconciled request counts, dispatched/completed throughput, p50/p95 completed latency, deadline misses, and padded-token overhead.
 
 Replay deterministically with `cargo run --quiet --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --input projects/inference-batch-scheduler/fixtures/mixed.json` and compare output bytes. The seed is carried through the summary so generated fixtures can be audited even though this simulator consumes explicit arrivals.
+
+## Generated workload comparison
+
+The crate also provides a generated-workload engine with fixed-window, earliest-deadline, and priority-aware batching. It models per-request prompt/decode limits, total batch tokens, sequence capacity, queue bounds, and deadline-based completion metrics. A seeded exponential-arrival workload is generated once and replayed unchanged under all three policies.
+
+Run the comparison mode with a config containing `workload`, `hardware`, `max_queue_size`, and `batch_window_ms`:
+
+```sh
+cargo run --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --config comparison.json
+```
+
+The comparison output is a deterministic JSON array with request-level queue/completion outcomes, deadline misses, latency percentiles, throughput, and sequence/token utilization. The existing `--input` JSONL replay interface remains available for explicit request traces and cancellation scenarios.
+
+Example generated-comparison config:
+
+```json
+{
+  "workload": {
+    "requests": 1000,
+    "arrival_rate_per_sec": 120.0,
+    "seed": 42,
+    "max_prompt_tokens": 512,
+    "max_decode_tokens": 128,
+    "deadline_ms": 250.0,
+    "priority_levels": 4
+  },
+  "hardware": {
+    "max_sequences": 16,
+    "max_batch_tokens": 8192,
+    "max_prompt_tokens": 4096,
+    "max_decode_tokens": 2048,
+    "prefill_tokens_per_ms": 500.0,
+    "decode_tokens_per_ms": 80.0,
+    "batch_overhead_ms": 1.0
+  },
+  "max_queue_size": 256,
+  "batch_window_ms": 3.0
+}
+```

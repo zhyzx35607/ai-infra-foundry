@@ -1,3 +1,5 @@
+pub mod batching;
+
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
