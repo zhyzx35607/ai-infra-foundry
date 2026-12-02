@@ -1,7 +1,8 @@
+use memmap2::MmapOptions;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -9,6 +10,7 @@ pub struct Limits {
     pub file_bytes: u64,
     pub nesting: usize,
     pub tensor_metadata_bytes: usize,
+    pub tensor_bytes: u64,
     pub nodes: usize,
     pub values: usize,
 }
@@ -19,6 +21,7 @@ impl Default for Limits {
             file_bytes: 256 * 1024 * 1024,
             nesting: 64,
             tensor_metadata_bytes: 16 * 1024 * 1024,
+            tensor_bytes: 1 << 40,
             nodes: 1_000_000,
             values: 4_000_000,
         }
@@ -34,7 +37,7 @@ pub struct Diagnostic {
 #[derive(Debug, Serialize, Default)]
 pub struct Summary {
     pub nodes: usize,
-    pub operators: HashMap<String, usize>,
+    pub operators: BTreeMap<String, usize>,
     pub parameters: u64,
     pub external_data: Vec<String>,
 }
@@ -42,7 +45,18 @@ pub struct Summary {
 pub struct Report {
     pub valid: bool,
     pub summary: Summary,
+    pub connectivity: Vec<ValueConnection>,
     pub diagnostics: Vec<Diagnostic>,
+}
+#[derive(Debug, Serialize)]
+pub struct ValueConnection {
+    pub name: String,
+    pub dimensions: Option<Vec<Option<i64>>>,
+    pub initializer: bool,
+    pub graph_input: bool,
+    pub graph_output: bool,
+    pub producer: Option<String>,
+    pub consumers: Vec<String>,
 }
 
 #[derive(Default)]
@@ -51,7 +65,6 @@ struct Tensor {
     dims: Vec<i64>,
     data_type: i64,
     external: Vec<String>,
-    raw_bytes: usize,
 }
 #[derive(Default)]
 struct ValueInfo {
@@ -170,7 +183,18 @@ fn parse_tensor(b: &[u8], lim: &Limits) -> Result<Tensor, String> {
             }
             2 => t.data_type = w.varint()? as i64,
             8 => t.name = s(w.bytes(lim.tensor_metadata_bytes)?),
-            9 => t.raw_bytes = w.bytes(lim.tensor_metadata_bytes)?.len(),
+            9 => {
+                let n = usize::try_from(w.varint()?).map_err(|_| "tensor length overflow")?;
+                if n as u64 > lim.tensor_bytes {
+                    return Err("tensor byte limit exceeded".into());
+                }
+                let end = w.pos.checked_add(n).ok_or("tensor offset overflow")?;
+                if end > w.bytes.len() {
+                    return Err("truncated tensor payload".into());
+                }
+                // Advance over raw_data without touching or allocating its bytes.
+                w.pos = end;
+            }
             13 => {
                 let mut x = Wire {
                     bytes: w.bytes(lim.tensor_metadata_bytes)?,
@@ -292,9 +316,14 @@ fn parse_graph(b: &[u8], lim: &Limits, depth: usize) -> Result<Graph, String> {
             1 => g
                 .nodes
                 .push(parse_node(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
-            5 => g
-                .initializers
-                .push(parse_tensor(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
+            5 => {
+                let tensor_field_limit = lim
+                    .tensor_bytes
+                    .saturating_add(lim.tensor_metadata_bytes as u64)
+                    .min(usize::MAX as u64) as usize;
+                g.initializers
+                    .push(parse_tensor(w.bytes(tensor_field_limit)?, lim)?);
+            }
             11 => g
                 .inputs
                 .push(parse_value(w.bytes(lim.tensor_metadata_bytes)?, lim)?),
@@ -351,6 +380,7 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
         return Report {
             valid: false,
             summary: Summary::default(),
+            connectivity: Vec::new(),
             diagnostics: vec![Diagnostic {
                 code: "E_FILE_LIMIT".into(),
                 path: "model".into(),
@@ -385,6 +415,7 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
             return Report {
                 valid: false,
                 summary: Summary::default(),
+                connectivity: Vec::new(),
                 diagnostics: vec![Diagnostic {
                     code: "E_PROTOBUF".into(),
                     path: "model".into(),
@@ -430,13 +461,6 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
                     "initializer element count overflows",
                 ))
             }
-        }
-        if t.raw_bytes > limits.tensor_metadata_bytes {
-            diags.push(diag(
-                "E_TENSOR_LIMIT",
-                &path,
-                "tensor metadata limit exceeded",
-            ))
         }
         for loc in &t.external {
             summary.external_data.push(format!("{}:{}", t.name, loc));
@@ -546,10 +570,31 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
                 ))
             }
         }
+        if shape_conflict(n, &shapes) {
+            diags.push(diag(
+                "E_SHAPE_MISMATCH",
+                &path,
+                "operator input dimensions are statically incompatible",
+            ));
+        }
+        let inferred = infer_shape(n, &shapes);
         for out in &n.outputs {
             if !out.is_empty() {
                 available.insert(out.clone());
                 topo.insert(out.clone());
+                if let Some(shape) = &inferred {
+                    if let Some(declared) = shapes.get(out) {
+                        if !compatible_shape(declared, shape) {
+                            diags.push(diag(
+                                "E_SHAPE_MISMATCH",
+                                &path,
+                                &format!("inferred output shape contradicts metadata for {out:?}"),
+                            ));
+                        }
+                    } else {
+                        shapes.insert(out.clone(), shape.clone());
+                    }
+                }
             }
         }
     }
@@ -579,9 +624,107 @@ pub fn audit_bytes(bytes: &[u8], limits: &Limits) -> Report {
     }
     let _ = (topo, init_names);
     summary.external_data.sort();
+    let mut connections: BTreeMap<String, ValueConnection> = BTreeMap::new();
+    for tensor in &g.initializers {
+        connections
+            .entry(tensor.name.clone())
+            .or_insert_with(|| ValueConnection {
+                name: tensor.name.clone(),
+                dimensions: shapes.get(&tensor.name).cloned(),
+                initializer: true,
+                graph_input: false,
+                graph_output: false,
+                producer: None,
+                consumers: Vec::new(),
+            })
+            .initializer = true;
+    }
+    for value in &g.inputs {
+        let item = connections
+            .entry(value.name.clone())
+            .or_insert_with(|| ValueConnection {
+                name: value.name.clone(),
+                dimensions: shapes.get(&value.name).cloned(),
+                initializer: false,
+                graph_input: false,
+                graph_output: false,
+                producer: None,
+                consumers: Vec::new(),
+            });
+        item.graph_input = true;
+    }
+    for value in &g.outputs {
+        let item = connections
+            .entry(value.name.clone())
+            .or_insert_with(|| ValueConnection {
+                name: value.name.clone(),
+                dimensions: shapes.get(&value.name).cloned(),
+                initializer: false,
+                graph_input: false,
+                graph_output: false,
+                producer: None,
+                consumers: Vec::new(),
+            });
+        item.graph_output = true;
+    }
+    for value in &g.values {
+        connections
+            .entry(value.name.clone())
+            .or_insert_with(|| ValueConnection {
+                name: value.name.clone(),
+                dimensions: shapes.get(&value.name).cloned(),
+                initializer: false,
+                graph_input: false,
+                graph_output: false,
+                producer: None,
+                consumers: Vec::new(),
+            });
+    }
+    for (index, node) in g.nodes.iter().enumerate() {
+        let node_name = if node.name.is_empty() {
+            format!("node[{index}]({})", node.op)
+        } else {
+            node.name.clone()
+        };
+        for output in &node.outputs {
+            if output.is_empty() {
+                continue;
+            }
+            let item = connections
+                .entry(output.clone())
+                .or_insert_with(|| ValueConnection {
+                    name: output.clone(),
+                    dimensions: shapes.get(output).cloned(),
+                    initializer: false,
+                    graph_input: false,
+                    graph_output: false,
+                    producer: None,
+                    consumers: Vec::new(),
+                });
+            item.producer.get_or_insert_with(|| node_name.clone());
+        }
+        for input in &node.inputs {
+            if input.is_empty() {
+                continue;
+            }
+            let item = connections
+                .entry(input.clone())
+                .or_insert_with(|| ValueConnection {
+                    name: input.clone(),
+                    dimensions: shapes.get(input).cloned(),
+                    initializer: false,
+                    graph_input: false,
+                    graph_output: false,
+                    producer: None,
+                    consumers: Vec::new(),
+                });
+            item.consumers.push(node_name.clone());
+        }
+    }
     Report {
         valid: !diags.iter().any(|d| d.code.starts_with('E')),
         summary,
+        connectivity: connections.into_values().collect(),
         diagnostics: diags,
     }
 }
@@ -592,6 +735,84 @@ fn diag(code: &str, path: &str, message: &str) -> Diagnostic {
         message: message.into(),
     }
 }
+fn compatible_shape(a: &[Option<i64>], b: &[Option<i64>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.is_none() || y.is_none() || x == y)
+}
+fn broadcast_shape(a: &[Option<i64>], b: &[Option<i64>]) -> Option<Vec<Option<i64>>> {
+    let rank = a.len().max(b.len());
+    let mut output = Vec::with_capacity(rank);
+    for offset in 0..rank {
+        let left = a
+            .len()
+            .checked_sub(offset + 1)
+            .and_then(|index| a.get(index))
+            .copied()
+            .unwrap_or(Some(1));
+        let right = b
+            .len()
+            .checked_sub(offset + 1)
+            .and_then(|index| b.get(index))
+            .copied()
+            .unwrap_or(Some(1));
+        let dim = if left == right {
+            left
+        } else if left == Some(1) {
+            right
+        } else if right == Some(1) {
+            left
+        } else if left.is_none() || right.is_none() {
+            None
+        } else {
+            return None;
+        };
+        output.push(dim);
+    }
+    output.reverse();
+    Some(output)
+}
+fn infer_shape(n: &Node, shapes: &HashMap<String, Vec<Option<i64>>>) -> Option<Vec<Option<i64>>> {
+    let first = n.inputs.first().and_then(|input| shapes.get(input));
+    match n.op.as_str() {
+        "Identity" | "Relu" | "Sigmoid" | "Tanh" | "Cast" => first.cloned(),
+        "Add" | "Sub" | "Mul" | "Div" => broadcast_shape(first?, shapes.get(n.inputs.get(1)?)?),
+        "MatMul" => {
+            let a = first?;
+            let b = shapes.get(n.inputs.get(1)?)?;
+            if a.len() < 2 || b.len() < 2 {
+                return None;
+            }
+            if let (Some(left), Some(right)) = (a.last().copied().flatten(), b[b.len() - 2]) {
+                if left != right {
+                    return None;
+                }
+            }
+            let mut output = broadcast_shape(&a[..a.len() - 2], &b[..b.len() - 2])?;
+            output.push(a[a.len() - 2]);
+            output.push(*b.last()?);
+            Some(output)
+        }
+        "Transpose" => first.map(|shape| shape.iter().rev().copied().collect()),
+        _ => None,
+    }
+}
+fn shape_conflict(n: &Node, shapes: &HashMap<String, Vec<Option<i64>>>) -> bool {
+    let Some(a) = n.inputs.first().and_then(|name| shapes.get(name)) else {
+        return false;
+    };
+    let Some(b) = n.inputs.get(1).and_then(|name| shapes.get(name)) else {
+        return false;
+    };
+    match n.op.as_str() {
+        "Add" | "Sub" | "Mul" | "Div" => broadcast_shape(a, b).is_none(),
+        "MatMul" if a.len() >= 2 && b.len() >= 2 => {
+            matches!((a.last().copied().flatten(), b[b.len() - 2]), (Some(x), Some(y)) if x != y)
+        }
+        _ => false,
+    }
+}
 pub fn audit_file(path: impl AsRef<Path>, limits: &Limits) -> io::Result<Report> {
     let f = File::open(path)?;
     let size = f.metadata()?.len();
@@ -599,21 +820,23 @@ pub fn audit_file(path: impl AsRef<Path>, limits: &Limits) -> io::Result<Report>
         return Ok(Report {
             valid: false,
             summary: Summary::default(),
+            connectivity: Vec::new(),
             diagnostics: vec![diag("E_FILE_LIMIT", "model", "file size limit exceeded")],
         });
     }
-    let capacity = usize::try_from(size).map_err(|_| {
+    let len = usize::try_from(size).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "model size does not fit memory address space",
         )
     })?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-    f.take(limits.file_bytes + 1).read_to_end(&mut bytes)?;
-    Ok(audit_bytes(&bytes, limits))
+    if len == 0 {
+        return Ok(audit_bytes(&[], limits));
+    }
+    // The explicit file-size check bounds the mapping. The parser advances over
+    // TensorProto.raw_data by offsets and never reads those mapped pages.
+    let mapping = unsafe { MmapOptions::new().len(len).map(&f)? };
+    Ok(audit_bytes(&mapping, limits))
 }
 
 #[cfg(test)]
@@ -690,6 +913,100 @@ mod tests {
         let report = audit_bytes(&model(false), &metadata_limited);
         assert_eq!(report.diagnostics[0].code, "E_PROTOBUF");
         assert!(report.diagnostics[0].message.contains("parser limit"));
+    }
+    #[test]
+    fn tensor_payload_limit_is_independent_of_metadata_limit() {
+        let mut tensor = Vec::new();
+        field(9, &[1, 2, 3, 4], &mut tensor);
+        let limits = Limits {
+            tensor_bytes: 3,
+            ..Limits::default()
+        };
+        assert!(parse_tensor(&tensor, &limits)
+            .err()
+            .unwrap()
+            .contains("tensor byte limit"));
+        let limits = Limits {
+            tensor_bytes: 4,
+            tensor_metadata_bytes: 1,
+            ..Limits::default()
+        };
+        assert!(parse_tensor(&tensor, &limits).is_ok());
+    }
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        while value >= 128 {
+            out.push((value as u8) | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn length_field(number: u8, payload: &[u8], out: &mut Vec<u8>) {
+        varint(((number as u64) << 3) | 2, out);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    #[test]
+    fn audits_file_with_large_raw_tensor_payload() {
+        let mut tensor = Vec::new();
+        length_field(8, b"weights", &mut tensor);
+        // A 32 MiB raw_data field exceeds the parser's ordinary metadata cap.
+        varint((9 << 3 | 2) as u64, &mut tensor);
+        varint(32 * 1024 * 1024, &mut tensor);
+        tensor.resize(tensor.len() + 32 * 1024 * 1024, 0);
+        let mut graph = Vec::new();
+        length_field(5, &tensor, &mut graph);
+        let mut model = Vec::new();
+        length_field(7, &graph, &mut model);
+        let path =
+            std::env::temp_dir().join(format!("onnx-large-payload-{}.onnx", std::process::id()));
+        std::fs::write(&path, model).unwrap();
+        let limits = Limits {
+            tensor_bytes: 32 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let report = audit_file(&path, &limits).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(!report.diagnostics.iter().any(|d| d.code == "E_PROTOBUF"));
+        assert!(!report.diagnostics.iter().any(|d| d.code == "E_NAME_EMPTY"));
+        assert_eq!(report.summary.parameters, 1);
+    }
+    #[test]
+    fn propagates_identity_and_broadcast_shapes() {
+        let shapes = HashMap::from([
+            ("matrix".to_owned(), vec![Some(2), Some(1), Some(4)]),
+            ("bias".to_owned(), vec![Some(3), Some(4)]),
+        ]);
+        let add = Node {
+            name: "add".into(),
+            op: "Add".into(),
+            inputs: vec!["matrix".into(), "bias".into()],
+            ..Node::default()
+        };
+        assert_eq!(
+            infer_shape(&add, &shapes),
+            Some(vec![Some(2), Some(3), Some(4)])
+        );
+        let identity = Node {
+            name: "copy".into(),
+            op: "Identity".into(),
+            inputs: vec!["matrix".into()],
+            ..Node::default()
+        };
+        assert_eq!(
+            infer_shape(&identity, &shapes),
+            shapes.get("matrix").cloned()
+        );
+        let incompatible = Node {
+            name: "bad_add".into(),
+            op: "Add".into(),
+            inputs: vec!["matrix".into(), "bad_bias".into()],
+            ..Node::default()
+        };
+        let shapes = HashMap::from([
+            ("matrix".to_owned(), vec![Some(2), Some(4)]),
+            ("bad_bias".to_owned(), vec![Some(3)]),
+        ]);
+        assert!(shape_conflict(&incompatible, &shapes));
     }
     #[test]
     fn reports_unknown_operator_and_schema_version_mismatch() {

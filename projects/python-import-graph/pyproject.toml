@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-import-graph"
+version = "0.1.0"
+description = "Incremental static Python import graph and invalidation engine"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+python-import-graph = "python_import_graph.cli:main"
+
+[tool.setuptools]
+packages = ["python_import_graph"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100

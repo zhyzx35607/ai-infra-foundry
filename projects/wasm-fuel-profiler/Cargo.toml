@@ -1,0 +1,16 @@
+[package]
+name = "wasm-fuel-profiler"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasmtime = { version = "30", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+wat = "1.263.0"
+
+[[bin]]
+name = "wasm-fuel-profiler"
+path = "src/main.rs"

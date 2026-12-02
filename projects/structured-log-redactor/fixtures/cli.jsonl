@@ -1,0 +1,2 @@
+{"user":{"email":"alice@example.test"},"authorization":"sk-sensitive","message":"accepted"}
+{"user":{"email":"bob@example.test"},"message":"ok"}

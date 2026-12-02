@@ -22,7 +22,7 @@ pub struct ColumnStats {
     #[serde(default)]
     pub histogram: Vec<Bucket>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
     pub upper: f64,
@@ -65,9 +65,15 @@ pub struct Estimate {
 /// Sorting uses `total_cmp`; duplicate values stay in one bucket, so bins may be
 /// fewer than requested. Cumulative fractions describe non-null input values.
 pub fn build_histogram(values: &[f64], max_bins: usize) -> Result<Vec<Bucket>, String> {
-    if max_bins == 0 { return Err("max_bins must be positive".into()); }
-    if values.iter().any(|v| !v.is_finite()) { return Err("histogram values must be finite".into()); }
-    if values.is_empty() { return Ok(Vec::new()); }
+    if max_bins == 0 {
+        return Err("max_bins must be positive".into());
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err("histogram values must be finite".into());
+    }
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let mut out = Vec::new();
@@ -75,8 +81,13 @@ pub fn build_histogram(values: &[f64], max_bins: usize) -> Result<Vec<Bucket>, S
     while i < sorted.len() {
         let target = (((out.len() + 1) * sorted.len()).div_ceil(max_bins)).min(sorted.len());
         let mut end = target.max(i + 1);
-        while end < sorted.len() && sorted[end] == sorted[end - 1] { end += 1; }
-        out.push(Bucket { upper: sorted[end - 1], cumulative_fraction: end as f64 / sorted.len() as f64 });
+        while end < sorted.len() && sorted[end] == sorted[end - 1] {
+            end += 1;
+        }
+        out.push(Bucket {
+            upper: sorted[end - 1],
+            cumulative_fraction: end as f64 / sorted.len() as f64,
+        });
         i = end;
     }
     Ok(out)
@@ -258,6 +269,7 @@ pub fn estimate(query: &Query, catalog: &Catalog) -> Result<Estimate, String> {
         aliases.insert(t.alias.clone(), t.table.clone());
         rows.insert(t.alias.clone(), stats.rows);
     }
+    let catalog_tables = aliases.clone();
     assumptions.insert(
         "Conjunct selectivities are multiplied independently; correlations are not modeled.".into(),
     );
@@ -271,8 +283,8 @@ pub fn estimate(query: &Query, catalog: &Catalog) -> Result<Estimate, String> {
             if ta == tb {
                 continue;
             }
-            let sa = column(catalog, &ta, &ca);
-            let sb = column(catalog, &tb, &cb);
+            let sa = column(catalog, &catalog_tables, &ta, &ca);
+            let sb = column(catalog, &catalog_tables, &tb, &cb);
             let (da, na) = sa
                 .map(|x| (x.distinct, x.null_fraction))
                 .unwrap_or((0.0, 0.0));
@@ -301,7 +313,7 @@ pub fn estimate(query: &Query, catalog: &Catalog) -> Result<Estimate, String> {
         } else {
             let sel = filter_selectivity(
                 p,
-                &aliases,
+                (&aliases, &catalog_tables),
                 catalog,
                 &rows,
                 &mut confidence,
@@ -336,14 +348,19 @@ fn resolve(s: &str, aliases: &BTreeMap<String, String>) -> Result<(String, Strin
     }
     Ok((a.into(), c.into()))
 }
-fn column<'a>(cat: &'a Catalog, table: &str, col: &str) -> Option<&'a ColumnStats> {
-    let t = cat.tables.get(table)?;
+fn column<'a>(
+    cat: &'a Catalog,
+    tables: &BTreeMap<String, String>,
+    alias: &str,
+    col: &str,
+) -> Option<&'a ColumnStats> {
+    let t = cat.tables.get(tables.get(alias)?)?;
     let name = col.rsplit('.').next()?;
     t.columns.get(name)
 }
 fn filter_selectivity(
     p: &Predicate,
-    aliases: &BTreeMap<String, String>,
+    (aliases, catalog_tables): (&BTreeMap<String, String>, &BTreeMap<String, String>),
     cat: &Catalog,
     rows: &BTreeMap<String, f64>,
     confidence: &mut f64,
@@ -361,13 +378,13 @@ fn filter_selectivity(
             }
         }
         Predicate::IsNull(Operand::Column(c), not) => {
-            return filter_null(c, *not, aliases, cat, confidence, diag)
+            return filter_null(c, *not, aliases, catalog_tables, cat, confidence, diag)
         }
         _ => None,
     };
     if let Some((c, op, v)) = op {
         let (a, col) = resolve(c, aliases)?;
-        let st = column(cat, &a, &col);
+        let st = column(cat, catalog_tables, &a, &col);
         let Some(st) = st else {
             *confidence *= 0.65;
             diag.push(format!("unknown column statistics for '{c}'"));
@@ -412,7 +429,7 @@ fn filter_selectivity(
         return Ok(sel.clamp(0.0, 1.0));
     }
     if let Predicate::IsNull(Operand::Column(c), not) = p {
-        return filter_null(c, *not, aliases, cat, confidence, diag);
+        return filter_null(c, *not, aliases, catalog_tables, cat, confidence, diag);
     }
     *confidence *= 0.6;
     diag.push(
@@ -425,12 +442,13 @@ fn filter_null(
     c: &str,
     not: bool,
     aliases: &BTreeMap<String, String>,
+    catalog_tables: &BTreeMap<String, String>,
     cat: &Catalog,
     confidence: &mut f64,
     diag: &mut Vec<String>,
 ) -> Result<f64, String> {
     let (a, col) = resolve(c, aliases)?;
-    if let Some(s) = column(cat, &a, &col) {
+    if let Some(s) = column(cat, catalog_tables, &a, &col) {
         Ok(if not {
             1.0 - s.null_fraction.clamp(0.0, 1.0)
         } else {
@@ -459,7 +477,7 @@ fn hist_equal(s: &ColumnStats, n: f64) -> f64 {
         .last()
         .map(|b| b.cumulative_fraction)
         .unwrap_or(0.0);
-    (upper - prev).max(0.0).min(1.0)
+    (upper - prev).clamp(0.0, 1.0)
 }
 fn hist_range(s: &ColumnStats, n: f64) -> f64 {
     s.histogram
@@ -532,7 +550,10 @@ mod tests {
         assert!(h.len() <= 10);
         assert_eq!(h, build_histogram(&uniform, 10).unwrap());
         assert!((h.last().unwrap().cumulative_fraction - 1.0).abs() < 1e-12);
-        let skew = vec![1.0; 90].into_iter().chain(10..20).map(|x| x as f64).collect::<Vec<_>>();
+        let skew = vec![1.0; 90]
+            .into_iter()
+            .chain((10..20).map(f64::from))
+            .collect::<Vec<_>>();
         assert!(build_histogram(&skew, 5).unwrap().len() <= 5);
         assert!(build_histogram(&uniform, 0).is_err());
     }
@@ -540,5 +561,19 @@ mod tests {
     fn null_filter_uses_fraction() {
         let q = parse("select * from users u where u.age is null").unwrap();
         assert!((estimate(&q, &cat()).unwrap().rows - 100.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fixture_aliases_resolve_histogram_statistics() {
+        #[derive(Deserialize)]
+        struct Input {
+            sql: String,
+            statistics: Catalog,
+        }
+        let input: Input =
+            serde_json::from_str(include_str!("../fixtures/multi_join.json")).unwrap();
+        let result = estimate(&parse(&input.sql).unwrap(), &input.statistics).unwrap();
+        assert!((result.rows - 1.764).abs() < 1e-9);
+        assert!(result.diagnostics.is_empty());
     }
 }

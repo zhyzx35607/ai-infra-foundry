@@ -120,11 +120,6 @@ fn parse_date(h: &Headers, name: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc2822(raw)
         .ok()
         .map(|d| d.with_timezone(&Utc))
-        .or_else(|| {
-            DateTime::parse_from_str(raw, "%a, %d %b %Y %H:%M:%S GMT")
-                .ok()
-                .map(|d| d.with_timezone(&Utc))
-        })
 }
 fn age(resp: &Response, now: DateTime<Utc>) -> u64 {
     let response_time = resp.response_time.or(resp.stored_at).unwrap_or(now);
@@ -134,7 +129,8 @@ fn age(resp: &Response, now: DateTime<Utc>) -> u64 {
     let header_age = first(&resp.headers, "Age")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let corrected = date_age.max(header_age).saturating_add(
+    let apparent_age = date_age.max(header_age);
+    let corrected = apparent_age.saturating_add(
         resp.response_time
             .zip(resp.request_time)
             .map(|(r, q)| (r - q).num_seconds().max(0) as u64)
@@ -201,7 +197,7 @@ pub fn evaluate(req: &Request, resp: &Response, now: DateTime<Utc>, shared: bool
         validator: None,
         diagnostics: Vec::new(),
     };
-    if resp.status < 200 || resp.status == 206 || resp.status >= 500 {
+    if resp.status < 200 || resp.status == 206 || resp.status >= 500 || resp.status == 304 {
         d.diagnostics.push("status is not cacheable".into());
         return d;
     }
@@ -323,14 +319,25 @@ pub fn cache_key(method: &str, uri: &str, headers: &Headers, config: &KeyConfig)
     }
     fields.sort_by_key(|x| x.to_ascii_lowercase());
     fields.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let mut key = format!("{}\n{}", method.to_ascii_uppercase(), uri);
+    // Length-prefix every component so header contents cannot collide with delimiters.
+    let mut key = String::new();
+    push_key_component(&mut key, &method.trim().to_ascii_uppercase());
+    push_key_component(&mut key, uri);
     for f in fields {
-        key.push('\n');
-        key.push_str(&f.to_ascii_lowercase());
-        key.push('=');
-        key.push_str(&values(headers, &f).join("\0"));
+        push_key_component(&mut key, &f.to_ascii_lowercase());
+        let normalized_values = values(headers, &f)
+            .iter()
+            .map(|value| value.trim())
+            .collect::<Vec<_>>();
+        push_key_component(&mut key, &normalized_values.join("\0"));
     }
     key
+}
+
+fn push_key_component(key: &mut String, component: &str) {
+    use std::fmt::Write;
+    let _ = write!(key, "{}:", component.len());
+    key.push_str(component);
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -350,6 +357,15 @@ pub fn merge_304(stored: &mut Response, not_modified: &Response) {
         {
             stored.headers.insert(name.clone(), vals.clone());
         }
+    }
+    if not_modified.response_time.is_some() {
+        stored.response_time = not_modified.response_time;
+    }
+    if not_modified.request_time.is_some() {
+        stored.request_time = not_modified.request_time;
+    }
+    if not_modified.stored_at.is_some() {
+        stored.stored_at = not_modified.stored_at;
     }
 }
 
@@ -463,5 +479,32 @@ mod tests {
             cache_key("get", "https://example.test/", &headers, &config)
         );
         assert_ne!(first_key, one_key);
+    }
+
+    #[test]
+    fn shared_directive_precedence_and_304_refresh() {
+        let now = date("2026-01-01T00:00:10Z");
+        let mut r = response("max-age=20, s-maxage=5", None);
+        assert_eq!(evaluate(&Request::default(), &r, now, true).freshness_lifetime_seconds, 5);
+        r.headers.insert("Cache-Control".into(), vec!["max-age=20, s-maxage=5".into()]);
+        r.headers.insert("ETag".into(), vec!["\"v1\"".into()]);
+        let before = evaluate(&Request::default(), &r, date("2026-01-01T00:00:06Z"), true);
+        assert_eq!(before.disposition, Disposition::Revalidate);
+
+        let update = Response {
+            status: 304,
+            headers: BTreeMap::from([
+                ("Cache-Control".into(), vec!["max-age=60".into()]),
+                ("ETag".into(), vec!["\"v2\"".into()]),
+            ]),
+            request_time: None,
+            response_time: Some(date("2026-01-01T00:00:07Z")),
+            stored_at: Some(date("2026-01-01T00:00:07Z")),
+            request_headers: BTreeMap::new(),
+        };
+        merge_304(&mut r, &update);
+        assert_eq!(r.status, 200);
+        assert_eq!(first(&r.headers, "ETag"), Some("\"v2\""));
+        assert_eq!(evaluate(&Request::default(), &r, date("2026-01-01T00:00:08Z"), true).disposition, Disposition::Reuse);
     }
 }
