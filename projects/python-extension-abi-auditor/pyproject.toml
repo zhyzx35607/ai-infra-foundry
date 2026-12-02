@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-extension-abi-auditor"
+version = "0.1.0"
+description = "Bounded static compatibility auditor for Python wheels"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+python-extension-abi-auditor = "python_extension_abi_auditor.cli:main"
+
+[tool.setuptools]
+packages = ["python_extension_abi_auditor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
