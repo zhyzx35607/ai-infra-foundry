@@ -1,6 +1,25 @@
 use protobuf_wire_auditor::{inspect, Error, Limits};
+use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Read};
+
+fn structural_fields(fields: &[protobuf_wire_auditor::Field]) -> Vec<Value> {
+    fields.iter().map(|field| {
+        let value = match &field.value {
+            protobuf_wire_auditor::Value::Varint { value, span } => json!({"kind":"varint","value":value,"span":span}),
+            protobuf_wire_auditor::Value::Fixed32 { span, .. } => json!({"kind":"fixed32","span":span}),
+            protobuf_wire_auditor::Value::Fixed64 { span, .. } => json!({"kind":"fixed64","span":span}),
+            protobuf_wire_auditor::Value::Bytes { length, span, fields, .. } => json!({
+                "kind":"bytes", "length":length, "span":span,
+                "fields":fields.as_deref().map(structural_fields)
+            }),
+            protobuf_wire_auditor::Value::Group { fields, end_tag } => json!({
+                "kind":"group", "fields":structural_fields(fields), "end_tag":end_tag
+            }),
+        };
+        json!({"number":field.number,"wire_type":field.wire_type,"tag_span":field.tag_span,"value":value,"span":field.span})
+    }).collect()
+}
 
 fn hex(input: &str) -> Result<Vec<u8>, String> {
     let digits: String = input
@@ -109,7 +128,7 @@ fn run() -> Result<(), i32> {
     };
     match inspect(&data, limits) {
         Ok(result) => {
-            let output = serde_json::to_string(&serde_json::json!({"ok":true,"fields":result.fields,"bytes_read":result.bytes_read})).expect("JSON serialization");
+            let output = serde_json::to_string(&json!({"ok":true,"fields":structural_fields(&result.fields),"bytes_read":result.bytes_read})).expect("JSON serialization");
             println!("{output}");
             Ok(())
         }
@@ -128,5 +147,27 @@ fn print_error(error: Error) {
 fn main() {
     if let Err(code) = run() {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_projection_keeps_structure_and_omits_payload_bytes() {
+        let result = inspect(
+            &[10, 4, 0xde, 0xad, 0xbe, 0xef, 17, 1, 2, 3, 4, 5, 6, 7, 8],
+            Limits::default(),
+        )
+        .unwrap();
+        let output =
+            serde_json::to_string(&json!({"fields":structural_fields(&result.fields)})).unwrap();
+        assert!(output.contains("\"length\":4"));
+        assert!(output.contains("\"wire_type\":2"));
+        assert!(output.contains("\"span\""));
+        assert!(!output.contains("deadbeef"));
+        assert!(!output.contains("0102030405060708"));
+        assert!(!output.contains("preview_hex"));
     }
 }
