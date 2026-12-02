@@ -1,0 +1,1 @@
+[{"id":"unavailable","controllers":["memory"],"state":{"memory.max":"max","memory.high":"max","memory.current":"0","cpu.max":"max 100000","cpu.weight":"100","io.weight":"default 100"},"request":{"cpu_quota":50000,"io_weights":{"8:0":300}}}]

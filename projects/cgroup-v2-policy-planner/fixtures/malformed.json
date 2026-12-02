@@ -1,0 +1,1 @@
+[{"id":"bad-state","controllers":["memory","cpu","io"],"state":{"memory.max":"banana","memory.high":"max","memory.current":"zero","cpu.max":"unlimited","cpu.weight":"100","io.weight":"bad"},"request":{"memory_max":1024,"cpu_quota":50000}}]

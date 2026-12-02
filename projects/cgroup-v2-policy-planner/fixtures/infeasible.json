@@ -1,0 +1,1 @@
+[{"id":"overcommitted","controllers":["memory","cpu","io"],"state":{"memory.max":"max","memory.high":"max","memory.current":"4096","cpu.max":"max 100000","cpu.weight":"100","io.weight":"default 100"},"request":{"memory_max":1024,"memory_high":2048,"cpu_quota":100000,"cpu_period":100000}}]
