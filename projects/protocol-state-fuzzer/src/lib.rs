@@ -65,6 +65,15 @@ impl Protocol {
                 )));
             }
         }
+        let mut pairs = BTreeSet::new();
+        for t in &self.transitions {
+            if !pairs.insert((&t.from, &t.message)) {
+                return Err(Error::Model(format!(
+                    "ambiguous transition for {} / {}",
+                    t.from, t.message
+                )));
+            }
+        }
         Ok(())
     }
     fn transition(&self, state: &str, msg: &str) -> Option<&Transition> {
@@ -78,6 +87,8 @@ pub struct Frame {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, String>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Case {
@@ -108,7 +119,10 @@ pub fn replay(p: &Protocol, frames: &[Frame]) -> Run {
     let mut cov = Coverage::default();
     cov.states.insert(state.clone());
     for (i, f) in frames.iter().enumerate() {
-        let Some(t) = p.transition(&state, &f.message) else {
+        let Some(t) = p
+            .transition(&state, &f.message)
+            .filter(|t| guard_enabled(t, f))
+        else {
             return Run {
                 valid: false,
                 final_state: state,
@@ -126,6 +140,26 @@ pub fn replay(p: &Protocol, frames: &[Frame]) -> Run {
         final_state: state,
         failed_at: None,
         coverage: cov,
+    }
+}
+fn guard_enabled(t: &Transition, frame: &Frame) -> bool {
+    match t.guard.as_deref() {
+        None | Some("") => true,
+        Some(g) if g.starts_with("field:") => {
+            let Some((key, value)) = g[6..].split_once('=') else {
+                return false;
+            };
+            frame
+                .fields
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .is_some_and(|v| v == value)
+        }
+        Some(g) => frame
+            .fields
+            .as_ref()
+            .and_then(|m| m.get(g))
+            .is_some_and(|v| v == "true"),
     }
 }
 struct Rng(u64);
@@ -155,14 +189,28 @@ pub fn generate(p: &Protocol, seed: u64, length: usize, mutations: usize) -> Res
             .iter()
             .filter(|m| p.transition(&state, m).is_some())
             .collect();
-        let msg = if valid.is_empty() {
-            &p.messages[rng.index(p.messages.len())]
-        } else {
-            valid[rng.index(valid.len())]
-        };
+        if valid.is_empty() {
+            break;
+        }
+        let msg = valid[rng.index(valid.len())];
+        let fields = p
+            .transition(&state, msg)
+            .and_then(|t| t.guard.as_ref())
+            .map(|g| {
+                let mut fields = BTreeMap::new();
+                if let Some(rest) = g.strip_prefix("field:") {
+                    if let Some((key, value)) = rest.split_once('=') {
+                        fields.insert(key.to_string(), value.to_string());
+                    }
+                } else if !g.is_empty() {
+                    fields.insert(g.clone(), "true".into());
+                }
+                fields
+            });
         frames.push(Frame {
             message: msg.clone(),
             state: Some(state.clone()),
+            fields,
         });
         if let Some(t) = p.transition(&state, msg) {
             state = t.to.clone()
@@ -285,18 +333,22 @@ mod tests {
             Frame {
                 message: "hello".into(),
                 state: None,
+                fields: None,
             },
             Frame {
                 message: "data".into(),
                 state: None,
+                fields: None,
             },
             Frame {
                 message: "bad".into(),
                 state: None,
+                fields: None,
             },
             Frame {
                 message: "bye".into(),
                 state: None,
+                fields: None,
             },
         ];
         let small = minimize(&p, &bad);
@@ -308,11 +360,13 @@ mod tests {
                 &[
                     Frame {
                         message: "hello".into(),
-                        state: None
+                        state: None,
+                        fields: None
                     },
                     Frame {
                         message: "data".into(),
-                        state: None
+                        state: None,
+                        fields: Some(BTreeMap::from([("authorized".into(), "true".into())]))
                     }
                 ]
             )
