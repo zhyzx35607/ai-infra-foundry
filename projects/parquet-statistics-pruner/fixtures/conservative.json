@@ -1,0 +1,9 @@
+{
+  "predicate": {"op":"gt", "column":"x", "value":{"type":"i64", "value":5}},
+  "row_groups": [
+    {"id":"disjoint", "columns":[{"column":"x", "data_type":{"type":"i64"}, "min":{"type":"i64", "value":1}, "max":{"type":"i64", "value":4}, "null_count":0, "row_count":10}]},
+    {"id":"overlap", "columns":[{"column":"x", "data_type":{"type":"i64"}, "min":{"type":"i64", "value":3}, "max":{"type":"i64", "value":8}, "null_count":0, "row_count":10}]},
+    {"id":"absent", "columns":[{"column":"x", "data_type":{"type":"i64"}, "row_count":10}]},
+    {"id":"truncated", "columns":[{"column":"x", "data_type":{"type":"i64"}, "min":{"type":"i64", "value":1}, "max":{"type":"i64", "value":4}, "null_count":0, "row_count":10, "max_truncated":true}]}
+  ]
+}
