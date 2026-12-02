@@ -54,6 +54,7 @@ pub enum IndexError {
     SequenceGap(u64, u64),
     SequenceOverlap(u64, u64),
     InvalidRecord(u64),
+    TimestampOrder(u64),
 }
 impl fmt::Display for IndexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -76,6 +77,7 @@ impl Manifest {
             }
             let mut seq = None;
             let mut end = 0;
+            let mut timestamp = None;
             for r in &s.records {
                 if r.offset < end
                     || r.offset.saturating_add(u64::from(r.length)) > s.byte_length
@@ -83,7 +85,11 @@ impl Manifest {
                 {
                     return Err(IndexError::InvalidRecord(s.id));
                 }
+                if timestamp.is_some_and(|p| r.timestamp < p) {
+                    return Err(IndexError::TimestampOrder(s.id));
+                }
                 seq = Some(r.sequence);
+                timestamp = Some(r.timestamp);
                 end = r.offset + u64::from(r.length);
             }
             if let Some((id, last)) = previous {
@@ -93,7 +99,7 @@ impl Manifest {
                 if s.start_sequence <= last {
                     return Err(IndexError::SequenceOverlap(last, s.start_sequence));
                 }
-                if s.start_sequence != last + 1 {
+                if last.checked_add(1) != Some(s.start_sequence) {
                     return Err(IndexError::SequenceGap(last, s.start_sequence));
                 }
             }
@@ -113,7 +119,8 @@ impl SparseIndex {
                 let stride = match policy {
                     Sampling::FixedStride(n) => n.max(1),
                     Sampling::ByteBudget(b) => {
-                        ((s.byte_length.saturating_add(b.max(1) - 1)) / b.max(1)).max(1) as usize
+                    let desired = s.byte_length.div_ceil(b.max(1)).max(1);
+                    usize::try_from(desired).unwrap_or(usize::MAX)
                     }
                 };
                 let mut entries: Vec<_> = s
@@ -149,6 +156,7 @@ impl SparseIndex {
             .sum()
     }
     pub fn lookup_sequence(&self, m: &Manifest, sequence: u64) -> Option<Lookup> {
+        if m.validate().is_err() { return None; }
         let s = m
             .segments
             .iter()
@@ -178,6 +186,7 @@ impl SparseIndex {
         })
     }
     pub fn lookup_timestamp(&self, m: &Manifest, timestamp: i64) -> Option<Lookup> {
+        if m.validate().is_err() { return None; }
         let s = m.segments.iter().find(|s| {
             timestamp >= s.records[0].timestamp
                 && timestamp <= s.records[s.records.len() - 1].timestamp
