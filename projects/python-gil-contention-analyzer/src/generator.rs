@@ -36,7 +36,9 @@ pub fn generate(seed: u64, threads: u32, rounds: u32) -> Vec<String> {
         out.push(record(now, owner, "acquire"));
         now += 1;
         // A seeded, bounded hold duration makes workload comparisons useful.
-        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         now = now.saturating_add(4 + ((rng >> 32) % 7));
         out.push(record(now, owner, "release"));
         now += 1;
