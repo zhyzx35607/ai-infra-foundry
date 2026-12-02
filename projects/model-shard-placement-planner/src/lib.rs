@@ -163,6 +163,9 @@ pub fn validate(input: &Input) -> Result<(), PlannerError> {
         if l.bandwidth_bytes_per_second == 0 || l.bandwidth_bytes_per_second > MAX_BYTES {
             return Err(err("link bandwidth must be in 1..=MAX_BYTES"));
         }
+        if l.latency_micros > MAX_BYTES {
+            return Err(err("link latency exceeds MAX_BYTES"));
+        }
     }
     let mut shards = BTreeMap::new();
     let mut total = 0_u64;
@@ -180,6 +183,9 @@ pub fn validate(input: &Input) -> Result<(), PlannerError> {
                 "shard {} has invalid size or replica count",
                 s.id
             )));
+        }
+        if s.communicate_bytes_per_second > MAX_BYTES {
+            return Err(err(format!("shard {} communication rate exceeds MAX_BYTES", s.id)));
         }
         total = total
             .checked_add(
@@ -531,6 +537,9 @@ fn path_cost(input: &Input, src: usize, dst: usize) -> u128 {
         return 0;
     }
     let n = input.devices.len();
+    let indices = input.devices.iter().enumerate()
+        .map(|(index, device)| (device.id.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
     let mut dist = vec![u128::MAX; n];
     let mut done = vec![false; n];
     dist[src] = 0;
@@ -545,10 +554,10 @@ fn path_cost(input: &Input, src: usize, dst: usize) -> u128 {
         }
         done[u] = true;
         for l in &input.links {
-            let v = if input.devices.iter().position(|d| d.id == l.a) == Some(u) {
-                input.devices.iter().position(|d| d.id == l.b)
-            } else if input.devices.iter().position(|d| d.id == l.b) == Some(u) {
-                input.devices.iter().position(|d| d.id == l.a)
+            let v = if indices.get(l.a.as_str()) == Some(&u) {
+                indices.get(l.b.as_str()).copied()
+            } else if indices.get(l.b.as_str()) == Some(&u) {
+                indices.get(l.a.as_str()).copied()
             } else {
                 None
             };
@@ -607,7 +616,7 @@ fn diagnose(input: &Input, caps: &[u64]) -> Vec<Diagnostic> {
             });
             continue;
         }
-        let total = eligible.iter().fold(0_u128, |a, d| a + caps[*d] as u128);
+        let total = eligible.iter().fold(0_u128, |a, d| a.saturating_add(caps[*d] as u128));
         if eligible
             .iter()
             .filter(|d| caps[**d] >= s.size_bytes)
@@ -627,6 +636,16 @@ fn diagnose(input: &Input, caps: &[u64]) -> Vec<Diagnostic> {
     }
     if out.is_empty() && input.constraints.connected_replicas {
         out.push(Diagnostic{kind:"topology".into(),message:"replica placements require devices in the same connected topology component; add links or relax the connected-replica constraint".into()});
+    }
+    if out.is_empty() {
+        for group in &input.constraints.separate {
+            if group.iter().map(|id| input.shards.iter().find(|s| &s.id == id).unwrap().replicas).sum::<usize>() > input.devices.len() {
+                out.push(Diagnostic {
+                    kind: "replication".into(),
+                    message: format!("separate group {:?} requires more distinct device placements than the {} available devices", group, input.devices.len()),
+                });
+            }
+        }
     }
     if out.is_empty() {
         out.push(Diagnostic{kind:"constraints".into(),message:"combined capacity, allowed-device, replica, or placement-group constraints have no feasible assignment".into()});
