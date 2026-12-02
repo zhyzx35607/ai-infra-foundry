@@ -1,0 +1,12 @@
+{
+  "roots": ["module"],
+  "objects": [
+    {"id":"module","type":"Module","size":128,"references":["table","cache"]},
+    {"id":"table","type":"RefArray","size":64,"references":["entry-1","entry-2"]},
+    {"id":"cache","type":"Map","size":256,"references":["entry-2","payload"]},
+    {"id":"entry-1","type":"Record","size":48,"references":[]},
+    {"id":"entry-2","type":"Record","size":48,"references":["payload"]},
+    {"id":"payload","type":"ByteArray","size":4096,"references":[]},
+    {"id":"orphan","type":"Record","size":16,"references":[]}
+  ]
+}
