@@ -3,6 +3,7 @@ init data 0
 init flag 0
 thread
 store data = 1 relaxed
+fence sc
 store flag = 1 relaxed
 thread
 load rflag = flag relaxed
