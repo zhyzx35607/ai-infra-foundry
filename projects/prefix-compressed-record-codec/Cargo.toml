@@ -1,0 +1,12 @@
+[package]
+name = "prefix-compressed-record-codec"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded streaming prefix-compressed sorted record codec"
+license = "MIT"
+
+[dependencies]
+
+[[bin]]
+name = "pcrc"
+path = "src/main.rs"
