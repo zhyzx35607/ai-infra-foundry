@@ -1,0 +1,10 @@
+{
+  "max_traces": 2,
+  "max_buffer_bytes": 2048,
+  "policies": [
+    {"name":"errors","policy":{"kind":"error"}},
+    {"name":"slow","policy":{"kind":"latency","min_ms":100}},
+    {"name":"checkout","policy":{"kind":"attribute","key":"service.name","equals":"checkout"}},
+    {"name":"sample","policy":{"kind":"probabilistic","rate":0.25,"seed":42}}
+  ]
+}

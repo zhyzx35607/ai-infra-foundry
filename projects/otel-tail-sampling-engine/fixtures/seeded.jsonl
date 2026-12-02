@@ -1,0 +1,4 @@
+{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","startTimeUnixNano":"1000000000","endTimeUnixNano":"1250000000","status":{"code":2},"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}],"flags":0}
+{"traceId":"00000000000000000000000000000002","spanId":"0000000000000002","startTimeUnixNano":"1000000000","endTimeUnixNano":"1020000000","status":{"code":1},"attributes":[],"flags":0}
+{"traceId":"00000000000000000000000000000003","spanId":"0000000000000003","startTimeUnixNano":"1000000000","endTimeUnixNano":"1010000000","status":{"code":1},"attributes":[],"flags":0}
+{"traceId":"00000000000000000000000000000003","spanId":"0000000000000004","startTimeUnixNano":"1010000000","endTimeUnixNano":"1060000000","status":{"code":1},"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}],"sampledEnd":true}
