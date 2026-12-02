@@ -23,8 +23,8 @@ fn committed_operations_replay_in_order_and_torn_transaction_is_discarded() {
 
     assert_eq!(report.valid_prefix_bytes, boundary as u64);
     assert_eq!(report.committed_transactions, 1);
-    assert_eq!(report.state.get("a").map(String::as_str), Some("new"));
-    assert!(!report.state.contains_key("b"));
+    assert_eq!(value(&report, b"a"), Some(b"new".as_slice()));
+    assert_eq!(value(&report, b"b"), None);
     assert!(matches!(
         report.discarded_tail_reason,
         TailReason::UncommittedTransaction
@@ -57,7 +57,7 @@ fn truncated_header_and_payload_leave_boundary_at_previous_commit() {
         report.discarded_tail_reason,
         TailReason::TruncatedPayload
     ));
-    assert!(!report.state.contains_key("z"));
+    assert_eq!(value(&report, b"z"), None);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn checksum_corruption_and_sequence_gap_stop_at_verified_commit() {
         report.discarded_tail_reason,
         TailReason::ChecksumMismatch
     ));
-    assert!(!report.state.contains_key("bad"));
+    assert_eq!(value(&report, b"bad"), None);
 
     let mut gap = committed;
     gap.extend_from_slice(&encode_record(9, 2, &[]));
@@ -86,6 +86,21 @@ fn checksum_corruption_and_sequence_gap_stop_at_verified_commit() {
         report.discarded_tail_reason,
         TailReason::SequenceGap
     ));
+}
+
+#[test]
+fn replay_preserves_non_utf8_keys_and_values() {
+    let log = encode_transaction(1, &[Operation::Put(vec![0xff], vec![0xfe, 0x00])]);
+    let report = scan(&log);
+    assert_eq!(value(&report, &[0xff]), Some(&[0xfe, 0x00][..]));
+}
+
+fn value<'a>(report: &'a wal_recovery_engine::RecoveryReport, key: &[u8]) -> Option<&'a [u8]> {
+    report
+        .state
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.value.as_slice())
 }
 
 #[test]

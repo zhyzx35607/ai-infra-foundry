@@ -54,7 +54,13 @@ pub struct RecoveryReport {
     pub valid_records: u64,
     pub committed_transactions: u64,
     pub discarded_tail_reason: TailReason,
-    pub state: BTreeMap<String, String>,
+    pub state: Vec<KeyValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KeyValue {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -219,13 +225,10 @@ pub fn recover<R: Read>(mut reader: R, limits: Limits) -> Result<RecoveryReport,
             for op in pending.drain(..) {
                 match op {
                     Operation::Put(k, v) => {
-                        state.insert(
-                            String::from_utf8_lossy(&k).into_owned(),
-                            String::from_utf8_lossy(&v).into_owned(),
-                        );
+                        state.insert(k, v);
                     }
                     Operation::Delete(k) => {
-                        state.remove(&String::from_utf8_lossy(&k).into_owned());
+                        state.remove(&k);
                     }
                 }
             }
@@ -238,6 +241,10 @@ pub fn recover<R: Read>(mut reader: R, limits: Limits) -> Result<RecoveryReport,
     if matches!(reason, TailReason::CleanEof) && !pending.is_empty() {
         reason = TailReason::UncommittedTransaction;
     }
+    let state = state
+        .into_iter()
+        .map(|(key, value)| KeyValue { key, value })
+        .collect();
     Ok(RecoveryReport {
         valid_prefix_bytes: committed_boundary,
         input_bytes: offset,
@@ -298,7 +305,8 @@ mod tests {
         bytes.extend_from_slice(b"WA");
         let report = recover(bytes.as_slice(), Limits::default()).unwrap();
         assert_eq!(report.valid_prefix_bytes, boundary as u64);
-        assert_eq!(report.state.get("a").map(String::as_str), Some("1"));
+        assert_eq!(report.state[0].key, b"a");
+        assert_eq!(report.state[0].value, b"1");
         assert!(matches!(
             report.discarded_tail_reason,
             TailReason::TruncatedHeader

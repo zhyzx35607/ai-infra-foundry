@@ -19,7 +19,7 @@ Each record has a 24-byte little-endian header followed by its payload.
 
 Operation payloads start with an opcode byte (`1` put, `2` delete), followed by little-endian `u32` key and value lengths and the corresponding bytes. Deletes require a zero value length. A commit marker has an empty payload. Recovery publishes operations only when it validates the commit marker, so an incomplete transaction never changes replay state. Sequence numbers continue across transaction boundaries.
 
-`recover` accepts any `Read` implementation and applies byte, record, and payload limits. Its report gives the last committed byte boundary, total bytes scanned, record and transaction counts, replayed state, and the exact reason scanning stopped. The boundary is suitable for truncation because it never advances past a verified commit.
+`recover` accepts any `Read` implementation and applies byte, record, and payload limits. Its report gives the last committed byte boundary, total bytes scanned, record and transaction counts, replayed state as byte-array key/value entries, and the exact reason scanning stopped. The boundary is suitable for truncation because it never advances past a verified commit.
 
 ## CLI
 
