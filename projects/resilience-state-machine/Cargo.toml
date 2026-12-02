@@ -1,0 +1,14 @@
+[package]
+name = "resilience-state-machine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic circuit breaker and bulkhead policy replay"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "resilience-replay"
+path = "src/main.rs"

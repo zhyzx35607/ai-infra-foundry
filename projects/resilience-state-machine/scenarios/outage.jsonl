@@ -1,0 +1,4 @@
+{"at_ms":0,"id":"outage-1","duration_ms":1,"outcome":"failure"}
+{"at_ms":1,"id":"outage-2","duration_ms":1,"outcome":"timeout"}
+{"at_ms":12,"id":"probe-1","duration_ms":1,"outcome":"probe_success"}
+{"at_ms":13,"id":"recovered-1","duration_ms":1,"outcome":"success"}
