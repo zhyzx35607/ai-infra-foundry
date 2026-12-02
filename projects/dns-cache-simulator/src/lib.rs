@@ -1,6 +1,112 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub fn run_cli(args: &[String], input: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let trace: Trace = serde_json::from_str(input)?;
+    let values = |flag: &str| -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
+        let mut found = Vec::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == flag {
+                found.push(
+                    iter.next()
+                        .ok_or_else(|| format!("{flag} requires a value"))?
+                        .clone(),
+                );
+            }
+        }
+        Ok((!found.is_empty()).then_some(found))
+    };
+    let capacities = values("--sweep-capacity")?
+        .unwrap_or_else(|| {
+            vec![args
+                .windows(2)
+                .find(|w| w[0] == "--capacity")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| "1024".into())]
+        })
+        .into_iter()
+        .map(|v| v.parse::<usize>().map_err(Into::into))
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    if capacities.is_empty() {
+        return Err("capacity sweep requires at least one value".into());
+    }
+    let policies = values("--sweep-policy")?.unwrap_or_else(|| {
+        vec![args
+            .windows(2)
+            .find(|w| w[0] == "--policy")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| "both".into())]
+    });
+    let mut evictions = Vec::new();
+    for policy in policies {
+        match policy.as_str() {
+            "lru" => evictions.push(Eviction::Lru),
+            "fifo" => evictions.push(Eviction::Fifo),
+            "both" => evictions.extend([Eviction::Lru, Eviction::Fifo]),
+            _ => return Err("policy must be lru, fifo, or both".into()),
+        }
+    }
+    if evictions.is_empty() {
+        return Err("policy sweep requires at least one value".into());
+    }
+    let mut lines = Vec::new();
+    for capacity in capacities {
+        for &eviction in &evictions {
+            let metrics = simulate(&trace, &Config { capacity, eviction });
+            let name = match eviction {
+                Eviction::Lru => "lru",
+                Eviction::Fifo => "fifo",
+            };
+            lines.push(serde_json::to_string(&serde_json::json!({"schema_version":1,"policy":name,"capacity":capacity,"metrics":metrics}))?);
+        }
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::run_cli;
+
+    #[test]
+    fn emits_stable_jsonl_for_multiple_sweep_combinations() {
+        let args = [
+            "--sweep-capacity",
+            "1",
+            "--sweep-capacity",
+            "2",
+            "--sweep-policy",
+            "lru",
+            "--sweep-policy",
+            "fifo",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let run = || run_cli(&args, r#"{"queries":[],"responses":[]}"#).unwrap();
+        let rows = run();
+        assert_eq!(rows, run());
+        assert_eq!(
+            rows.iter()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    (
+                        row["schema_version"].as_u64().unwrap(),
+                        row["capacity"].as_u64().unwrap(),
+                        row["policy"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (1, 1, "lru".into()),
+                (1, 1, "fifo".into()),
+                (1, 2, "lru".into()),
+                (1, 2, "fifo".into())
+            ]
+        );
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Answer {
