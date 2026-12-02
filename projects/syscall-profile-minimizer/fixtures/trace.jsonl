@@ -1,0 +1,2 @@
+{"architecture":"x86_64","syscall":"read","count":12}
+{"architecture":"x86_64","syscall":"write","count":2}
