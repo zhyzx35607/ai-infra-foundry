@@ -84,6 +84,8 @@ pub struct Report {
     pub selected_row_groups: usize,
     pub total_scan_bytes: i64,
     pub estimated_scan_bytes: i64,
+    pub estimated_bytes_avoided: i64,
+    pub uncertainty: bool,
     pub row_groups: Vec<GroupReport>,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +94,7 @@ pub struct GroupReport {
     pub row_count: i64,
     pub scan_bytes: i64,
     pub selected: bool,
+    pub uncertainty: bool,
     pub evidence: Vec<Evidence>,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +122,14 @@ fn leaves<'a>(p: &'a Predicate, out: &mut Vec<&'a Predicate>) {
             }
         }
         _ => out.push(p),
+    }
+}
+fn node_count(p: &Predicate) -> usize {
+    match p {
+        Predicate::And { predicates } => predicates
+            .iter()
+            .fold(1usize, |n, child| n.saturating_add(node_count(child))),
+        _ => 1,
     }
 }
 fn column(p: &Predicate) -> &str {
@@ -213,6 +224,17 @@ fn evidence(
             reason: "column statistics are missing".into(),
         };
     };
+    if group.row_count < 0
+        || stats
+            .null_count
+            .is_some_and(|count| count < 0 || count > group.row_count)
+    {
+        return Evidence {
+            column: col.into(),
+            decision: "unknown".into(),
+            reason: "row count or null_count is invalid".into(),
+        };
+    }
     if let Predicate::IsNull { .. } = p {
         return match stats.null_count {
             Some(0) => Evidence {
@@ -232,9 +254,16 @@ fn evidence(
             },
         };
     }
+    if stats.null_count == Some(group.row_count) && group.row_count > 0 {
+        return Evidence {
+            column: col.into(),
+            decision: "pruned".into(),
+            reason: "all rows are null, so comparison cannot match".into(),
+        };
+    }
     if let Predicate::IsNotNull { .. } = p {
         return match stats.null_count {
-            Some(n) if n >= group.row_count => Evidence {
+            Some(n) if n == group.row_count => Evidence {
                 column: col.into(),
                 decision: "pruned".into(),
                 reason: "all rows are null".into(),
@@ -259,23 +288,33 @@ fn evidence(
         };
     }
     match (&stats.min, &stats.max) {
-        (Some(min), Some(max)) => match range_excludes(p, min, max) {
-            Some(true) => Evidence {
-                column: col.into(),
-                decision: "pruned".into(),
-                reason: format!("statistics [{min:?}, {max:?}] exclude predicate"),
-            },
-            Some(false) => Evidence {
-                column: col.into(),
-                decision: "possible".into(),
-                reason: format!("statistics [{min:?}, {max:?}] overlap predicate"),
-            },
-            None => Evidence {
-                column: col.into(),
-                decision: "unknown".into(),
-                reason: "predicate and statistics types differ or bounds are invalid".into(),
-            },
-        },
+        (Some(min), Some(max)) => {
+            let valid_bounds = compare(min, max).is_some_and(|order| !order.is_gt());
+            if !valid_bounds {
+                return Evidence {
+                    column: col.into(),
+                    decision: "unknown".into(),
+                    reason: "statistics bounds are incompatible or reversed".into(),
+                };
+            }
+            match range_excludes(p, min, max) {
+                Some(true) => Evidence {
+                    column: col.into(),
+                    decision: "pruned".into(),
+                    reason: format!("statistics [{min:?}, {max:?}] exclude predicate"),
+                },
+                Some(false) => Evidence {
+                    column: col.into(),
+                    decision: "possible".into(),
+                    reason: format!("statistics [{min:?}, {max:?}] overlap predicate"),
+                },
+                None => Evidence {
+                    column: col.into(),
+                    decision: "unknown".into(),
+                    reason: "predicate and statistics types differ or bounds are invalid".into(),
+                },
+            }
+        }
         _ => Evidence {
             column: col.into(),
             decision: "unknown".into(),
@@ -290,16 +329,21 @@ fn report(
     predicate: &Predicate,
     max_terms: usize,
 ) -> Result<Report, String> {
+    if node_count(predicate) > max_terms {
+        return Err("predicate term limit exceeded".into());
+    }
     let mut terms = Vec::new();
     leaves(predicate, &mut terms);
     if terms.len() > max_terms {
         return Err("predicate term limit exceeded".into());
     }
     let mut output = Vec::new();
-    let (mut total, mut selected_bytes, mut count) = (0i64, 0i64, 0usize);
+    let (mut total, mut selected_bytes, mut count, mut uncertainty) = (0i64, 0i64, 0usize, false);
     for (index, g) in groups.iter().enumerate() {
         let evidence: Vec<_> = terms.iter().map(|p| evidence(p, g, partitions)).collect();
         let selected = !evidence.iter().any(|e| e.decision == "pruned");
+        let group_uncertainty = evidence.iter().any(|e| e.decision == "unknown");
+        uncertainty |= group_uncertainty;
         total = total.saturating_add(g.scan_bytes.max(0));
         if selected {
             count += 1;
@@ -310,6 +354,7 @@ fn report(
             row_count: g.row_count,
             scan_bytes: g.scan_bytes,
             selected,
+            uncertainty: group_uncertainty,
             evidence,
         });
     }
@@ -319,6 +364,8 @@ fn report(
         selected_row_groups: count,
         total_scan_bytes: total,
         estimated_scan_bytes: selected_bytes,
+        estimated_bytes_avoided: total.saturating_sub(selected_bytes),
+        uncertainty,
         row_groups: output,
     })
 }
@@ -432,4 +479,141 @@ pub fn plan_file(
         predicate,
         max_predicate_terms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(columns: BTreeMap<String, ColumnStatistics>) -> MetadataGroup {
+        MetadataGroup {
+            row_count: 10,
+            scan_bytes: 100,
+            columns,
+        }
+    }
+
+    #[test]
+    fn missing_statistics_are_retained_and_costed_as_uncertain() {
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![group(BTreeMap::new())],
+            partitions: BTreeMap::new(),
+        };
+        let predicate = Predicate::Ge {
+            column: "x".into(),
+            value: Scalar::Number(10.0),
+        };
+        let report = plan_metadata(&metadata, &predicate, 8).unwrap();
+        assert!(report.row_groups[0].selected);
+        assert!(report.uncertainty);
+        assert_eq!(report.estimated_scan_bytes, 100);
+        assert_eq!(report.estimated_bytes_avoided, 0);
+        assert_eq!(
+            report.row_groups[0].evidence[0].reason,
+            "column statistics are missing"
+        );
+    }
+
+    #[test]
+    fn inclusive_boundaries_are_retained_and_outside_ranges_are_pruned() {
+        let mut columns = BTreeMap::new();
+        columns.insert(
+            "x".into(),
+            ColumnStatistics {
+                min: Some(Scalar::Number(10.0)),
+                max: Some(Scalar::Number(20.0)),
+                null_count: Some(0),
+                truncated: false,
+            },
+        );
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![group(columns.clone()), group(columns)],
+            partitions: BTreeMap::new(),
+        };
+        let boundary = Predicate::Eq {
+            column: "x".into(),
+            value: Scalar::Number(10.0),
+        };
+        let report = plan_metadata(&metadata, &boundary, 8).unwrap();
+        assert_eq!(report.selected_row_groups, 2);
+        assert_eq!(report.estimated_scan_bytes, 200);
+        assert!(!report.uncertainty);
+        assert_eq!(
+            report.row_groups[0].evidence[0].reason,
+            "statistics [Number(10.0), Number(20.0)] overlap predicate"
+        );
+
+        let outside = Predicate::Gt {
+            column: "x".into(),
+            value: Scalar::Number(20.0),
+        };
+        let report = plan_metadata(&metadata, &outside, 8).unwrap();
+        assert_eq!(report.selected_row_groups, 0);
+        assert_eq!(report.estimated_bytes_avoided, 200);
+    }
+
+    #[test]
+    fn reversed_bounds_and_all_null_comparisons_never_create_false_negatives() {
+        let invalid = ColumnStatistics {
+            min: Some(Scalar::Number(20.0)),
+            max: Some(Scalar::Number(10.0)),
+            null_count: None,
+            truncated: false,
+        };
+        let all_null = ColumnStatistics {
+            min: Some(Scalar::Number(100.0)),
+            max: Some(Scalar::Number(200.0)),
+            null_count: Some(10),
+            truncated: false,
+        };
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![group(BTreeMap::from([
+                ("bad".into(), invalid),
+                ("nulls".into(), all_null),
+            ]))],
+            partitions: BTreeMap::new(),
+        };
+        let predicate = Predicate::And {
+            predicates: vec![
+                Predicate::Gt {
+                    column: "bad".into(),
+                    value: Scalar::Number(100.0),
+                },
+                Predicate::Eq {
+                    column: "nulls".into(),
+                    value: Scalar::Number(150.0),
+                },
+            ],
+        };
+        let report = plan_metadata(&metadata, &predicate, 8).unwrap();
+        assert!(!report.row_groups[0].selected);
+        assert_eq!(report.row_groups[0].evidence[0].decision, "unknown");
+        assert_eq!(
+            report.row_groups[0].evidence[1].reason,
+            "all rows are null, so comparison cannot match"
+        );
+        assert!(report.uncertainty);
+    }
+
+    #[test]
+    fn predicate_bound_counts_conjunction_nodes() {
+        let predicate = Predicate::And {
+            predicates: vec![Predicate::Eq {
+                column: "x".into(),
+                value: Scalar::Number(1.0),
+            }],
+        };
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![],
+            partitions: BTreeMap::new(),
+        };
+        assert_eq!(
+            plan_metadata(&metadata, &predicate, 1).unwrap_err(),
+            "predicate term limit exceeded"
+        );
+    }
 }
