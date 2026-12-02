@@ -1,0 +1,9 @@
+{"version":1,"timestamp_ns":0,"task":"worker-a","event":"create"}
+{"version":1,"timestamp_ns":1,"task":"worker-a","event":"wake"}
+{"version":1,"timestamp_ns":2,"task":"worker-a","event":"poll_start"}
+{"version":1,"timestamp_ns":20,"task":"worker-a","event":"poll_end","progress":true}
+{"version":1,"timestamp_ns":21,"task":"worker-a","event":"park"}
+{"version":1,"timestamp_ns":100,"task":"worker-a","event":"wake"}
+{"version":1,"timestamp_ns":101,"task":"worker-a","event":"poll_start"}
+{"version":1,"timestamp_ns":120,"task":"worker-a","event":"poll_end","progress":true}
+{"version":1,"timestamp_ns":121,"task":"worker-a","event":"complete"}

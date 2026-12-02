@@ -1,0 +1,15 @@
+{"version":1,"timestamp_ns":0,"task":"steady","event":"create"}
+{"version":1,"timestamp_ns":1,"task":"steady","event":"poll_start"}
+{"version":1,"timestamp_ns":10,"task":"steady","event":"poll_end","progress":true}
+{"version":1,"timestamp_ns":11,"task":"steady","event":"complete"}
+{"version":1,"timestamp_ns":12,"task":"storm","event":"create"}
+{"version":1,"timestamp_ns":13,"task":"storm","event":"wake"}
+{"version":1,"timestamp_ns":14,"task":"storm","event":"wake"}
+{"version":1,"timestamp_ns":15,"task":"storm","event":"wake"}
+{"version":1,"timestamp_ns":16,"task":"storm","event":"poll_start"}
+{"version":1,"timestamp_ns":30,"task":"storm","event":"poll_end","progress":false}
+{"version":1,"timestamp_ns":31,"task":"storm","event":"wake"}
+{"version":1,"timestamp_ns":32,"task":"storm","event":"wake"}
+{"version":1,"timestamp_ns":33,"task":"storm","event":"poll_start"}
+{"version":1,"timestamp_ns":50,"task":"storm","event":"poll_end","progress":false}
+{"version":1,"timestamp_ns":51,"task":"storm","event":"complete"}
