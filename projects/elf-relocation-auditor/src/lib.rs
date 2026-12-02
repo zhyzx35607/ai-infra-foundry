@@ -83,7 +83,16 @@ pub struct Report {
     pub symbols: Vec<Symbol>,
     pub relocations: Vec<Relocation>,
     pub dynamic_dependencies: Vec<String>,
+    pub dynamic_entries: Vec<DynamicEntry>,
     pub diagnostics: Vec<Diagnostic>,
+}
+#[derive(Serialize)]
+pub struct DynamicEntry {
+    pub section: usize,
+    pub file_offset: u64,
+    pub tag: i64,
+    pub value: u64,
+    pub string: Option<String>,
 }
 fn diag(
     out: &mut Vec<Diagnostic>,
@@ -122,6 +131,13 @@ pub fn inspect(data: &[u8]) -> Report {
 }
 
 pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
+    inspect_with_limits_and_sections(data, max_records, MAX_SECTIONS)
+}
+pub fn inspect_with_limits_and_sections(
+    data: &[u8],
+    max_records: usize,
+    max_sections: usize,
+) -> Report {
     let mut diagnostics = Vec::new();
     let empty = || Report {
         class: "unknown".into(),
@@ -131,6 +147,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         symbols: vec![],
         relocations: vec![],
         dynamic_dependencies: vec![],
+        dynamic_entries: vec![],
         diagnostics: vec![],
     };
     if data.len() < 4 {
@@ -227,7 +244,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
     };
     let minsh = if is64 { 64 } else { 40 };
     let table_bytes = u64::from(shentsize).checked_mul(u64::from(shnum));
-    if shnum as usize > MAX_SECTIONS
+    if shnum as usize > max_sections.min(MAX_SECTIONS)
         || (shentsize as usize) < minsh
         || (shnum > 0 && table_bytes.and_then(|n| range(data, shoff, n)).is_none())
     {
@@ -399,6 +416,63 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         }
     }
     let mut symbols = Vec::new();
+    let mut dynamic_entries = Vec::new();
+    for (di, d) in raw.iter().enumerate().filter(|(_, s)| s.typ == 6) {
+        let min = if is64 { 16 } else { 8 };
+        if d.entsize < min
+            || d.entsize == 0
+            || d.size % d.entsize != 0
+            || d.size / d.entsize > max_records as u64
+        {
+            diag(
+                &mut diagnostics,
+                "invalid_dynamic_table",
+                "dynamic entry dimensions are invalid",
+                Some(di),
+                Some(d.off),
+            );
+            continue;
+        }
+        let Some(bytes) = range(data, d.off, d.size) else {
+            diag(
+                &mut diagnostics,
+                "dynamic_table_out_of_range",
+                "dynamic table exceeds file bounds",
+                Some(di),
+                Some(d.off),
+            );
+            continue;
+        };
+        let dynstr = raw
+            .get(d.link as usize)
+            .filter(|s| s.typ == 3)
+            .and_then(|s| range(data, s.off, s.size));
+        for (idx, b) in bytes.chunks_exact(d.entsize as usize).enumerate() {
+            let (tag, value) = if is64 {
+                (endian.u64(&b[..8]) as i64, endian.u64(&b[8..16]))
+            } else {
+                (
+                    endian.u32(&b[..4]) as i32 as i64,
+                    u64::from(endian.u32(&b[4..8])),
+                )
+            };
+            if tag == 0 {
+                break;
+            }
+            let string = if matches!(tag, 1 | 14 | 15 | 29) {
+                dynstr.map(|s| cstr(s, value as usize))
+            } else {
+                None
+            };
+            dynamic_entries.push(DynamicEntry {
+                section: di,
+                file_offset: d.off + (idx as u64) * d.entsize,
+                tag,
+                value,
+                string,
+            });
+        }
+    }
     let mut sym_lookup: HashMap<(usize, usize), String> = HashMap::new();
     let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
     for (ti, t) in raw
@@ -676,6 +750,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         symbols,
         relocations,
         dynamic_dependencies,
+        dynamic_entries,
         diagnostics,
     }
 }

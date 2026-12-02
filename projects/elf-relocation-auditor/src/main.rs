@@ -1,7 +1,7 @@
 use std::{env, fs::File, io::Read, process};
 
 fn usage() -> ! {
-    eprintln!("usage: elf-relocation-auditor <file> [--max-file-size BYTES] [--max-records COUNT] [--pretty]");
+    eprintln!("usage: elf-relocation-auditor <file> [--max-file-size BYTES] [--max-sections COUNT] [--max-records COUNT] [--pretty]");
     process::exit(2)
 }
 
@@ -16,12 +16,14 @@ fn main() {
     let Some(path) = args.next() else { usage() };
     let mut max_file_size = 64 * 1024 * 1024usize;
     let mut max_records = 2_000_000usize;
+    let mut max_sections = 65_536usize;
     let mut pretty = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pretty" => pretty = true,
             "--max-file-size" => max_file_size = number(args.next()),
             "--max-records" => max_records = number(args.next()),
+            "--max-sections" => max_sections = number(args.next()),
             _ => usage(),
         }
     }
@@ -42,7 +44,8 @@ fn main() {
         eprintln!("input exceeds --max-file-size");
         process::exit(2);
     }
-    let report = elf_relocation_auditor::inspect_with_limits(&bytes, max_records);
+    let report =
+        elf_relocation_auditor::inspect_with_limits_and_sections(&bytes, max_records, max_sections);
     let json = if pretty {
         serde_json::to_string_pretty(&report)
     } else {
