@@ -1,0 +1,5 @@
+{
+  "default_action": "errno",
+  "architectures": ["x86_64"],
+  "rules": [{"names": ["definitely_not_a_linux_syscall"], "action": "allow"}]
+}

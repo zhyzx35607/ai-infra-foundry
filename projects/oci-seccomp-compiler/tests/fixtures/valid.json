@@ -1,0 +1,5 @@
+{
+  "default_action": "errno",
+  "architectures": ["x86_64", "aarch64"],
+  "rules": [{"groups": ["basic_io"], "action": "allow"}]
+}
