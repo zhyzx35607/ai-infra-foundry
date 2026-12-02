@@ -215,7 +215,6 @@ impl<T: Ord + Clone> RadixTree<T> {
         let mut stats = Statistics::default();
         Self::measure(&self.root, &mut stats);
         stats.sequences = self.sequences;
-        stats.logical_tokens = self.logical_token_count();
         stats.shared_token_savings = stats
             .logical_tokens
             .saturating_sub(stats.stored_edge_tokens);
@@ -226,21 +225,8 @@ impl<T: Ord + Clone> RadixTree<T> {
         stats
     }
 
-    fn logical_token_count(&self) -> usize {
-        fn measure<T>(node: &Node<T>, depth: usize) -> usize {
-            node.terminal.saturating_mul(depth)
-                + node
-                    .children
-                    .values()
-                    .map(|edge| measure(&edge.child, depth + edge.label.len()))
-                    .sum::<usize>()
-        }
-        measure(&self.root, 0)
-    }
-
     fn measure(node: &Node<T>, stats: &mut Statistics) {
         stats.nodes += 1;
-        stats.logical_tokens += node.terminal;
         for edge in node.children.values() {
             stats.stored_edge_tokens += edge.label.len();
             stats.logical_tokens += edge.label.len() * terminal_count(&edge.child);
@@ -287,6 +273,15 @@ pub struct ReplayEntry {
     pub result: serde_json::Value,
     pub radix: Statistics,
     pub trie_nodes: usize,
+    pub comparison: ComparativeStatistics,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ComparativeStatistics {
+    pub radix: Statistics,
+    pub trie_nodes: usize,
+    pub trie_edge_tokens: usize,
+    pub trie_estimated_storage_bytes: usize,
 }
 
 #[derive(Default)]
@@ -324,6 +319,22 @@ impl TrieNode {
     }
     fn count_nodes(&self) -> usize {
         1 + self.children.values().map(Self::count_nodes).sum::<usize>()
+    }
+    fn count_edges(&self) -> usize {
+        self.children.len()
+            + self.children.values().map(Self::count_edges).sum::<usize>()
+    }
+}
+
+fn compare_statistics(radix: &RadixTree<u32>, trie: &TrieNode) -> ComparativeStatistics {
+    let trie_nodes = trie.count_nodes();
+    let trie_edge_tokens = trie.count_edges();
+    ComparativeStatistics {
+        radix: radix.stats(),
+        trie_nodes,
+        trie_edge_tokens,
+        trie_estimated_storage_bytes: trie_edge_tokens * std::mem::size_of::<u32>()
+            + trie_nodes * std::mem::size_of::<usize>() * 3,
     }
 }
 
@@ -372,11 +383,13 @@ pub fn replay(operations: &[Operation]) -> Result<Vec<ReplayEntry>, String> {
                 serde_json::to_value(result).map_err(|error| error.to_string())?
             }
         };
+        let comparison = compare_statistics(&radix, &trie);
         output.push(ReplayEntry {
             operation: operation.clone(),
             result,
             radix: radix.stats(),
             trie_nodes: trie.count_nodes(),
+            comparison,
         });
     }
     Ok(output)
