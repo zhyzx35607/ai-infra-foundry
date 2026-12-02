@@ -1,0 +1,1 @@
+{"type":"object","properties":{"payload":{"$ref":"https://example.test/schema.json"}}}

@@ -1,0 +1,1 @@
+{"type":"object","properties":{"id":{"type":"integer"},"count":{"type":"integer","minimum":0,"maximum":100},"state":{"type":"string","enum":["ready","queued"]}},"required":["id"],"additionalProperties":true}
