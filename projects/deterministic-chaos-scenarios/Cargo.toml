@@ -1,0 +1,18 @@
+[package]
+name = "deterministic-chaos-scenarios"
+version = "0.1.0"
+edition = "2021"
+description = "Seeded, replayable fault injection for simulated workflows"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "deterministic_chaos_scenarios"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chaos-scenarios"
+path = "src/main.rs"
