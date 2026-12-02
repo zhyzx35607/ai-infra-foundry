@@ -1,0 +1,1 @@
+{"version":1,"nodes":[{"op":"source","id":"policy","label":"deployment policy","trust":"trusted","loc":{"file":"agent.rs","line":1,"column":1}},{"op":"sink","id":"system","input":"policy","kind":"privileged_instruction","label":"system prompt","loc":{"file":"agent.rs","line":2,"column":1}}]}
