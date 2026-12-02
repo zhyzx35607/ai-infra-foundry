@@ -1,0 +1,22 @@
+{
+  "graph": {
+    "tensors": [
+      {"name": "input", "shape": [4], "dtype": "FLOAT"},
+      {"name": "hidden", "shape": [4], "dtype": "FLOAT"},
+      {"name": "output", "shape": [4], "dtype": "FLOAT"}
+    ],
+    "nodes": [
+      {"name": "relu", "op": "Relu", "inputs": ["input"], "outputs": ["hidden"]},
+      {"name": "identity", "op": "Identity", "inputs": ["hidden"], "outputs": ["output"]}
+    ]
+  },
+  "calibration": {
+    "input": {"min": -1.0, "max": 1.0},
+    "hidden": {"min": 0.0, "max": 1.0},
+    "output": {"min": 0.0, "max": 1.0}
+  },
+  "candidates": [
+    {"name": "symmetric_int8", "bits": 8, "symmetric": true},
+    {"name": "asymmetric_int8", "bits": 8, "symmetric": false}
+  ]
+}
