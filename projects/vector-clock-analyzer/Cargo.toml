@@ -1,0 +1,18 @@
+[package]
+name = "vector-clock-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded vector clocks and deterministic causal event analysis"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "vector_clock_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vector-clock-analyzer"
+path = "src/main.rs"
