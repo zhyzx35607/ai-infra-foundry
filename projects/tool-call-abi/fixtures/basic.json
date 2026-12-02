@@ -1,0 +1,1 @@
+{"version":"1.0","tools":[{"name":"lookup","input":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["fast","safe"]}},"required":["id"]},"result":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}]}

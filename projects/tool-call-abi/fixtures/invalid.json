@@ -1,0 +1,1 @@
+{"version":"1","tools":[{"name":"bad","input":{"type":"string","pattern":"x"},"result":{"type":"null"}}]}
