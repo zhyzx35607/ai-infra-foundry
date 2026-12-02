@@ -1,0 +1,1 @@
+{"device_capacity_bytes":32,"allocator_alignment_bytes":8,"overlap":"concurrent","stages":[{"id":"stream0","stream":"s0"},{"id":"stream1","stream":"s1"}],"allocations":[{"id":"buffer0","size_bytes":9,"start_stage":"stream0","end_stage":"stream0"},{"id":"buffer1","size_bytes":9,"start_stage":"stream1","end_stage":"stream1"}]}
