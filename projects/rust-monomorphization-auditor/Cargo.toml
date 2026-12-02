@@ -1,0 +1,16 @@
+[package]
+name = "rust-monomorphization-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline heuristic auditor for Rust generic monomorphization growth"
+license = "MIT"
+
+[dependencies]
+syn = { version = "2.0.104", features = ["full", "visit", "extra-traits", "parsing"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+proc-macro2 = { version = "1.0.103", features = ["span-locations"] }
+quote = "1.0.42"
+
+[dev-dependencies]
+tempfile = "3.23.0"
