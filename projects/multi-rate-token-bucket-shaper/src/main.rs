@@ -1,4 +1,6 @@
-use multi_rate_token_bucket_shaper::{simulate, Config, InputRecord, QueuePolicy, Request};
+use multi_rate_token_bucket_shaper::{
+    generate_requests, simulate, Config, InputRecord, QueuePolicy, Request,
+};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -68,6 +70,12 @@ fn run() -> Result<(), String> {
     }
     if let Some(seed) = seed_override {
         config.seed = seed;
+    }
+    if let Some(workload) = config.workload.take() {
+        if !requests.is_empty() {
+            return Err("generated workload cannot be combined with request records".into());
+        }
+        requests = generate_requests(config.seed, &workload)?;
     }
     let result = simulate(config, requests)?;
     println!(

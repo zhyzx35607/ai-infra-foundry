@@ -40,9 +40,25 @@ pub struct Config {
     pub overflow: OverflowPolicy,
     pub policy: QueuePolicy,
     pub buckets: Vec<BucketConfig>,
+    #[serde(default)]
+    pub workload: Option<WorkloadConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkloadConfig {
+    pub tenants: Vec<String>,
+    pub request_count: usize,
+    pub start_ns: u64,
+    pub interval_ns: u64,
+    #[serde(default)]
+    pub jitter_ns: u64,
+    pub min_cost: u64,
+    pub max_cost: u64,
+    #[serde(default)]
+    pub deadline_slack_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Request {
     pub id: String,
     pub tenant: String,
@@ -105,6 +121,60 @@ pub struct SimulationResult {
     pub seed: u64,
     pub summary: Summary,
     pub results: Vec<RequestResult>,
+}
+
+pub fn generate_requests(seed: u64, workload: &WorkloadConfig) -> Result<Vec<Request>, String> {
+    if workload.request_count > 0 && workload.tenants.is_empty() {
+        return Err("generated workload requires at least one tenant".into());
+    }
+    if workload.min_cost == 0 || workload.max_cost < workload.min_cost {
+        return Err("generated workload requires 0 < min_cost <= max_cost".into());
+    }
+    let mut state = seed;
+    let cost_span = workload.max_cost - workload.min_cost + 1;
+    let mut requests = Vec::with_capacity(workload.request_count);
+    for index in 0..workload.request_count {
+        let index = u64::try_from(index).map_err(|_| "request_count exceeds supported range")?;
+        let scheduled = workload
+            .interval_ns
+            .checked_mul(index)
+            .and_then(|offset| workload.start_ns.checked_add(offset))
+            .ok_or("generated arrival time overflows nanoseconds")?;
+        let jitter = if workload.jitter_ns == 0 {
+            0
+        } else {
+            (u128::from(next_random(&mut state)) % (u128::from(workload.jitter_ns) + 1)) as u64
+        };
+        let arrival_ns = scheduled
+            .checked_add(jitter)
+            .ok_or("generated arrival time overflows nanoseconds")?;
+        let tenant_index = (next_random(&mut state) % workload.tenants.len() as u64) as usize;
+        let cost = workload.min_cost + next_random(&mut state) % cost_span;
+        let deadline_ns = workload
+            .deadline_slack_ns
+            .map(|slack| {
+                arrival_ns
+                    .checked_add(slack)
+                    .ok_or("generated deadline overflows nanoseconds")
+            })
+            .transpose()?;
+        requests.push(Request {
+            id: format!("generated-{index:08}"),
+            tenant: workload.tenants[tenant_index].clone(),
+            arrival_ns,
+            cost,
+            deadline_ns,
+        });
+    }
+    Ok(requests)
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -693,6 +763,7 @@ mod tests {
                 rate_period_ns: 10,
                 capacity: 1,
             }],
+            workload: None,
         }
     }
 
@@ -758,5 +829,22 @@ mod tests {
         assert_eq!(result.results[1].decision, Decision::DroppedOverflow);
         assert_eq!(result.results[2].decision, Decision::QueuedThenAdmitted);
         assert_eq!(result.results[2].decision_ns, Some(10));
+    }
+
+    #[test]
+    fn seeded_workload_generation_is_reproducible() {
+        let workload = WorkloadConfig {
+            tenants: vec!["a".into(), "b".into()],
+            request_count: 32,
+            start_ns: 10,
+            interval_ns: 100,
+            jitter_ns: 25,
+            min_cost: 1,
+            max_cost: 3,
+            deadline_slack_ns: Some(500),
+        };
+        let first = generate_requests(42, &workload).unwrap();
+        assert_eq!(first, generate_requests(42, &workload).unwrap());
+        assert_ne!(first, generate_requests(43, &workload).unwrap());
     }
 }
