@@ -288,7 +288,7 @@ pub fn analyze(module: &[u8], policy: &Policy) -> Result<Decision, String> {
                         let key = format!("{index}:{ordinal}");
                         if let Some(bound) = policy.loop_bounds.get(&key) {
                             if *bound > 1 {
-                                let body = costs[begin..=pos]
+                                let body = costs[begin + 1..pos]
                                     .iter()
                                     .fold(0u64, |s, (_, c)| s.saturating_add(*c));
                                 fuel = fuel.saturating_add(body.saturating_mul(bound - 1));

@@ -17,13 +17,36 @@ fn module(code: &[u8]) -> Vec<u8> {
 #[test]
 fn per_instruction_costs_and_loop_bounds_drive_fuel_estimate() {
     let bytes = module(&[0x03, 0x40, 0x01, 0x0b, 0x0b]);
-    let mut p = Policy::default();
-    p.instruction_costs =
-        BTreeMap::from([("loop".into(), 2), ("nop".into(), 3), ("end".into(), 1)]);
+    let mut p = Policy {
+        instruction_costs: BTreeMap::from([
+            ("loop".into(), 2),
+            ("nop".into(), 3),
+            ("end".into(), 1),
+        ]),
+        ..Policy::default()
+    };
     p.loop_bounds.insert("0:0".into(), 4);
     let d = analyze(&bytes, &p).unwrap();
-    assert_eq!(d.fuel_estimate, 25);
+    assert_eq!(d.fuel_estimate, 16);
     assert!(d.uncertainty_diagnostics.is_empty());
+}
+
+#[test]
+fn loop_end_closes_nested_control_constructs_and_excludes_delimiters_from_repeats() {
+    let bytes = module(&[0x03, 0x40, 0x02, 0x40, 0x01, 0x0b, 0x0b, 0x0b]);
+    let mut policy = Policy {
+        instruction_costs: BTreeMap::from([
+            ("loop".into(), 2),
+            ("block".into(), 7),
+            ("nop".into(), 3),
+            ("end".into(), 5),
+        ]),
+        ..Policy::default()
+    };
+    policy.loop_bounds.insert("0:0".into(), 4);
+    let decision = analyze(&bytes, &policy).unwrap();
+    assert_eq!(decision.functions[0].instruction_count, 6);
+    assert_eq!(decision.fuel_estimate, 72);
 }
 
 #[test]
