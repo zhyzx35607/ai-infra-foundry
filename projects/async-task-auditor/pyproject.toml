@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "async-task-auditor"
+version = "0.1.0"
+description = "Static asyncio task lifecycle auditor"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+async-task-auditor = "async_task_auditor.cli:main"
+
+[tool.setuptools]
+packages = ["async_task_auditor"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
