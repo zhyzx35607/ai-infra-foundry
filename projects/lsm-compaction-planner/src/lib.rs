@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_LEVELS: usize = 64;
+const MAX_SEGMENTS: usize = 100_000;
+const MAX_KEY: u64 = u64::MAX - 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Segment {
@@ -20,6 +24,9 @@ impl Segment {
         }
         if self.min_key > self.max_key {
             return Err(format!("segment {} has inverted key range", self.id));
+        }
+        if self.max_key > MAX_KEY {
+            return Err(format!("segment {} key exceeds supported bound", self.id));
         }
         if self.bytes == 0 {
             return Err(format!("segment {} must have positive bytes", self.id));
@@ -55,13 +62,21 @@ pub struct Metadata {
 
 impl Metadata {
     pub fn validate(&self) -> Result<(), String> {
+        if self.levels.len() > MAX_LEVELS {
+            return Err(format!("level count exceeds maximum of {MAX_LEVELS}"));
+        }
         let mut levels = BTreeSet::new();
         let mut ids = BTreeSet::new();
+        let mut segment_count = 0usize;
         for level in &self.levels {
             if !levels.insert(level.number) {
                 return Err(format!("duplicate level {}", level.number));
             }
             for segment in &level.segments {
+                segment_count += 1;
+                if segment_count > MAX_SEGMENTS {
+                    return Err(format!("segment count exceeds maximum of {MAX_SEGMENTS}"));
+                }
                 segment.validate()?;
                 if !ids.insert(segment.id.as_str()) {
                     return Err(format!("duplicate segment id {}", segment.id));
@@ -136,6 +151,7 @@ pub struct Plan {
     pub temporary_space_bytes: u64,
     pub estimated_read_bytes: u64,
     pub estimated_written_bytes: u64,
+    pub retained_bytes: u64,
     pub resulting_levels: Vec<Level>,
 }
 
@@ -362,6 +378,23 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
             .tombstones
             .saturating_mul(config.tombstone_reclaim_percent as u64)
             / 100;
+        let age = candidate.inputs.iter().map(|s| s.age).max().unwrap_or(0);
+        let policy_score = match policy {
+            Policy::SizeTiered => {
+                (candidate.bytes as u128).saturating_mul(1_000_000)
+                    / (1 + candidate.overlap.len() as u128)
+            }
+            Policy::Leveled => {
+                (candidate.overlap_bytes as u128).saturating_mul(1_000_000)
+                    + candidate.bytes as u128 / (1 + candidate.overlap.len() as u128)
+            }
+            Policy::TombstoneFirst => {
+                (candidate.tombstones as u128).saturating_mul(1_000_000)
+                    / candidate.bytes.max(1) as u128
+            }
+        };
+        candidate.score = policy_score
+            .saturating_add((age.min(config.starvation_limit) as u128).saturating_mul(1_000));
         let read_delta = if candidate.overlap.is_empty() {
             1.0
         } else {
@@ -449,7 +482,7 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         }
         let mut ids: Vec<_> = candidate.inputs.iter().map(|s| s.id.clone()).collect();
         ids.sort();
-        let explanation = format!("policy {:?} score {}; {} overlapping target bytes, {} tombstone bytes, starvation age {} capped at {}", policy, candidate.score, candidate.overlap_bytes, candidate.tombstones, candidate.inputs[0].age, config.starvation_limit);
+        let explanation = format!("policy {:?} score {}; {} overlapping target bytes, {} tombstone bytes, starvation age {} capped at {}", policy, candidate.score, candidate.overlap_bytes, candidate.tombstones, age, config.starvation_limit);
         decisions.push(Decision {
             source_level: candidate.source,
             target_level: candidate.target,
@@ -513,6 +546,12 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         .flat_map(|l| l.segments.iter())
         .try_fold(0u64, |sum, s| sum.checked_add(s.bytes))
         .ok_or("live byte count overflow")?;
+    let retained_bytes = layout
+        .levels
+        .iter()
+        .flat_map(|l| &l.segments)
+        .try_fold(0u64, |sum, s| sum.checked_add(s.bytes))
+        .ok_or("retained byte count overflow")?;
     Ok(Plan {
         policy,
         decisions,
@@ -525,6 +564,7 @@ pub fn plan(metadata: &Metadata, config: &Config, policy: Policy) -> Result<Plan
         temporary_space_bytes,
         estimated_read_bytes,
         estimated_written_bytes,
+        retained_bytes,
         resulting_levels: layout.levels,
     })
 }
@@ -669,6 +709,14 @@ mod tests {
                 assert_eq!(p, again);
                 assert!(p.temporary_space_bytes <= p.bytes_scheduled);
                 assert_eq!(
+                    p.retained_bytes,
+                    p.resulting_levels
+                        .iter()
+                        .flat_map(|l| &l.segments)
+                        .map(|s| s.bytes)
+                        .sum::<u64>()
+                );
+                assert_eq!(
                     p.estimated_read_bytes,
                     p.decisions
                         .iter()
@@ -709,6 +757,28 @@ mod tests {
                     .iter()
                     .flat_map(|l| &l.segments)
                     .all(|s| s.bytes > 0 && s.tombstone_bytes <= s.bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unbounded_layouts_and_preserves_nonoverlap() {
+        let mut too_many = meta();
+        too_many.levels.resize(
+            MAX_LEVELS + 1,
+            Level {
+                number: 99,
+                segments: Vec::new(),
+            },
+        );
+        assert!(too_many.validate().is_err());
+        let workload = synthetic(42, 80);
+        for policy in [Policy::Leveled, Policy::SizeTiered] {
+            let result = plan(&workload, &config(500_000), policy).unwrap();
+            for level in result.resulting_levels.iter().filter(|l| l.number > 0) {
+                let mut ordered = level.segments.iter().collect::<Vec<_>>();
+                ordered.sort_by_key(|s| (s.min_key, s.max_key));
+                assert!(ordered.windows(2).all(|pair| !pair[0].overlaps(pair[1])));
             }
         }
     }
