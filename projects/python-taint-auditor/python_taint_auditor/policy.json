@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "sources": ["input", "builtins.input", "request.args.get", "request.form.get", "request.values.get", "request.json", "os.environ.get"],
+  "sanitizers": ["html.escape", "shlex.quote", "int", "float", "bool"],
+  "sinks": ["eval", "exec", "os.system", "subprocess.run", "subprocess.call", "subprocess.Popen", "cursor.execute", "db.execute"]
+}
