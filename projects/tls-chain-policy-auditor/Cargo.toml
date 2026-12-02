@@ -1,0 +1,21 @@
+[package]
+name = "tls-chain-policy-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline bounded TLS certificate chain policy auditor"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing"] }
+thiserror = "2"
+
+[[bin]]
+name = "tls-chain-policy-auditor"
+path = "src/main.rs"
