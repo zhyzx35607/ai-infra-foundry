@@ -1,0 +1,2 @@
+use std::{env, fs, process};
+fn main(){let mut args=env::args().skip(1);let Some(path)=args.next()else{eprintln!("usage: elf-relocation-auditor <file> [--pretty]");process::exit(2)};let pretty=args.any(|x|x=="--pretty");let bytes=match fs::read(&path){Ok(x)=>x,Err(e)=>{eprintln!("cannot read input: {e}");process::exit(2)}};let report=elf_relocation_auditor::inspect(&bytes);let json=if pretty{serde_json::to_string_pretty(&report)}else{serde_json::to_string(&report)}.expect("report serialization");println!("{json}");if !report.diagnostics.is_empty(){process::exit(1)}}
