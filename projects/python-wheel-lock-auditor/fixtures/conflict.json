@@ -1,0 +1,1 @@
+{"packages":[{"name":"service","version":"1","root":true,"wheels":["service-1-py3-none-any.whl"],"dependencies":{"shared":">=2","worker":{"version":"<2"}}},{"name":"worker","version":"1","wheels":["worker-1-py3-none-any.whl"],"dependencies":{"shared":"<2"}},{"name":"shared","version":"1.5","wheels":["shared-1.5-py3-none-any.whl"]}]}

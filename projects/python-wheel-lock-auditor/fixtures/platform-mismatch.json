@@ -1,0 +1,1 @@
+{"packages":[{"name":"service","version":"1","root":true,"wheels":["service-1-py3-none-any.whl"],"dependencies":{"native":"==1"}},{"name":"native","version":"1","wheels":["native-1-cp311-cp311-win_amd64.whl"]}]}
