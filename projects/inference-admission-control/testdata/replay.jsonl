@@ -1,0 +1,5 @@
+{"config":{"queue_capacity":2,"reserved_capacity":1,"capacity":1,"tenants":{"alpha":{"budget":10,"reserved":2},"beta":{"budget":8}}}}
+{"request":{"id":"a","tenant":"alpha","at":0,"deadline":10,"prompt_tokens":3,"generation_tokens":4,"service_seconds":5}}
+{"request":{"id":"b","tenant":"alpha","at":0,"deadline":3,"prompt_tokens":1,"generation_tokens":1,"service_seconds":4}}
+{"request":{"id":"c","tenant":"alpha","at":0,"prompt_tokens":2,"generation_tokens":2,"service_seconds":1}}
+{"request":{"id":"d","tenant":"beta","at":1,"prompt_tokens":2,"generation_tokens":3,"service_seconds":2}}
