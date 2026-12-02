@@ -1,5 +1,5 @@
 use clap::Parser;
-use python_wheel_auditor::{audit_path, Limits};
+use python_wheel_auditor::{audit_path, plan_compatibility, Limits};
 
 #[derive(Parser)]
 #[command(about = "Bounded offline Python wheel safety auditor")]
@@ -13,6 +13,14 @@ struct Args {
     max_uncompressed: u64,
     #[arg(long, default_value_t = 268_435_456)]
     max_member: u64,
+    #[arg(long)]
+    python: Option<String>,
+    #[arg(long, default_value = "none")]
+    abi: String,
+    #[arg(long, default_value = "any")]
+    platform: String,
+    #[arg(long, default_value_t = 200)]
+    max_compression_ratio: u64,
 }
 fn main() {
     let args = Args::parse();
@@ -21,9 +29,13 @@ fn main() {
         compressed_bytes: args.max_compressed,
         uncompressed_bytes: args.max_uncompressed,
         member_bytes: args.max_member,
+        max_compression_ratio: args.max_compression_ratio,
     };
     match audit_path(&args.wheel, &limits) {
-        Ok(report) => {
+        Ok(mut report) => {
+            if let Some(python) = args.python.as_deref() {
+                plan_compatibility(&mut report, python, &args.abi, &args.platform);
+            }
             let valid = report.valid;
             println!(
                 "{}",

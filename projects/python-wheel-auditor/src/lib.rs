@@ -14,6 +14,7 @@ pub struct Limits {
     pub compressed_bytes: u64,
     pub uncompressed_bytes: u64,
     pub member_bytes: u64,
+    pub max_compression_ratio: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -22,6 +23,7 @@ impl Default for Limits {
             compressed_bytes: 512 << 20,
             uncompressed_bytes: 1 << 30,
             member_bytes: 256 << 20,
+            max_compression_ratio: 200,
         }
     }
 }
@@ -38,6 +40,12 @@ pub struct Report {
     pub wheel: String,
     pub valid: bool,
     pub findings: Vec<Finding>,
+    pub normalized_name: Option<String>,
+    pub normalized_version: Option<String>,
+    pub tags: Vec<String>,
+    pub dependencies: Vec<String>,
+    pub compatible: Option<bool>,
+    pub compatibility: Vec<String>,
 }
 impl Report {
     fn add(
@@ -85,6 +93,12 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
         wheel: name.clone(),
         valid: false,
         findings: vec![],
+        normalized_name: None,
+        normalized_version: None,
+        tags: vec![],
+        dependencies: vec![],
+        compatible: None,
+        compatibility: vec![],
     };
     validate_filename(&name, &mut report);
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -109,6 +123,17 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
             .map_err(|e| format!("cannot read ZIP entry: {e}"))?;
         let member_name = entry.name().to_owned();
         compressed = compressed.saturating_add(entry.compressed_size());
+        if entry.compressed_size() == 0 && entry.size() > 0
+            || entry.compressed_size() > 0
+                && entry.size() / entry.compressed_size().max(1) > limits.max_compression_ratio
+        {
+            report.add(
+                "error",
+                "compression_ratio",
+                Some(member_name.clone()),
+                "member exceeds compression ratio limit",
+            );
+        }
         if compressed > limits.compressed_bytes {
             report.add(
                 "error",
@@ -192,8 +217,95 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
     }
     validate_metadata(&members, &mut report);
     validate_record(&members, &mut report);
+    populate_metadata(&members, &mut report);
     report.finish();
     Ok(report)
+}
+
+fn normalize_name(value: &str) -> String {
+    let mut out = String::new();
+    let mut separator = false;
+    for c in value.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            separator = true;
+        } else {
+            if separator && !out.is_empty() {
+                out.push('-');
+            }
+            separator = false;
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn populate_metadata(members: &BTreeMap<String, Member>, report: &mut Report) {
+    if let Some((path, member)) = members
+        .iter()
+        .find(|(n, _)| n.ends_with(".dist-info/METADATA"))
+    {
+        let headers = parse_headers(&String::from_utf8_lossy(&member.data));
+        report.normalized_name = headers
+            .get("name")
+            .and_then(|v| v.first())
+            .map(|v| normalize_name(v));
+        report.normalized_version = headers.get("version").and_then(|v| v.first()).cloned();
+        report.dependencies = headers.get("requires-dist").cloned().unwrap_or_default();
+        if let Some(name) = report.normalized_name.as_deref() {
+            if let Some(dist) = path
+                .split('/')
+                .next()
+                .and_then(|d| d.strip_suffix(".dist-info"))
+            {
+                let expected = dist.split_once('-').map(|(n, _)| n).unwrap_or(dist);
+                if normalize_name(expected) != name {
+                    report.add(
+                        "error",
+                        "metadata_name_mismatch",
+                        Some(path.clone()),
+                        "METADATA Name disagrees with dist-info directory",
+                    );
+                }
+            }
+        }
+    }
+    if let Some((_, member)) = members
+        .iter()
+        .find(|(n, _)| n.ends_with(".dist-info/WHEEL"))
+    {
+        let headers = parse_headers(&String::from_utf8_lossy(&member.data));
+        report.tags = headers.get("tag").cloned().unwrap_or_default();
+    }
+}
+
+pub fn plan_compatibility(report: &mut Report, python: &str, abi: &str, platform: &str) {
+    let target = format!("{python}-{abi}-{platform}");
+    report.compatibility = report
+        .tags
+        .iter()
+        .map(|tag| {
+            let mut fields = tag.split('-');
+            let (p, a, pl) = (
+                fields.next().unwrap_or(""),
+                fields.next().unwrap_or(""),
+                fields.next().unwrap_or(""),
+            );
+            let accepted = fields.next().is_none()
+                && (p == python || p == "py3" && python.starts_with("cp3") || p == "py2.py3")
+                && (a == abi || a == "none")
+                && (pl == platform || pl == "any");
+            format!(
+                "{tag}: {} for {target}",
+                if accepted { "accepted" } else { "rejected" }
+            )
+        })
+        .collect();
+    report.compatible = Some(
+        report
+            .compatibility
+            .iter()
+            .any(|s| s.contains(": accepted ")),
+    );
 }
 
 fn validate_filename(name: &str, report: &mut Report) {
