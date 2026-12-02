@@ -1,4 +1,5 @@
 use protobuf_wire_auditor::{inspect, Error, Limits};
+use std::fs::File;
 use std::io::{self, Read};
 
 fn hex(input: &str) -> Result<Vec<u8>, String> {
@@ -21,11 +22,16 @@ fn run() -> Result<(), i32> {
     let mut limits = Limits::default();
     let mut is_hex = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut input_path = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--hex" => is_hex = true,
-            flag @ ("--max-bytes" | "--max-depth" | "--max-fields" | "--max-preview") => {
+            flag @ ("--max-bytes"
+            | "--max-depth"
+            | "--max-fields"
+            | "--max-payload-bytes"
+            | "--max-preview") => {
                 i += 1;
                 let n = args
                     .get(i)
@@ -42,11 +48,23 @@ fn run() -> Result<(), i32> {
                     "--max-bytes" => limits.max_bytes = n,
                     "--max-depth" => limits.max_depth = n,
                     "--max-fields" => limits.max_fields = n,
+                    "--max-payload-bytes" => limits.max_payload_bytes = n,
                     _ => limits.max_preview_bytes = n,
                 }
             }
+            "--input" => {
+                i += 1;
+                input_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            eprintln!("missing path for --input");
+                            2
+                        })?
+                        .clone(),
+                );
+            }
             _ => {
-                eprintln!("usage: protobuf-wire-auditor [--hex] [--max-bytes N] [--max-depth N] [--max-fields N] [--max-preview N]");
+                eprintln!("usage: protobuf-wire-auditor [--input FILE] [--hex] [--max-bytes N] [--max-depth N] [--max-fields N] [--max-payload-bytes N] [--max-preview N]");
                 return Err(2);
             }
         }
@@ -55,7 +73,14 @@ fn run() -> Result<(), i32> {
     // Read one byte beyond the cap so oversized stdin is rejected without unbounded allocation.
     let read_cap = limits.max_bytes.saturating_add(1);
     let mut input = Vec::with_capacity(read_cap.min(64 * 1024));
-    io::stdin()
+    let reader: Box<dyn Read> = match input_path {
+        Some(path) => Box::new(File::open(path).map_err(|e| {
+            eprintln!("input: {e}");
+            1
+        })?),
+        None => Box::new(io::stdin()),
+    };
+    reader
         .take(read_cap as u64)
         .read_to_end(&mut input)
         .map_err(|e| {
@@ -84,10 +109,8 @@ fn run() -> Result<(), i32> {
     };
     match inspect(&data, limits) {
         Ok(result) => {
-            println!(
-                "{}",
-                serde_json::json!({"ok":true,"fields":result.fields,"bytes_read":result.bytes_read})
-            );
+            let output = serde_json::to_string(&serde_json::json!({"ok":true,"fields":result.fields,"bytes_read":result.bytes_read})).expect("JSON serialization");
+            println!("{output}");
             Ok(())
         }
         Err(error) => {

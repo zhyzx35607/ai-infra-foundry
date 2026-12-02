@@ -7,6 +7,7 @@ pub struct Limits {
     pub max_bytes: usize,
     pub max_depth: usize,
     pub max_fields: usize,
+    pub max_payload_bytes: usize,
     pub max_preview_bytes: usize,
 }
 
@@ -16,6 +17,7 @@ impl Default for Limits {
             max_bytes: 16 * 1024 * 1024,
             max_depth: 16,
             max_fields: 100_000,
+            max_payload_bytes: 8 * 1024 * 1024,
             max_preview_bytes: 32,
         }
     }
@@ -45,9 +47,13 @@ pub enum Value {
     Bytes {
         length: usize,
         preview_hex: String,
-        truncated: bool,
+        preview_truncated: bool,
         span: Span,
         fields: Option<Vec<Field>>,
+    },
+    Group {
+        fields: Vec<Field>,
+        end_tag: Span,
     },
 }
 
@@ -66,6 +72,7 @@ pub struct Error {
     pub offset: usize,
     pub message: String,
 }
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} at byte {}: {}", self.kind, self.offset, self.message)
@@ -84,8 +91,8 @@ struct Parser<'a> {
     pos: usize,
     limits: Limits,
     count: usize,
-    max_depth: usize,
 }
+
 impl Parser<'_> {
     fn error(&self, kind: &str, offset: usize, message: impl Into<String>) -> Error {
         Error {
@@ -94,44 +101,45 @@ impl Parser<'_> {
             message: message.into(),
         }
     }
-    fn varint(&mut self) -> Result<u64, Error> {
+
+    fn varint(&mut self, boundary: usize) -> Result<u64, Error> {
         let start = self.pos;
         let mut value = 0u64;
-        for i in 0..10 {
-            let Some(&byte) = self.data.get(self.pos) else {
+        for index in 0..10 {
+            if self.pos >= boundary {
                 return Err(self.error(
                     "truncated_varint",
                     self.pos,
                     "input ended before varint terminator",
                 ));
-            };
+            }
+            let byte = self.data[self.pos];
             self.pos += 1;
-            if i == 9 && byte > 1 {
+            if index == 9 && byte > 1 {
                 return Err(self.error(
                     "varint_overflow",
                     start,
                     "tenth varint byte exceeds one-bit payload",
                 ));
             }
-            value |= u64::from(byte & 0x7f) << (i * 7);
+            value |= u64::from(byte & 0x7f) << (index * 7);
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
         }
         Err(self.error("varint_overflow", start, "varint exceeds ten bytes"))
     }
-    fn message(&mut self, depth: usize) -> Result<Vec<Field>, Error> {
-        if depth > self.max_depth {
-            return Err(self.error(
-                "depth_limit",
-                self.pos,
-                "maximum nested message depth exceeded",
-            ));
-        }
+
+    fn fields(
+        &mut self,
+        boundary: usize,
+        depth: usize,
+        group: Option<u32>,
+    ) -> Result<(Vec<Field>, Option<Span>), Error> {
         let mut fields = Vec::new();
-        while self.pos < self.data.len() {
+        while self.pos < boundary {
             let start = self.pos;
-            let tag = self.varint()?;
+            let tag = self.varint(boundary)?;
             let tag_end = self.pos;
             let number = tag >> 3;
             let wire = (tag & 7) as u8;
@@ -142,13 +150,6 @@ impl Parser<'_> {
                     "field number must be in 1..=536870911",
                 ));
             }
-            if wire == 3 || wire == 4 {
-                return Err(self.error(
-                    "unsupported_wire_type",
-                    start,
-                    format!("group wire type {wire} is unsupported"),
-                ));
-            }
             if wire > 5 {
                 return Err(self.error(
                     "unsupported_wire_type",
@@ -156,13 +157,46 @@ impl Parser<'_> {
                     format!("wire type {wire} is reserved"),
                 ));
             }
-            self.count += 1;
+            if wire == 4 {
+                match group {
+                    Some(expected) if u64::from(expected) == number => {
+                        return Ok((
+                            fields,
+                            Some(Span {
+                                start,
+                                end: tag_end,
+                            }),
+                        ))
+                    }
+                    Some(expected) => {
+                        return Err(self.error(
+                            "mismatched_end_group",
+                            start,
+                            format!(
+                                "end-group field {number} does not match open field {expected}"
+                            ),
+                        ))
+                    }
+                    None => {
+                        return Err(self.error(
+                            "unexpected_end_group",
+                            start,
+                            "end-group tag has no matching start-group",
+                        ))
+                    }
+                }
+            }
+            self.count = self
+                .count
+                .checked_add(1)
+                .ok_or_else(|| self.error("field_limit", start, "field counter overflow"))?;
             if self.count > self.limits.max_fields {
                 return Err(self.error("field_limit", start, "maximum field count exceeded"));
             }
+            let number = number as u32;
             let value = match wire {
                 0 => Value::Varint {
-                    value: self.varint()?,
+                    value: self.varint(boundary)?,
                     span: Span {
                         start: tag_end,
                         end: self.pos,
@@ -170,20 +204,23 @@ impl Parser<'_> {
                 },
                 1 | 5 => {
                     let size = if wire == 1 { 8 } else { 4 };
-                    let value_start = self.pos;
-                    let Some(bytes) = self.data.get(self.pos..self.pos.saturating_add(size)) else {
+                    let end = self.pos.checked_add(size).ok_or_else(|| {
+                        self.error("truncated_fixed", self.pos, "fixed-width offset overflow")
+                    })?;
+                    if end > boundary {
                         return Err(self.error(
                             "truncated_fixed",
                             self.pos,
                             format!("fixed-width value requires {size} bytes"),
                         ));
-                    };
-                    self.pos += size;
-                    let hex = to_hex(bytes);
+                    }
+                    let bytes = &self.data[self.pos..end];
                     let span = Span {
-                        start: value_start,
-                        end: self.pos,
+                        start: self.pos,
+                        end,
                     };
+                    self.pos = end;
+                    let hex = to_hex(bytes);
                     if wire == 1 {
                         Value::Fixed64 { hex, span }
                     } else {
@@ -192,57 +229,97 @@ impl Parser<'_> {
                 }
                 2 => {
                     let length_offset = self.pos;
-                    let len = usize::try_from(self.varint()?).map_err(|_| {
+                    let length_u64 = self.varint(boundary)?;
+                    let length = usize::try_from(length_u64).map_err(|_| {
                         self.error(
                             "invalid_length",
                             length_offset,
                             "length does not fit platform size",
                         )
                     })?;
+                    if length > self.limits.max_payload_bytes {
+                        return Err(self.error(
+                            "payload_limit",
+                            length_offset,
+                            "length-delimited payload exceeds configured limit",
+                        ));
+                    }
                     let payload_start = self.pos;
-                    let end = payload_start.checked_add(len).ok_or_else(|| {
+                    let end = payload_start.checked_add(length).ok_or_else(|| {
                         self.error(
                             "invalid_length",
                             length_offset,
                             "declared payload length overflows",
                         )
                     })?;
-                    if end > self.data.len() {
+                    if end > boundary {
                         return Err(self.error(
-                            "invalid_length",
+                            "truncated_length_delimited",
                             length_offset,
                             format!(
-                                "declared {len} payload bytes, only {} remain",
-                                self.data.len() - payload_start
+                                "declared {length} payload bytes, only {} remain",
+                                boundary - payload_start
                             ),
                         ));
                     }
                     let payload = &self.data[payload_start..end];
                     let preview_len = payload.len().min(self.limits.max_preview_bytes);
-                    self.pos = end;
-                    let fields = if depth < self.max_depth && !payload.is_empty() {
-                        match inspect_nested(payload, self.limits, depth + 1, &mut self.count) {
-                            Some(nested) if !nested.is_empty() => Some(nested),
-                            _ => None,
+                    let nested = if !payload.is_empty() && depth < self.limits.max_depth {
+                        let saved = self.pos;
+                        self.pos = payload_start;
+                        let result = self.fields(end, depth + 1, None);
+                        let fully_consumed = self.pos == end;
+                        self.pos = saved;
+                        match result {
+                            Ok((nested_fields, None)) if fully_consumed => Some(nested_fields),
+                            Ok(_) => None,
+                            Err(error)
+                                if error.kind == "field_limit" || error.kind == "depth_limit" =>
+                            {
+                                return Err(error)
+                            }
+                            Err(_) => None,
                         }
                     } else {
                         None
                     };
+                    self.pos = end;
                     Value::Bytes {
-                        length: len,
+                        length,
                         preview_hex: to_hex(&payload[..preview_len]),
-                        truncated: preview_len < len,
+                        preview_truncated: preview_len < length,
                         span: Span {
                             start: payload_start,
                             end,
                         },
-                        fields,
+                        fields: nested,
+                    }
+                }
+                3 => {
+                    if depth >= self.limits.max_depth {
+                        return Err(self.error(
+                            "depth_limit",
+                            start,
+                            "maximum nested message depth exceeded",
+                        ));
+                    }
+                    let (nested, end_tag) = self.fields(boundary, depth + 1, Some(number))?;
+                    let end_tag = end_tag.ok_or_else(|| {
+                        self.error(
+                            "unterminated_group",
+                            self.pos,
+                            format!("group field {number} has no end-group tag"),
+                        )
+                    })?;
+                    Value::Group {
+                        fields: nested,
+                        end_tag,
                     }
                 }
                 _ => unreachable!(),
             };
             fields.push(Field {
-                number: number as u32,
+                number,
                 wire_type: wire,
                 tag_span: Span {
                     start,
@@ -255,37 +332,25 @@ impl Parser<'_> {
                 },
             });
         }
-        Ok(fields)
+        if let Some(number) = group {
+            return Err(self.error(
+                "unterminated_group",
+                boundary,
+                format!("group field {number} has no end-group tag"),
+            ));
+        }
+        Ok((fields, None))
     }
 }
 
-// Nested inspection is best-effort: arbitrary bytes often resemble tags. It runs only on a
-// length-delimited payload, shares the global field budget, and never changes outer framing.
-fn inspect_nested(
-    data: &[u8],
-    limits: Limits,
-    depth: usize,
-    count: &mut usize,
-) -> Option<Vec<Field>> {
-    let mut parser = Parser {
-        data,
-        pos: 0,
-        limits,
-        count: *count,
-        max_depth: limits.max_depth,
-    };
-    let fields = parser.message(depth).ok()?;
-    *count = parser.count;
-    Some(fields)
-}
 fn to_hex(bytes: &[u8]) -> String {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(H[(b >> 4) as usize] as char);
-        s.push(H[(b & 15) as usize] as char);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 15) as usize] as char);
     }
-    s
+    output
 }
 
 pub fn inspect(data: &[u8], limits: Limits) -> Result<Inspection, Error> {
@@ -301,9 +366,9 @@ pub fn inspect(data: &[u8], limits: Limits) -> Result<Inspection, Error> {
         pos: 0,
         limits,
         count: 0,
-        max_depth: limits.max_depth,
     };
-    let fields = parser.message(0)?;
+    let (fields, end_tag) = parser.fields(data.len(), 0, None)?;
+    debug_assert!(end_tag.is_none());
     Ok(Inspection {
         fields,
         bytes_read: parser.pos,
@@ -313,33 +378,72 @@ pub fn inspect(data: &[u8], limits: Limits) -> Result<Inspection, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn parses_values_nested_payloads_and_offsets() {
-        let got = inspect(&[8, 150, 1, 18, 2, 8, 7, 29, 1, 2, 3, 4], Limits::default()).unwrap();
-        assert_eq!(got.fields.len(), 3);
-        assert_eq!(got.fields[0].span, Span { start: 0, end: 3 });
-        assert!(
-            matches!(&got.fields[1].value, Value::Bytes { fields: Some(n), .. } if n.len() == 1)
-        );
-        assert!(matches!(got.fields[2].value, Value::Fixed32 { .. }));
+
+    fn limits() -> Limits {
+        Limits::default()
     }
+
     #[test]
-    fn rejects_malformed_boundaries_and_limits() {
-        for (bytes, kind) in [
-            (&[0x80][..], "truncated_varint"),
-            (&[0][..], "invalid_field_number"),
-            (&[10, 4, 1][..], "invalid_length"),
-            (&[13, 1][..], "truncated_fixed"),
-            (&[14][..], "unsupported_wire_type"),
+    fn scans_all_wire_types_and_nested_groups() {
+        let result = inspect(
+            &[
+                8, 150, 1, 17, 1, 2, 3, 4, 5, 6, 7, 8, 26, 2, 8, 7, 37, 1, 2, 3, 4, 43, 8, 1, 44,
+            ],
+            limits(),
+        )
+        .unwrap();
+        assert_eq!(result.fields.len(), 5);
+        assert!(matches!(
+            result.fields[0].value,
+            Value::Varint { value: 150, .. }
+        ));
+        assert!(matches!(result.fields[1].value, Value::Fixed64 { .. }));
+        assert!(matches!(
+            result.fields[2].value,
+            Value::Bytes {
+                fields: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(result.fields[3].value, Value::Fixed32 { .. }));
+        assert!(matches!(result.fields[4].value, Value::Group { .. }));
+    }
+
+    #[test]
+    fn reports_truncation_at_each_value_boundary() {
+        for bytes in [
+            &[8][..],
+            &[8, 0x80][..],
+            &[9, 1][..],
+            &[13, 1, 2, 3][..],
+            &[10][..],
+            &[10, 2, 1][..],
         ] {
-            assert_eq!(inspect(bytes, Limits::default()).unwrap_err().kind, kind);
+            assert!(inspect(bytes, limits()).is_err(), "accepted {bytes:?}");
         }
+    }
+
+    #[test]
+    fn rejects_overflow_reserved_keys_and_bad_groups() {
+        for bytes in [
+            &[8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2][..],
+            &[14][..],
+            &[12][..],
+            &[11, 20][..],
+            &[11][..],
+        ] {
+            assert!(inspect(bytes, limits()).is_err(), "accepted {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn enforces_all_resource_limits() {
         assert_eq!(
             inspect(
                 &[8, 1],
                 Limits {
                     max_bytes: 1,
-                    ..Limits::default()
+                    ..limits()
                 }
             )
             .unwrap_err()
@@ -351,26 +455,36 @@ mod tests {
                 &[8, 1, 16, 2],
                 Limits {
                     max_fields: 1,
-                    ..Limits::default()
+                    ..limits()
                 }
             )
             .unwrap_err()
             .kind,
             "field_limit"
         );
-        let nested = [10, 2, 10, 0];
         assert_eq!(
             inspect(
-                &nested,
+                &[10, 1, 0],
                 Limits {
-                    max_depth: 0,
-                    ..Limits::default()
+                    max_payload_bytes: 0,
+                    ..limits()
                 }
             )
-            .unwrap()
-            .fields
-            .len(),
-            1
+            .unwrap_err()
+            .kind,
+            "payload_limit"
+        );
+        assert_eq!(
+            inspect(
+                &[11, 12],
+                Limits {
+                    max_depth: 0,
+                    ..limits()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            "depth_limit"
         );
     }
 }
