@@ -1,0 +1,6 @@
+{
+  "model": {"layers": 32, "hidden_size": 4096, "attention_heads": 32, "dtype_bytes": 2, "flops_per_mac": 2},
+  "workload": {"sequence_length": 16384, "batch_size": 1, "context_ranks": 2, "mode": "inference"},
+  "hardware": {"memory_bytes": 80000000000, "peak_flops_per_second": 100000000000000, "link_bandwidth_bytes_per_second": 50000000000, "link_latency_seconds": 0.000002},
+  "topology": "ring"
+}
