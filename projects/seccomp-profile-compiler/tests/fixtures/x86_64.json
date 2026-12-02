@@ -1,0 +1,1 @@
+{"version":1,"architecture":"x86_64","default_action":{"action":"errno","code":1},"rules":[{"syscall":"write","action":{"action":"allow"},"args":[{"op":"eq","arg":0,"value":1}]}]}

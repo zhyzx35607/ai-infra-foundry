@@ -1,0 +1,1 @@
+{"version":1,"architecture":"aarch64","default_action":{"action":"kill"},"rules":[{"syscall":"openat","action":{"action":"allow"}},{"syscall":"read","action":{"action":"errno","code":13}}]}
