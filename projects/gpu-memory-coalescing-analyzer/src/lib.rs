@@ -8,7 +8,7 @@ pub struct Workload {
     pub device: Device,
     pub warp: Warp,
     pub transaction_bytes: u64,
-    pub patterns: Vec<Pattern>,
+    pub scenarios: Vec<Scenario>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -23,62 +23,48 @@ pub struct Device {
 #[serde(deny_unknown_fields)]
 pub struct Warp {
     pub lanes: u32,
-    pub access_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Pattern {
-    Contiguous {
-        id: String,
-        base: u64,
-        elements_per_lane: u64,
-    },
-    Strided {
-        id: String,
-        base: u64,
-        stride_bytes: u64,
-    },
-    Gather {
-        id: String,
-        addresses: Vec<u64>,
-    },
-    PerLane {
-        id: String,
-        addresses: Vec<Vec<u64>>,
-    },
-}
-
-impl Pattern {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Contiguous { id, .. }
-            | Self::Strided { id, .. }
-            | Self::Gather { id, .. }
-            | Self::PerLane { id, .. } => id,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct WarpMetrics {
-    pub warp_index: u64,
-    pub transactions: u64,
-    pub useful_bytes: u64,
-    pub transferred_bytes: u64,
-    pub utilization: f64,
-    pub divergent_lanes: u32,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct PatternMetrics {
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
     pub id: String,
-    pub transactions: u64,
-    pub useful_bytes: u64,
-    pub transferred_bytes: u64,
-    pub utilization: f64,
-    pub wasted_bytes: u64,
-    pub warps: Vec<WarpMetrics>,
+    pub instructions: Vec<Instruction>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instruction {
+    pub id: String,
+    pub shape: Vec<u64>,
+    pub strides: Vec<u64>,
+    pub element_bytes: u64,
+    pub base_address: u64,
+    pub address_alignment: u64,
+    pub lane_mapping: Vec<u64>,
+    #[serde(default)]
+    pub mask: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct InstructionMetrics {
+    pub id: String,
+    pub accesses: u64,
+    pub active_lanes: u32,
+    pub unique_sectors: u64,
+    pub bytes_requested: u64,
+    pub bytes_transferred: u64,
+    pub amplification: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ScenarioMetrics {
+    pub id: String,
+    pub instructions: Vec<InstructionMetrics>,
+    pub unique_sectors: u64,
+    pub bytes_requested: u64,
+    pub bytes_transferred: u64,
+    pub amplification: f64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -87,293 +73,326 @@ pub struct Analysis {
     pub device_id: String,
     pub warp_lanes: u32,
     pub transaction_bytes: u64,
-    pub assumptions: Vec<String>,
-    pub patterns: Vec<PatternMetrics>,
+    pub scenarios: Vec<ScenarioMetrics>,
+    pub layout_hints: Vec<String>,
 }
 
 impl Workload {
     pub fn analyze(&self) -> Result<Analysis, String> {
         if self.schema_version != 1 {
-            return Err(format!(
-                "unsupported schema_version {}",
-                self.schema_version
-            ));
+            return Err("unsupported schema_version".into());
         }
         if self.device.id.is_empty() {
             return Err("device ID must not be empty".into());
         }
-        if self.device.address_bits == 0 || self.device.address_bits > 64 {
-            return Err("device address_bits must be in 1..=64".into());
+        if !(1..=64).contains(&self.device.address_bits) {
+            return Err("address_bits must be in 1..=64".into());
         }
-        if self.device.max_transaction_bytes == 0
-            || !self.device.max_transaction_bytes.is_power_of_two()
+        if !self.device.max_transaction_bytes.is_power_of_two()
+            || self.device.max_transaction_bytes == 0
         {
             return Err("max_transaction_bytes must be a positive power of two".into());
         }
         if self.warp.lanes == 0 || self.warp.lanes > 1024 {
             return Err("warp lanes must be in 1..=1024".into());
         }
-        if self.warp.access_bytes == 0 {
-            return Err("access_bytes must be positive".into());
-        }
-        if self.transaction_bytes == 0
-            || !self.transaction_bytes.is_power_of_two()
+        if !self.transaction_bytes.is_power_of_two()
+            || self.transaction_bytes == 0
             || self.transaction_bytes > self.device.max_transaction_bytes
         {
             return Err("transaction_bytes must be a power of two within device maximum".into());
         }
-        if self.patterns.is_empty() {
-            return Err("at least one access pattern is required".into());
+        if self.scenarios.is_empty() || self.scenarios.len() > 64 {
+            return Err("scenario count must be in 1..=64".into());
         }
-        let mut ids = BTreeSet::new();
-        let mut patterns = Vec::new();
-        for pattern in &self.patterns {
-            if pattern.id().is_empty() || !ids.insert(pattern.id()) {
-                return Err("pattern IDs must be nonempty and unique".into());
+        let mut scenario_ids = BTreeSet::new();
+        let mut scenarios = Vec::new();
+        for scenario in &self.scenarios {
+            if scenario.id.is_empty() || !scenario_ids.insert(&scenario.id) {
+                return Err("scenario IDs must be nonempty and unique".into());
             }
-            patterns.push(self.analyze_pattern(pattern)?);
+            if scenario.instructions.is_empty() || scenario.instructions.len() > 256 {
+                return Err(format!(
+                    "scenario {} instruction count must be in 1..=256",
+                    scenario.id
+                ));
+            }
+            let mut instruction_ids = BTreeSet::new();
+            let mut instructions = Vec::new();
+            for instruction in &scenario.instructions {
+                if instruction.id.is_empty() || !instruction_ids.insert(&instruction.id) {
+                    return Err(format!(
+                        "scenario {} instruction IDs must be nonempty and unique",
+                        scenario.id
+                    ));
+                }
+                instructions.push(self.analyze_instruction(instruction)?);
+            }
+            let totals = sum_metrics(
+                instructions
+                    .iter()
+                    .map(|m| (m.unique_sectors, m.bytes_requested, m.bytes_transferred)),
+            )?;
+            scenarios.push(ScenarioMetrics {
+                id: scenario.id.clone(),
+                instructions,
+                unique_sectors: totals.0,
+                bytes_requested: totals.1,
+                bytes_transferred: totals.2,
+                amplification: ratio(totals.2, totals.1),
+            });
         }
-        Ok(Analysis { schema_version: 1, device_id: self.device.id.clone(), warp_lanes: self.warp.lanes, transaction_bytes: self.transaction_bytes,
-            assumptions: vec!["Transactions are aligned fixed-size segments and accesses are charged per segment touched".into(), "Duplicate lane addresses count as useful bytes for each lane but share transferred transactions".into()], patterns })
+        let layout_hints = if scenarios.iter().any(|s| s.amplification > 1.0) {
+            vec!["Evaluate mapping adjacent lanes to adjacent elements, vectorizing per-lane accesses, or changing tile strides to reduce sector count".into()]
+        } else {
+            Vec::new()
+        };
+        Ok(Analysis {
+            schema_version: 1,
+            device_id: self.device.id.clone(),
+            warp_lanes: self.warp.lanes,
+            transaction_bytes: self.transaction_bytes,
+            scenarios,
+            layout_hints,
+        })
     }
 
-    fn analyze_pattern(&self, pattern: &Pattern) -> Result<PatternMetrics, String> {
-        let lanes = self.warp.lanes as usize;
-        let accesses: Vec<Vec<u64>> = match pattern {
-            Pattern::Contiguous {
-                base,
-                elements_per_lane,
-                ..
-            } => {
-                if *elements_per_lane == 0 {
-                    return Err(format!(
-                        "pattern {} elements_per_lane must be positive",
-                        pattern.id()
-                    ));
-                }
-                (0..lanes)
-                    .map(|lane| {
-                        (0..*elements_per_lane)
-                            .map(|element| {
-                                (*base)
-                                    .checked_add(
-                                        (lane as u64)
-                                            .checked_mul(*elements_per_lane)
-                                            .and_then(|v| v.checked_add(element))
-                                            .and_then(|v| v.checked_mul(self.warp.access_bytes))
-                                            .ok_or_else(|| {
-                                                format!("pattern {} address overflow", pattern.id())
-                                            })?,
-                                    )
-                                    .ok_or_else(|| {
-                                        format!("pattern {} address overflow", pattern.id())
-                                    })
-                            })
-                            .collect()
-                    })
-                    .collect::<Result<_, _>>()?
-            }
-            Pattern::Strided {
-                base, stride_bytes, ..
-            } => (0..lanes)
-                .map(|lane| {
-                    base.checked_add(
-                        (lane as u64)
-                            .checked_mul(*stride_bytes)
-                            .ok_or_else(|| format!("pattern {} address overflow", pattern.id()))?,
-                    )
-                    .map(|address| vec![address])
-                    .ok_or_else(|| format!("pattern {} address overflow", pattern.id()))
-                })
-                .collect::<Result<_, _>>()?,
-            Pattern::Gather { addresses, .. } => {
-                if addresses.len() != lanes {
-                    return Err(format!(
-                        "pattern {} requires one gather address per lane",
-                        pattern.id()
-                    ));
-                }
-                addresses.iter().map(|address| vec![*address]).collect()
-            }
-            Pattern::PerLane { addresses, .. } => {
-                if addresses.len() != lanes {
-                    return Err(format!(
-                        "pattern {} requires one address list per lane",
-                        pattern.id()
-                    ));
-                }
-                addresses.clone()
-            }
-        };
+    fn analyze_instruction(&self, instruction: &Instruction) -> Result<InstructionMetrics, String> {
+        let prefix = format!("instruction {}", instruction.id);
+        if instruction.shape.is_empty()
+            || instruction.shape.len() != instruction.strides.len()
+            || instruction.shape.len() > 16
+        {
+            return Err(format!(
+                "{prefix} shape and strides must have equal rank in 1..=16"
+            ));
+        }
+        if instruction.shape.contains(&0) {
+            return Err(format!("{prefix} dimensions must be positive"));
+        }
+        if instruction.element_bytes == 0 {
+            return Err(format!("{prefix} element_bytes must be positive"));
+        }
+        if instruction.address_alignment == 0
+            || !instruction.address_alignment.is_power_of_two()
+            || !instruction
+                .base_address
+                .is_multiple_of(instruction.address_alignment)
+        {
+            return Err(format!(
+                "{prefix} base address violates power-of-two address_alignment"
+            ));
+        }
+        if instruction.lane_mapping.len() != self.warp.lanes as usize {
+            return Err(format!(
+                "{prefix} lane_mapping must contain one flattened tensor index per lane"
+            ));
+        }
+        if !instruction.mask.is_empty() && instruction.mask.len() != self.warp.lanes as usize {
+            return Err(format!(
+                "{prefix} mask must be empty or contain one value per lane"
+            ));
+        }
+        let elements = instruction
+            .shape
+            .iter()
+            .try_fold(1u64, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| format!("{prefix} shape product overflow"))?;
         let max_address = if self.device.address_bits == 64 {
             u64::MAX
         } else {
             (1u64 << self.device.address_bits) - 1
         };
-        let mut warp_metrics = Vec::new();
-        for (warp_index, chunk) in accesses.chunks(lanes).enumerate() {
-            let mut segments = BTreeSet::new();
-            let mut useful = 0u64;
-            let mut active_lanes = 0u32;
-            for lane in chunk {
-                if !lane.is_empty() {
-                    active_lanes += 1;
-                }
-                for address in lane {
-                    let last = address
-                        .checked_add(self.warp.access_bytes - 1)
-                        .ok_or_else(|| format!("pattern {} access range overflow", pattern.id()))?;
-                    if last > max_address {
-                        return Err(format!(
-                            "pattern {} address exceeds device address width",
-                            pattern.id()
-                        ));
-                    }
-                    useful = useful
-                        .checked_add(self.warp.access_bytes)
-                        .ok_or_else(|| format!("pattern {} useful-byte overflow", pattern.id()))?;
-                    let first_segment = address / self.transaction_bytes;
-                    let last_segment = last / self.transaction_bytes;
-                    for segment in first_segment..=last_segment {
-                        segments.insert(segment);
-                    }
-                }
+        let mut sector_ranges = Vec::new();
+        let mut bytes_requested = 0u64;
+        let mut active_lanes = 0u32;
+        let mut accesses = 0u64;
+        for (lane, &flat_index) in instruction.lane_mapping.iter().enumerate() {
+            if !instruction.mask.is_empty() && !instruction.mask[lane] {
+                continue;
             }
-            let transactions = u64::try_from(segments.len())
-                .map_err(|_| "transaction count overflow".to_string())?;
-            let transferred = transactions
-                .checked_mul(self.transaction_bytes)
-                .ok_or_else(|| format!("pattern {} transferred-byte overflow", pattern.id()))?;
-            warp_metrics.push(WarpMetrics {
-                warp_index: warp_index as u64,
-                transactions,
-                useful_bytes: useful,
-                transferred_bytes: transferred,
-                utilization: if transferred == 0 {
-                    1.0
-                } else {
-                    useful.min(transferred) as f64 / transferred as f64
-                },
-                divergent_lanes: active_lanes.saturating_sub(1),
-            });
+            if flat_index >= elements {
+                return Err(format!(
+                    "{prefix} lane {lane} index is outside tensor shape"
+                ));
+            }
+            active_lanes += 1;
+            let mut remainder = flat_index;
+            let mut offset = 0u64;
+            for dimension in (0..instruction.shape.len()).rev() {
+                let coordinate = remainder % instruction.shape[dimension];
+                remainder /= instruction.shape[dimension];
+                offset = offset
+                    .checked_add(
+                        coordinate
+                            .checked_mul(instruction.strides[dimension])
+                            .ok_or_else(|| format!("{prefix} address overflow"))?,
+                    )
+                    .ok_or_else(|| format!("{prefix} address overflow"))?;
+            }
+            let address = instruction
+                .base_address
+                .checked_add(offset)
+                .ok_or_else(|| format!("{prefix} address overflow"))?;
+            let last = address
+                .checked_add(instruction.element_bytes - 1)
+                .ok_or_else(|| format!("{prefix} access range overflow"))?;
+            if last > max_address {
+                return Err(format!("{prefix} address exceeds device address width"));
+            }
+            bytes_requested = bytes_requested
+                .checked_add(instruction.element_bytes)
+                .ok_or_else(|| format!("{prefix} requested-byte overflow"))?;
+            accesses = accesses
+                .checked_add(1)
+                .ok_or_else(|| format!("{prefix} access count overflow"))?;
+            sector_ranges.push((
+                address / self.transaction_bytes,
+                last / self.transaction_bytes,
+            ));
         }
-        let transactions = warp_metrics
-            .iter()
-            .try_fold(0u64, |sum, warp| sum.checked_add(warp.transactions))
-            .ok_or_else(|| "transaction total overflow".to_string())?;
-        let useful = warp_metrics
-            .iter()
-            .try_fold(0u64, |sum, warp| sum.checked_add(warp.useful_bytes))
-            .ok_or_else(|| "useful-byte total overflow".to_string())?;
-        let transferred = warp_metrics
-            .iter()
-            .try_fold(0u64, |sum, warp| sum.checked_add(warp.transferred_bytes))
-            .ok_or_else(|| "transferred-byte total overflow".to_string())?;
-        Ok(PatternMetrics {
-            id: pattern.id().into(),
-            transactions,
-            useful_bytes: useful,
-            transferred_bytes: transferred,
-            utilization: if transferred == 0 {
-                1.0
-            } else {
-                useful.min(transferred) as f64 / transferred as f64
-            },
-            wasted_bytes: transferred.saturating_sub(useful),
-            warps: warp_metrics,
+        sector_ranges.sort_unstable();
+        let mut unique_sectors = 0u64;
+        let mut current: Option<(u64, u64)> = None;
+        for (first, last) in sector_ranges {
+            match current {
+                Some((range_first, range_last)) if first <= range_last.saturating_add(1) => {
+                    current = Some((range_first, range_last.max(last)));
+                }
+                Some((range_first, range_last)) => {
+                    unique_sectors = unique_sectors
+                        .checked_add(range_last - range_first + 1)
+                        .ok_or_else(|| format!("{prefix} sector count overflow"))?;
+                    current = Some((first, last));
+                }
+                None => current = Some((first, last)),
+            }
+        }
+        if let Some((first, last)) = current {
+            unique_sectors = unique_sectors
+                .checked_add(last - first + 1)
+                .ok_or_else(|| format!("{prefix} sector count overflow"))?;
+        }
+        let bytes_transferred = unique_sectors
+            .checked_mul(self.transaction_bytes)
+            .ok_or_else(|| format!("{prefix} transferred-byte overflow"))?;
+        Ok(InstructionMetrics {
+            id: instruction.id.clone(),
+            accesses,
+            active_lanes,
+            unique_sectors,
+            bytes_requested,
+            bytes_transferred,
+            amplification: ratio(bytes_transferred, bytes_requested),
         })
+    }
+}
+
+fn sum_metrics(
+    mut values: impl Iterator<Item = (u64, u64, u64)>,
+) -> Result<(u64, u64, u64), String> {
+    values.try_fold((0u64, 0u64, 0u64), |sum, item| {
+        Ok((
+            sum.0.checked_add(item.0).ok_or("sector total overflow")?,
+            sum.1
+                .checked_add(item.1)
+                .ok_or("requested-byte total overflow")?,
+            sum.2
+                .checked_add(item.2)
+                .ok_or("transferred-byte total overflow")?,
+        ))
+    })
+}
+
+fn ratio(transferred: u64, requested: u64) -> f64 {
+    if requested == 0 {
+        0.0
+    } else {
+        transferred as f64 / requested as f64
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn workload(pattern: Pattern) -> Workload {
+    fn input(strides: Vec<u64>, base: u64, map: Vec<u64>, mask: Vec<bool>) -> Workload {
         Workload {
             schema_version: 1,
             device: Device {
-                id: "gpu0".into(),
+                id: "gpu".into(),
                 address_bits: 48,
                 max_transaction_bytes: 128,
             },
             warp: Warp {
-                lanes: 32,
-                access_bytes: 4,
+                lanes: map.len() as u32,
             },
             transaction_bytes: 32,
-            patterns: vec![pattern],
+            scenarios: vec![Scenario {
+                id: "candidate".into(),
+                instructions: vec![Instruction {
+                    id: "load".into(),
+                    shape: vec![64],
+                    strides,
+                    element_bytes: 4,
+                    base_address: base,
+                    address_alignment: 4,
+                    lane_mapping: map,
+                    mask,
+                }],
+            }],
         }
     }
-
+    fn metric(w: Workload) -> InstructionMetrics {
+        w.analyze().unwrap().scenarios[0].instructions[0].clone()
+    }
     #[test]
-    fn computes_hand_checked_contiguous_and_strided_costs() {
-        let contiguous = workload(Pattern::Contiguous {
-            id: "linear".into(),
-            base: 0,
-            elements_per_lane: 1,
-        })
-        .analyze()
-        .unwrap();
-        let metrics = &contiguous.patterns[0];
+    fn hand_calculated_contiguous_strided_misaligned_and_masked_accesses() {
         assert_eq!(
             (
-                metrics.transactions,
-                metrics.useful_bytes,
-                metrics.transferred_bytes,
-                metrics.wasted_bytes
+                metric(input(vec![4], 0, (0..32).collect(), vec![])).unique_sectors,
+                metric(input(vec![4], 0, (0..32).collect(), vec![])).bytes_transferred
             ),
-            (4, 128, 128, 0)
+            (4, 128)
         );
-        let strided = workload(Pattern::Strided {
-            id: "stride".into(),
-            base: 0,
-            stride_bytes: 128,
-        })
-        .analyze()
-        .unwrap();
-        let metrics = &strided.patterns[0];
         assert_eq!(
-            (
-                metrics.transactions,
-                metrics.useful_bytes,
-                metrics.transferred_bytes,
-                metrics.wasted_bytes
-            ),
-            (32, 128, 1024, 896)
+            metric(input(vec![128], 0, (0..32).collect(), vec![])).unique_sectors,
+            32
+        );
+        assert_eq!(
+            metric(input(vec![4], 4, (0..8).collect(), vec![])).unique_sectors,
+            2
+        );
+        assert_eq!(
+            metric(input(
+                vec![4],
+                0,
+                (0..8).collect(),
+                vec![true, true, true, true, false, false, false, false]
+            ))
+            .unique_sectors,
+            1
         );
     }
-
     #[test]
-    fn validates_hardware_and_checked_addresses() {
-        let mut input = workload(Pattern::Strided {
-            id: "s".into(),
-            base: 0,
-            stride_bytes: 4,
-        });
-        input.warp.lanes = 0;
-        assert!(input.analyze().unwrap_err().contains("warp lanes"));
-        let input = workload(Pattern::Contiguous {
-            id: "o".into(),
-            base: u64::MAX - 1,
-            elements_per_lane: 2,
-        });
-        assert!(input.analyze().unwrap_err().contains("overflow"));
-        let mut input = workload(Pattern::Gather {
-            id: "g".into(),
-            addresses: vec![0; 32],
-        });
-        input.transaction_bytes = 3;
-        assert!(input.analyze().unwrap_err().contains("power of two"));
-    }
-
-    #[test]
-    fn seeded_replay_serializes_identically() {
-        let input = workload(Pattern::Gather {
-            id: "seeded".into(),
-            addresses: (0..32).map(|lane| ((lane * 17 % 31) * 64) as u64).collect(),
-        });
-        let a = serde_json::to_string(&input.analyze().unwrap()).unwrap();
-        let b = serde_json::to_string(&input.analyze().unwrap()).unwrap();
-        assert_eq!(a, b);
+    fn rejects_overflow_and_bad_indices_and_is_deterministic() {
+        let mut w = input(vec![u64::MAX], 4, vec![1], vec![]);
+        assert!(w.analyze().unwrap_err().contains("overflow"));
+        w = input(vec![4], 0, vec![64], vec![]);
+        assert!(w.analyze().unwrap_err().contains("outside tensor shape"));
+        let mut narrow = input(vec![4], 0, vec![0], vec![]);
+        narrow.device.address_bits = 8;
+        narrow.scenarios[0].instructions[0].base_address = 256;
+        narrow.scenarios[0].instructions[0].address_alignment = 4;
+        assert!(narrow.analyze().unwrap_err().contains("address width"));
+        let w = input(
+            vec![4],
+            0,
+            (0..32).map(|i| (i * 17 % 31) as u64).collect(),
+            vec![],
+        );
+        assert_eq!(
+            serde_json::to_vec(&w.analyze().unwrap()).unwrap(),
+            serde_json::to_vec(&w.analyze().unwrap()).unwrap()
+        );
     }
 }
