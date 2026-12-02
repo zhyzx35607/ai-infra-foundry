@@ -134,6 +134,7 @@ fn validate_events(requests: &[RequestEvent], outcomes: &[OutcomeEvent]) -> Resu
         }
         request_tokens.insert(r.id.as_str(), (r.input_tokens, r.output_tokens));
     }
+    let mut outcome_keys = BTreeSet::new();
     for o in outcomes {
         if o.schema_version != SCHEMA_VERSION
             || o.request_id.trim().is_empty()
@@ -142,13 +143,20 @@ fn validate_events(requests: &[RequestEvent], outcomes: &[OutcomeEvent]) -> Resu
             || o.input_tokens == 0
             || o.output_tokens == 0
             || o.latency_ms == 0
+            || !outcome_keys.insert((&o.request_id, &o.provider, &o.model))
         {
-            return Err(format!("invalid outcome for request {:?}", o.request_id));
+            return Err(format!(
+                "invalid or duplicate outcome for request {:?}",
+                o.request_id
+            ));
         }
-        if request_tokens
-            .get(o.request_id.as_str())
-            .is_some_and(|tokens| *tokens != (o.input_tokens, o.output_tokens))
-        {
+        let Some(tokens) = request_tokens.get(o.request_id.as_str()) else {
+            return Err(format!(
+                "outcome references unknown request {:?}",
+                o.request_id
+            ));
+        };
+        if *tokens != (o.input_tokens, o.output_tokens) {
             return Err(format!(
                 "outcome token counts do not match request {:?}",
                 o.request_id
@@ -191,8 +199,10 @@ pub fn replay(
             for route in &policy.fallback {
                 let candidate = available
                     .iter()
-                    .find(|o| o.provider == route.provider && o.model == route.model && o.success);
-                let Some(outcome) = candidate else { continue };
+                    .find(|o| o.provider == route.provider && o.model == route.model);
+                let Some(outcome) = candidate.filter(|o| o.success) else {
+                    continue;
+                };
                 if !request.required.is_subset(&outcome.capabilities) {
                     reason = "missing_capability";
                     continue;
@@ -211,10 +221,11 @@ pub fn replay(
                     reason = "request_latency_ceiling";
                     continue;
                 }
-                if policy
-                    .budget_micros
-                    .is_some_and(|limit| spent.saturating_add(outcome.cost_micros) > limit)
-                {
+                if policy.budget_micros.is_some_and(|limit| {
+                    spent
+                        .checked_add(outcome.cost_micros)
+                        .is_none_or(|total| total > limit)
+                }) {
                     reason = "policy_budget";
                     violations += 1;
                     continue;
