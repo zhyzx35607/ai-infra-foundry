@@ -1,0 +1,1 @@
+{"name":"consumer","imports":[{"interface":"demo:files/api@1.0","function":{"params":[{"resource":{"name":"file","ownership":"own"}}]},"capabilities":[]}]}

@@ -1,0 +1,1 @@
+{"name":"provider","exports":[{"interface":"demo:greeter/api@1.0","function":{"params":[{"record":{"name":"string"}}],"results":[{"record":{"greeting":"string","locale":"string"}}]},"capabilities":["logs","metrics"]}]}

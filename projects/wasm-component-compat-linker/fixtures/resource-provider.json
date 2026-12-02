@@ -1,0 +1,1 @@
+{"name":"provider","exports":[{"interface":"demo:files/api@1.0","function":{"params":[{"resource":{"name":"file","ownership":"borrow"}}]},"capabilities":[]}]}

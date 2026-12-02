@@ -1,0 +1,1 @@
+{"name":"consumer","imports":[{"interface":"demo:greeter/api@1.0","function":{"params":[{"record":{"name":"string"}}],"results":[{"record":{"greeting":"string"}}]},"capabilities":["logs"]}]}
