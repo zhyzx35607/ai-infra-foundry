@@ -121,6 +121,7 @@ pub fn route(s: &Scenario) -> Result<Decision, ValidationError> {
     let mut candidates = Vec::with_capacity(s.endpoints.len());
     for ep in &s.endpoints {
         let age = s.now_ms.saturating_sub(ep.telemetry.observed_at_ms);
+        let from_future = ep.telemetry.observed_at_ms > s.now_ms;
         let stale = age > s.config.stale_after_ms;
         let estimate = if stale { ep.telemetry.ewma_latency_ms.unwrap_or(ep.telemetry.observed_latency_ms).max(ep.telemetry.observed_latency_ms) } else { ewma(ep.telemetry.ewma_latency_ms, ep.telemetry.observed_latency_ms, ep.telemetry.alpha_milli) };
         let mut reasons = Vec::new();
@@ -129,6 +130,7 @@ pub fn route(s: &Scenario) -> Result<Decision, ValidationError> {
         match ep.health { Health::Unhealthy => reasons.push("unhealthy".into()), Health::Degraded if ep.capacity_units < s.config.degraded_min_capacity_units => reasons.push("degraded_capacity_below_minimum".into()), _ => {} }
         if ep.capacity_units == 0 { reasons.push("no_capacity".into()); }
         if stale && !s.config.allow_stale_telemetry { reasons.push("stale_telemetry".into()); }
+        if from_future { reasons.push("telemetry_from_future".into()); }
         if estimate > s.request.latency_budget_ms { reasons.push("latency_budget_exceeded".into()); }
         let eligible = reasons.is_empty();
         // Lower is better: latency dominates, with cost and a health penalty as stable tie-break factors.
@@ -160,4 +162,17 @@ mod tests {
         assert!(!fast.eligible); assert!(fast.estimated_latency_ms <= MAX_LATENCY_MS); assert!(fast.reasons.contains(&"stale_telemetry".into()));
     }
     #[test] fn ewma_is_rounded_and_bounded() { assert_eq!(ewma(Some(100),200,250),125); assert_eq!(ewma(None,200,250),200); }
+
+    #[test]
+    fn future_telemetry_is_ineligible_and_validation_is_bounded() {
+        let mut scenario = fixture();
+        scenario.endpoints[0].telemetry.observed_at_ms = scenario.now_ms + 1;
+        let decision = route(&scenario).unwrap();
+        let endpoint = decision.candidates.iter().find(|candidate| candidate.endpoint == "fast").unwrap();
+        assert!(!endpoint.eligible);
+        assert!(endpoint.reasons.contains(&"telemetry_from_future".into()));
+
+        scenario.request.latency_budget_ms = MAX_LATENCY_MS + 1;
+        assert!(scenario.validate().is_err());
+    }
 }
