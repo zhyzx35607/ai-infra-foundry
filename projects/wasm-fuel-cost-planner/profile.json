@@ -1,0 +1,1 @@
+{"opcode_costs":{"0x10":3,"0x03":2},"host_import_costs":{"env.log":50},"unknown_opcode_cost":10,"loop_iterations":5,"budget":100}
