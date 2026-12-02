@@ -46,6 +46,8 @@ pub struct Report {
     pub dependencies: Vec<String>,
     pub compatible: Option<bool>,
     pub compatibility: Vec<String>,
+    pub top_level_modules: Vec<String>,
+    pub entry_points: Vec<String>,
 }
 impl Report {
     fn add(
@@ -99,9 +101,22 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
         dependencies: vec![],
         compatible: None,
         compatibility: vec![],
+        top_level_modules: vec![],
+        entry_points: vec![],
     };
     validate_filename(&name, &mut report);
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let archive_len = file.metadata().map_err(|e| e.to_string())?.len();
+    if archive_len > limits.compressed_bytes {
+        report.add(
+            "error",
+            "compressed_limit",
+            None,
+            "archive compressed size limit exceeded",
+        );
+        report.finish();
+        return Ok(report);
+    }
     let mut zip = ZipArchive::new(file).map_err(|e| format!("invalid ZIP archive: {e}"))?;
     if zip.len() > limits.entries {
         report.add(
@@ -125,7 +140,10 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
         compressed = compressed.saturating_add(entry.compressed_size());
         if entry.compressed_size() == 0 && entry.size() > 0
             || entry.compressed_size() > 0
-                && entry.size() / entry.compressed_size().max(1) > limits.max_compression_ratio
+                && entry.size()
+                    > entry
+                        .compressed_size()
+                        .saturating_mul(limits.max_compression_ratio)
         {
             report.add(
                 "error",
@@ -199,7 +217,8 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
                 return Ok(report);
             }
             hasher.update(&buf[..n]);
-            if member_name.ends_with(".dist-info/RECORD")
+            if member_name.ends_with(".dist-info/entry_points.txt")
+                || member_name.ends_with(".dist-info/RECORD")
                 || member_name.ends_with(".dist-info/METADATA")
                 || member_name.ends_with(".dist-info/WHEEL")
             {
@@ -218,8 +237,159 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
     validate_metadata(&members, &mut report);
     validate_record(&members, &mut report);
     populate_metadata(&members, &mut report);
+    inventory_surface(&members, &mut report);
+    validate_filename_metadata(&name, &members, &mut report);
     report.finish();
     Ok(report)
+}
+
+fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
+    let mut modules = HashSet::new();
+    for (path, member) in members {
+        if !path.starts_with("scripts/")
+            && !path.contains(".data/")
+            && (path.ends_with(".py") || path.ends_with(".so") || path.ends_with(".pyd"))
+        {
+            if let Some(top) = path.split('/').next() {
+                let module = top
+                    .trim_end_matches(".py")
+                    .trim_end_matches(".so")
+                    .trim_end_matches(".pyd");
+                if !module.ends_with(".dist-info")
+                    && !module.ends_with(".data")
+                    && !module.is_empty()
+                {
+                    modules.insert(module.to_owned());
+                }
+            }
+        }
+        if path.ends_with(".dist-info/entry_points.txt") {
+            let text = String::from_utf8_lossy(&member.data);
+            for (line_no, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    continue;
+                }
+                if !line.is_empty() && !line.starts_with('#') {
+                    if let Some((key, value)) = line.split_once('=') {
+                        let declaration = format!("{}={}", key.trim(), value.trim());
+                        report.entry_points.push(declaration);
+                        if value.contains('/') || value.contains('\\') || value.contains("..") {
+                            report.add(
+                                "error",
+                                "entry_point_target",
+                                Some(path.clone()),
+                                format!("suspicious entry point target at line {}", line_no + 1),
+                            );
+                        }
+                    } else {
+                        report.add(
+                            "error",
+                            "entry_point_syntax",
+                            Some(path.clone()),
+                            format!("invalid entry point at line {}", line_no + 1),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    report.top_level_modules = modules.into_iter().collect();
+    report.entry_points.sort();
+}
+
+fn validate_filename_metadata(
+    filename: &str,
+    members: &BTreeMap<String, Member>,
+    report: &mut Report,
+) {
+    let stem = filename.strip_suffix(".whl").unwrap_or("");
+    let parts: Vec<_> = stem.split('-').collect();
+    if parts.len() < 5 {
+        return;
+    }
+    let tag = parts[parts.len() - 3..].join("-");
+    if let Some((_, wheel)) = members
+        .iter()
+        .find(|(p, _)| p.ends_with(".dist-info/WHEEL"))
+    {
+        let headers = parse_headers(&String::from_utf8_lossy(&wheel.data));
+        let wheel_tags = headers.get("tag").cloned().unwrap_or_default();
+        let expanded: HashSet<String> = wheel_tags
+            .iter()
+            .flat_map(|t| {
+                let f: Vec<_> = t.split('-').collect();
+                if f.len() != 3 {
+                    return vec![t.clone()];
+                }
+                let mut out = Vec::new();
+                for p in f[0].split('.') {
+                    for a in f[1].split('.') {
+                        for pl in f[2].split('.') {
+                            out.push(format!("{p}-{a}-{pl}"));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let fname_expanded: HashSet<String> = {
+            let f: Vec<_> = tag.split('-').collect();
+            let mut out = HashSet::new();
+            if f.len() == 3 {
+                for p in f[0].split('.') {
+                    for a in f[1].split('.') {
+                        for pl in f[2].split('.') {
+                            out.insert(format!("{p}-{a}-{pl}"));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if expanded != fname_expanded {
+            report.add(
+                "error",
+                "tag_mismatch",
+                Some("WHEEL".into()),
+                "filename tags disagree with WHEEL Tag declarations",
+            );
+        }
+    }
+    let filename_name = normalize_name(parts[0]);
+    let filename_version = parts[1];
+    if let Some((path, member)) = members
+        .iter()
+        .find(|(p, _)| p.ends_with(".dist-info/METADATA"))
+    {
+        let headers = parse_headers(&String::from_utf8_lossy(&member.data));
+        if headers
+            .get("name")
+            .and_then(|v| v.first())
+            .map(|v| normalize_name(v))
+            != Some(filename_name)
+        {
+            report.add(
+                "error",
+                "filename_name_mismatch",
+                Some(path.clone()),
+                "wheel filename distribution disagrees with METADATA Name",
+            );
+        }
+        if headers
+            .get("version")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            != Some(filename_version)
+        {
+            report.add(
+                "error",
+                "filename_version_mismatch",
+                Some(path.clone()),
+                "wheel filename version disagrees with METADATA Version",
+            );
+        }
+    }
 }
 
 fn normalize_name(value: &str) -> String {

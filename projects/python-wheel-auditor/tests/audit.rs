@@ -34,6 +34,11 @@ fn valid_members(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
         b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n".to_vec();
     let mut rows = Vec::new();
     for (name, data) in [
+        ("demo.py", b"# module".to_vec()),
+        (
+            &format!("{dist}/entry_points.txt"),
+            b"[console_scripts]\ndemo = demo:main\n".to_vec(),
+        ),
         ("scripts/setup.py", payload.to_vec()),
         (&format!("{dist}/METADATA"), metadata.clone()),
         (&format!("{dist}/WHEEL"), wheel.clone()),
@@ -43,6 +48,11 @@ fn valid_members(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
     }
     rows.push(format!("{dist}/RECORD,,\n"));
     vec![
+        ("demo.py".into(), b"# module".to_vec()),
+        (
+            format!("{dist}/entry_points.txt"),
+            b"[console_scripts]\ndemo = demo:main\n".to_vec(),
+        ),
         ("scripts/setup.py".into(), payload.to_vec()),
         (format!("{dist}/METADATA"), metadata),
         (format!("{dist}/WHEEL"), wheel),
@@ -65,6 +75,8 @@ fn validates_record_and_bounds_decompression() {
     let report = python_wheel_auditor::audit_path(&good, &Default::default()).unwrap();
     assert!(report.valid, "{:#?}", report.findings);
     assert!(report.findings.iter().any(|f| f.code == "script_member"));
+    assert_eq!(report.top_level_modules, vec!["demo"]);
+    assert_eq!(report.entry_points, vec!["demo=demo:main"]);
     let bounded = python_wheel_auditor::audit_path(
         &good,
         &python_wheel_auditor::Limits {
@@ -80,7 +92,7 @@ fn validates_record_and_bounds_decompression() {
     fs::remove_file(good).unwrap();
 
     let mut bad = valid_members(b"changed");
-    bad[3].1 = bad[3]
+    bad[5].1 = bad[5]
         .1
         .iter()
         .map(|b| if *b == b'7' { b'8' } else { *b })
@@ -153,4 +165,23 @@ fn rejects_incomplete_metadata_and_malformed_record_rows() {
     assert!(report.findings.iter().any(|f| f.code == "metadata_headers"));
     assert!(report.findings.iter().any(|f| f.code == "record_csv"));
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn directory_scan_json_is_stable_and_includes_each_wheel() {
+    let path = write_valid(b"scan");
+    let dir = path.parent().unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_python-wheel-auditor"))
+            .arg(dir)
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(first.stdout, second.stdout);
+    let json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }
