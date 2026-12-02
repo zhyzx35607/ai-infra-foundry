@@ -1,0 +1,14 @@
+[package]
+name = "oci-layer-cache-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic OCI layer cache replay and build cost planner"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "oci-layer-cache-planner"
+path = "src/main.rs"

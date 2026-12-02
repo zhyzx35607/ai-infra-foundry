@@ -1,0 +1,40 @@
+{
+  "workers": [
+    { "id": "worker-a", "capacity_bytes": 10, "policy": "lru" },
+    { "id": "worker-b", "capacity_bytes": 10, "policy": "lru" }
+  ],
+  "builds": [
+    {
+      "id": "api-v1",
+      "worker": "worker-a",
+      "layers": [
+        { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 6 },
+        { "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size_bytes": 4 }
+      ]
+    },
+    {
+      "id": "api-v2",
+      "worker": "worker-a",
+      "layers": [
+        { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 6 },
+        { "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "size_bytes": 5 }
+      ]
+    },
+    {
+      "id": "api-v1-reassigned",
+      "worker": "worker-b",
+      "layers": [
+        { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 6 },
+        { "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size_bytes": 4 }
+      ]
+    },
+    {
+      "id": "api-v1-retry",
+      "worker": "worker-b",
+      "layers": [
+        { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 6 },
+        { "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size_bytes": 4 }
+      ]
+    }
+  ]
+}
