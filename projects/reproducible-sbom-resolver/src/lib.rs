@@ -56,8 +56,14 @@ struct Dependency {
 
 struct LockData {
     components: Vec<Component>,
-    adjacency: BTreeMap<String, Vec<String>>,
+    adjacency: BTreeMap<String, Vec<LockEdge>>,
     known: BTreeSet<String>,
+}
+#[derive(Debug, Clone)]
+struct LockEdge {
+    to: String,
+    constraint: Option<String>,
+    provenance: String,
 }
 
 fn read_bounded(path: &Path) -> Result<String, String> {
@@ -153,12 +159,18 @@ fn lock_cargo(text: &str) -> Result<LockData, String> {
             if let Some(raw) = item.as_str() {
                 let fields: Vec<&str> = raw.split_whitespace().collect();
                 if fields.len() >= 2 {
-                    targets.push(package_id(fields[0], fields[1]));
+                    targets.push(LockEdge {
+                        to: package_id(fields[0], fields[1]),
+                        constraint: None,
+                        provenance: format!(
+                            "Cargo.lock:package.{name}@{version}.dependencies:{raw}"
+                        ),
+                    });
                 }
             }
         }
-        targets.sort();
-        targets.dedup();
+        targets.sort_by(|a, b| a.to.cmp(&b.to).then(a.provenance.cmp(&b.provenance)));
+        targets.dedup_by(|a, b| a.to == b.to && a.provenance == b.provenance);
         deps.insert(id, targets);
     }
     Ok(LockData {
@@ -211,11 +223,15 @@ fn lock_npm(text: &str) -> Result<LockData, String> {
                             .or_else(|| loc.rsplit("node_modules/").next().map(str::to_owned))
                     })
                     .unwrap_or_else(|| dep_name.clone());
-                targets.push(package_id(&resolved, constraint));
+                targets.push(LockEdge {
+                    to: package_id(&resolved, constraint),
+                    constraint: Some(constraint.to_owned()),
+                    provenance: format!("packages.{location}.dependencies.{dep_name}"),
+                });
             }
         }
-        targets.sort();
-        targets.dedup();
+        targets.sort_by(|a, b| a.to.cmp(&b.to).then(a.provenance.cmp(&b.provenance)));
+        targets.dedup_by(|a, b| a.to == b.to && a.provenance == b.provenance);
         deps.insert(id, targets);
     }
     Ok(LockData {
@@ -244,11 +260,21 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
     lock_data.components.dedup();
     let mut diagnostics = Vec::new();
     let mut edges = Vec::new();
+    let mut root_declarations: Vec<(String, Option<String>, String, String)> = Vec::new();
+    let mut manifest_root_id = None;
     let roots: Vec<(String, Option<String>, String)> = if let Some(path) = manifest {
         let p = path.display().to_string();
         let text = read_bounded(path)?;
         if ecosystem == "cargo" {
             let deps = manifest_dependencies(&p, &text)?;
+            root_declarations.extend(deps.iter().map(|d| {
+                (
+                    d.name.clone(),
+                    d.constraint.clone(),
+                    d.source.clone(),
+                    String::new(),
+                )
+            }));
             let package_name = toml::from_str::<toml::Value>(&text)
                 .ok()
                 .and_then(|v| {
@@ -267,6 +293,7 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "0.0.0".into());
+            manifest_root_id = Some(package_id(&package_name, &package_version));
             lock_data
                 .components
                 .push(component(&package_name, &package_version, "cargo"));
@@ -296,11 +323,18 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
                 .and_then(Value::as_str)
                 .unwrap_or("0.0.0")
                 .to_owned();
+            manifest_root_id = Some(package_id(&name, &version));
             lock_data.components.push(component(&name, &version, "npm"));
             let mut out = Vec::new();
             for section in ["dependencies", "devDependencies", "optionalDependencies"] {
                 if let Some(map) = value.get(section).and_then(Value::as_object) {
                     for (dep, spec) in map {
+                        root_declarations.push((
+                            dep.clone(),
+                            spec.as_str().map(str::to_owned),
+                            format!("{p}:{section}.{dep}"),
+                            String::new(),
+                        ));
                         out.push((
                             package_id(&name, &version),
                             Some(dep.clone()),
@@ -356,20 +390,28 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
         }
     }
     for (from, targets) in &lock_data.adjacency {
-        for to in targets {
-            if lock_data.known.contains(to) {
+        for edge in targets {
+            if lock_data.known.contains(&edge.to) {
                 edges.push(Edge {
                     from: from.clone(),
-                    to: to.clone(),
-                    constraint: None,
+                    to: edge.to.clone(),
+                    constraint: edge.constraint.clone(),
                     classification: "transitive".into(),
-                    provenance: format!("{lock_path}:dependency entry"),
+                    provenance: if ecosystem == "cargo" {
+                        edge.provenance.clone()
+                    } else {
+                        format!("{lock_path}:{}", edge.provenance)
+                    },
                 });
             } else {
                 diagnostics.push(Diagnostic {
                     code: "unresolved_lock_edge".into(),
-                    message: format!("locked dependency reference {to} is absent"),
-                    provenance: format!("{lock_path}:{from}"),
+                    message: format!("locked dependency reference {} is absent", edge.to),
+                    provenance: if ecosystem == "cargo" {
+                        edge.provenance.clone()
+                    } else {
+                        format!("{lock_path}:{}", edge.provenance)
+                    },
                 });
             }
         }
@@ -382,6 +424,49 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
     });
     diagnostics.sort_by(|a, b| a.provenance.cmp(&b.provenance).then(a.code.cmp(&b.code)));
     let cycles = find_cycles(&lock_data.adjacency);
+    for cycle in &cycles {
+        diagnostics.push(Diagnostic {
+            code: "dependency_cycle".into(),
+            message: format!("dependency cycle: {}", cycle.join(" -> ")),
+            provenance: lock_path.clone(),
+        });
+    }
+    // A direct dependency with multiple locked candidates is a version conflict, even
+    // though each candidate may satisfy a distinct manifest declaration.
+    let mut direct_by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (root, targets) in &lock_data.adjacency {
+        if manifest_root_id.as_deref() != Some(root.as_str()) {
+            continue;
+        }
+        for target in targets {
+            if let Some(component) = lock_data
+                .components
+                .iter()
+                .find(|component| package_id(&component.name, &component.version) == target.to)
+            {
+                direct_by_name
+                    .entry(component.name.clone())
+                    .or_default()
+                    .insert(target.to.clone());
+            }
+        }
+    }
+    for (name, versions) in direct_by_name {
+        diagnostics.push(Diagnostic {
+            code: "conflicting_dependency_versions".into(),
+            message: format!(
+                "direct dependency {name} resolves to conflicting locked versions: {}",
+                versions.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+            provenance: root_declarations
+                .iter()
+                .filter(|d| d.0 == name)
+                .map(|d| d.2.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
+    diagnostics.sort_by(|a, b| a.provenance.cmp(&b.provenance).then(a.code.cmp(&b.code)));
     Ok(Graph {
         api_version: API_VERSION,
         components: lock_data.components,
@@ -390,10 +475,10 @@ pub fn resolve(lockfile: &Path, manifest: Option<&Path>) -> Result<Graph, String
         diagnostics,
     })
 }
-fn find_cycles(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+fn find_cycles(adjacency: &BTreeMap<String, Vec<LockEdge>>) -> Vec<Vec<String>> {
     fn visit(
         node: &str,
-        adj: &BTreeMap<String, Vec<String>>,
+        adj: &BTreeMap<String, Vec<LockEdge>>,
         stack: &mut Vec<String>,
         active: &mut BTreeSet<String>,
         done: &mut BTreeSet<String>,
@@ -414,7 +499,7 @@ fn find_cycles(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
         stack.push(node.to_string());
         if let Some(children) = adj.get(node) {
             for child in children {
-                visit(child, adj, stack, active, done, cycles);
+                visit(&child.to, adj, stack, active, done, cycles);
             }
         }
         stack.pop();
@@ -438,8 +523,8 @@ fn find_cycles(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
 pub fn serialize(graph: &Graph, format: &str) -> Result<String, String> {
     let value=match format {
         "graph" => serde_json::to_value(graph),
-        "cyclonedx" => Ok(json!({"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"metadata":{"tools":{"components":[{"type":"application","name":"reproducible-sbom-resolver","version":env!("CARGO_PKG_VERSION")}] }},"components":graph.components.iter().map(|c|json!({"type":"library","name":c.name,"version":c.version,"purl":c.purl,"bom-ref":c.purl})).collect::<Vec<_>>(),"dependencies":graph.edges.iter().map(|e|json!({"ref":e.from,"dependsOn":[e.to],"properties":[{"name":"classification","value":e.classification},{"name":"provenance","value":e.provenance}]})).collect::<Vec<_>>(),"properties":[{"name":"resolver:apiVersion","value":graph.api_version.to_string()}],"diagnostics":graph.diagnostics})),
-        "spdx" => Ok(json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"resolved-dependencies","documentNamespace":format!("https://example.invalid/spdx/{}",stable_digest(&serde_json::to_string(graph).unwrap_or_default())),"packages":graph.components.iter().enumerate().map(|(i,c)|json!({"name":c.name,"versionInfo":c.version,"SPDXID":format!("SPDXRef-Package-{i}"),"externalRefs":[{"referenceCategory":"PACKAGE-MANAGER","referenceType":"purl","referenceLocator":c.purl}],"licenseConcluded":"NOASSERTION","downloadLocation":"NOASSERTION"})).collect::<Vec<_>>(),"relationships":graph.edges.iter().map(|e|json!({"spdxElementId":e.from,"relationshipType":"DEPENDS_ON","relatedSpdxElement":e.to,"comment":format!("{}; {}",e.classification,e.provenance)})).collect::<Vec<_>>(),"annotations":graph.diagnostics})),
+        "cyclonedx" => Ok(json!({"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"metadata":{"tools":{"components":[{"type":"application","name":"reproducible-sbom-resolver","version":env!("CARGO_PKG_VERSION")}] }},"components":graph.components.iter().map(|c|json!({"type":"library","name":c.name,"version":c.version,"purl":c.purl,"bom-ref":c.purl})).collect::<Vec<_>>(),"dependencies":graph.edges.iter().map(|e|json!({"ref":e.from,"dependsOn":[e.to],"properties":[{"name":"classification","value":e.classification},{"name":"provenance","value":e.provenance},{"name":"constraint","value":e.constraint}]})).collect::<Vec<_>>(),"properties":[{"name":"resolver:apiVersion","value":graph.api_version.to_string()}],"diagnostics":graph.diagnostics})),
+        "spdx" => Ok(json!({"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"resolved-dependencies","documentNamespace":format!("https://example.invalid/spdx/{}",stable_digest(&serde_json::to_string(graph).unwrap_or_default())),"packages":graph.components.iter().enumerate().map(|(i,c)|json!({"name":c.name,"versionInfo":c.version,"SPDXID":format!("SPDXRef-Package-{i}"),"externalRefs":[{"referenceCategory":"PACKAGE-MANAGER","referenceType":"purl","referenceLocator":c.purl}],"licenseConcluded":"NOASSERTION","downloadLocation":"NOASSERTION"})).collect::<Vec<_>>(),"relationships":graph.edges.iter().map(|e|json!({"spdxElementId":e.from,"relationshipType":"DEPENDS_ON","relatedSpdxElement":e.to,"comment":format!("{}; constraint={}; {}",e.classification,e.constraint.as_deref().unwrap_or(""),e.provenance)})).collect::<Vec<_>>(),"annotations":graph.diagnostics})),
         _=>return Err(format!("unknown output format {format:?}")),
     }.map_err(|e|e.to_string())?;
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
