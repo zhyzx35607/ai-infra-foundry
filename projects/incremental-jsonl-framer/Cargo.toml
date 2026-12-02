@@ -1,0 +1,13 @@
+[package]
+name = "incremental-jsonl-framer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded incremental JSON Lines framing and recovery"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[[bin]]
+name = "jsonl-framer-bench"
+path = "src/main.rs"
