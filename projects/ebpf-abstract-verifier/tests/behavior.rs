@@ -1,0 +1,52 @@
+use ebpf_abstract_verifier::{verify, INSN_SIZE};
+fn insn(code: u8, regs: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut b = [0; 8];
+    b[0] = code;
+    b[1] = regs;
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..8].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+#[test]
+fn bounded_loop_and_stack_round_trip_accept() {
+    let mut p = Vec::new();
+    p.extend(insn(0x7b, 0xa, -8, 0));
+    p.extend(insn(0x79, 0xa2, -8, 0));
+    p.extend(insn(0xb7, 1, 0, 3));
+    p.extend(insn(0x17, 1, 0, 1));
+    p.extend(insn(0x25, 1, -2, 0));
+    p.extend(insn(0xb7, 0, 0, 0));
+    p.extend(insn(0x95, 0, 0, 0));
+    let r = verify(&p);
+    assert!(r.accepted, "{}", r.message);
+}
+#[test]
+fn malformed_jump_and_bad_stack_are_rejected_at_instruction() {
+    let jump = verify(&insn(0x05, 0, 12, 0));
+    assert!(!jump.accepted);
+    assert_eq!(jump.pc, Some(0));
+    let mut p = Vec::new();
+    p.extend(insn(0xb7, 1, 0, 7));
+    p.extend(insn(0x7b, 0xa, -512, 0));
+    p.extend(insn(0x95, 0, 0, 0));
+    assert!(verify(&p).accepted);
+    let mut p = Vec::new();
+    p.extend(insn(0xb7, 1, 0, 7));
+    p.extend(insn(0x7b, 0xa, -4, 0));
+    p.extend(insn(0x95, 0, 0, 0));
+    let r = verify(&p);
+    assert!(!r.accepted);
+    assert_eq!(r.pc, Some(1));
+}
+#[test]
+fn decoder_rejects_partial_instruction() {
+    let r = verify(&[1; INSN_SIZE + 1]);
+    assert!(!r.accepted);
+    assert_eq!(r.pc, None);
+}
+#[test]
+fn nonterminating_cycle_is_rejected() {
+    let r = verify(&insn(0x05, 0, -1, 0));
+    assert!(!r.accepted);
+    assert_eq!(r.pc, Some(0));
+}

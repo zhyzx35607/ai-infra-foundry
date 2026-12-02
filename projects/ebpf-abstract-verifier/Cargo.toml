@@ -1,0 +1,12 @@
+[package]
+name = "ebpf-abstract-verifier"
+version = "0.1.0"
+edition = "2021"
+description = "Offline bounded verifier for a documented eBPF instruction subset"
+license = "MIT"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+[workspace]
