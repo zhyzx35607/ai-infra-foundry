@@ -228,12 +228,18 @@ impl Search<'_> {
         let invalidated = state.selected.iter().find_map(|(name, selected)| {
             match satisfies_all(&selected.version, &state.constraints[name]) {
                 Ok(true) => None,
-                Ok(false) => Some(Ok(name.clone())),
+                Ok(false) => Some(Ok((name.clone(), selected.version.clone()))),
                 Err(error) => Some(Err(error)),
             }
         });
-        if let Some(name) = invalidated {
-            state.selected.remove(&name?);
+        if let Some(invalidated) = invalidated {
+            let (name, version) = invalidated?;
+            state.selected.remove(&name);
+            let source = format!("{name}@{version}");
+            state.constraints.retain(|_, causes| {
+                causes.retain(|cause| cause.from != source);
+                !causes.is_empty()
+            });
         }
         let mut pending = state
             .constraints
@@ -543,5 +549,49 @@ mod tests {
             resolve(&req),
             Err(ResolveError::SearchLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn removes_dependencies_from_invalidated_candidate_before_reselection() {
+        let req = request(
+            vec![
+                ("root", vec![package("1.0.0", vec![dep("pick", "*")])]),
+                (
+                    "pick",
+                    vec![
+                        package("2.0.0", vec![dep("stale", "^2")]),
+                        package("1.0.0", vec![dep("stale", "^1")]),
+                    ],
+                ),
+                ("late", vec![package("1.0.0", vec![dep("pick", "^1")])]),
+                (
+                    "stale",
+                    vec![package("1.0.0", vec![]), package("2.0.0", vec![])],
+                ),
+            ],
+            vec![
+                RootRequirement {
+                    name: "root".into(),
+                    requirement: "*".into(),
+                },
+                RootRequirement {
+                    name: "late".into(),
+                    requirement: "*".into(),
+                },
+            ],
+        );
+        let lock = resolve(&req).unwrap();
+        assert_eq!(
+            lock.packages
+                .iter()
+                .find(|p| p.name == "pick")
+                .unwrap()
+                .version,
+            version("1.0.0")
+        );
+        assert!(!lock
+            .packages
+            .iter()
+            .any(|p| p.name == "stale" && p.version == version("2.0.0")));
     }
 }
