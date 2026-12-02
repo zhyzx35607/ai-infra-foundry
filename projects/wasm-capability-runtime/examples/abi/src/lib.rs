@@ -13,10 +13,10 @@ impl Guest for Tool {
                     let namespace = call.get("namespace").and_then(serde_json::Value::as_str).unwrap_or_default();
                     let key = call.get("key").and_then(serde_json::Value::as_str).unwrap_or_default();
                     if let Some(value) = call.get("put").and_then(serde_json::Value::as_str) {
-                        kv::put(namespace, key, value);
+                        bindings::example::tool::kv::put(namespace, key, value);
                         serde_json::json!({ "put": true }).to_string()
                     } else {
-                        serde_json::json!({ "value": kv::get(namespace, key) }).to_string()
+                        serde_json::json!({ "value": bindings::example::tool::kv::get(namespace, key) }).to_string()
                     }
                 } else {
                     serde_json::json!({ "echo": value }).to_string()
