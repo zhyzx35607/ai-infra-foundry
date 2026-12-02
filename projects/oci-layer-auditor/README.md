@@ -1,18 +1,18 @@
 # OCI Layer Auditor
 
-`oci-layer-auditor` analyzes a local OCI image layout without extracting layer contents or contacting a registry. It verifies descriptor sizes and SHA-256 digests, streams uncompressed or gzip-compressed tar layers, applies file and opaque whiteouts, and emits deterministic JSON findings with layer provenance.
-
-Run it with Go 1.22 or newer.
+This standalone Rust crate audits a local OCI image layout. It verifies SHA-256 blob digests and descriptor sizes, streams tar layers in application order, and reconstructs the effective regular-file and symlink namespace without extracting members to disk.
 
 ```sh
-go run ./cmd/oci-layer-auditor --layout ./oci-layout-dir
+cargo run --locked -- --layout ./oci-layout-dir --fail-on-findings
 ```
 
-For multi-platform indexes, select an image manifest with `--os linux --architecture amd64` and an optional `--variant`. Configure sensitive path prefixes with one or more comma-separated `--sensitive-path` values. Limits are configurable with `--max-manifest-bytes`, `--max-blob-bytes`, `--max-layer-bytes`, `--max-entries`, and `--max-file-bytes`.
+The CLI writes one deterministic JSON report to standard output. Findings include payload replacement, duplicate paths, file and symlink namespace conflicts, and layer growth above an optional policy threshold. `--fail-on-findings` returns status 1 when any finding is present. Invalid layouts, malformed archives, and exceeded safety limits also return status 1.
 
-Findings include overwritten and duplicate payloads, oversized regular files, unsafe archive paths, configured sensitive paths, and final-file byte attribution to the supplying layer. Whiteouts affect final state, while findings retain the layer that introduced or removed a path.
+Resource limits can be set with `--max-manifest-bytes`, `--max-compressed-bytes`, `--max-expanded-bytes`, `--max-entries`, `--max-path-bytes`, and `--max-compression-ratio`. Use `--max-layer-growth-bytes` to flag expanded layer streams above a policy threshold.
+
+The committed fixtures under `tests/fixtures` cover ordered replacement, ordinary and opaque whiteouts, symlink path conflicts, malformed tar data, deterministic JSON, and expansion limits.
 
 ```sh
-go test -race ./...
-go vet ./...
+cargo test --locked
+cargo clippy --all-targets -- -D warnings
 ```
