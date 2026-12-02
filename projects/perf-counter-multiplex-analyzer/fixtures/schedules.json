@@ -1,0 +1,27 @@
+{
+  "counters": [
+    {"name": "fixed", "group": "cpu", "capacity": 1},
+    {"name": "programmable", "group": "cpu", "capacity": 2},
+    {"name": "memory-pmu", "group": "memory", "capacity": 2}
+  ],
+  "events": [
+    {"name": "cycles", "group": "cpu", "pinned": true, "rate": 1000.0},
+    {"name": "instructions", "group": "cpu", "pinned": false, "rate": 2500.0},
+    {"name": "cache-misses", "group": "memory", "pinned": false, "rate": 50.0}
+  ],
+  "phases": [
+    {"name": "compute", "weight": 0.7, "rates": {"cycles": 1000.0, "instructions": 3000.0, "cache-misses": 10.0}},
+    {"name": "memory", "weight": 0.3, "rates": {"cycles": 1200.0, "instructions": 1200.0, "cache-misses": 150.0}}
+  ],
+  "schedules": [
+    {"name": "grouped", "slots": [
+      {"events": ["cycles", "instructions"], "counters": ["fixed", "programmable"], "duty": 1.0},
+      {"events": ["cache-misses"], "counters": ["memory-pmu"], "duty": 1.0}
+    ]},
+    {"name": "multiplexed", "slots": [
+      {"events": ["cycles", "instructions"], "counters": ["fixed"], "duty": 0.5},
+      {"events": ["cache-misses"], "counters": ["memory-pmu"], "duty": 0.25}
+    ]}
+  ],
+  "sampling": {"windows": 64}
+}
