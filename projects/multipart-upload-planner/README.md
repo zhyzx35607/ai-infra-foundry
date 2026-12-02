@@ -1,9 +1,23 @@
 # Multipart Upload Planner
 
-Deterministic bounded planner for multipart uploads. It accepts byte sizes, service part bounds, maximum part count and concurrency, a buffered-memory budget, and a retry probability with retry limit. The output reports selected part size and concurrency, part and request counts, expected transfer volume, retry waste, buffered memory, and progress retained after a failed part.
+This crate deterministically plans object-store multipart uploads against configured part-size bounds, part-count limits, concurrency limits, and a buffered-memory budget. A plan includes contiguous part boundaries, expected request and transfer costs, bounded retry waste, and retained progress after a failed part. Non-final parts honor the service minimum of 5 MiB. The final part may be smaller.
 
-Run tests and lint with `cargo test --manifest-path projects/multipart-upload-planner/Cargo.toml` and `cargo clippy --manifest-path projects/multipart-upload-planner/Cargo.toml --all-targets -- -D warnings`.
+Run verification offline with `cargo test --manifest-path projects/multipart-upload-planner/Cargo.toml --offline` and `cargo clippy --manifest-path projects/multipart-upload-planner/Cargo.toml --all-targets --offline -- -D warnings`.
 
-Plan JSON input with `cargo run --quiet --manifest-path projects/multipart-upload-planner/Cargo.toml -- projects/multipart-upload-planner/fixtures/small.json`. The command emits deterministic JSON. `search_candidates` bounds a uniform search of legal part sizes, with endpoints and the memory boundary added to the candidate set. The objective minimizes expected transferred bytes plus a fixed 64 KiB-equivalent request cost per expected request. Retry waste assumes each non-final part independently incurs up to `max_retries` attempts with the supplied per-attempt retry probability. Progress retained is total object bytes minus the failed part's bytes, modeling independent part completion and resumability.
+Plan from a model JSON file with `cargo run --quiet --manifest-path projects/multipart-upload-planner/Cargo.toml --offline -- plan projects/multipart-upload-planner/fixtures/small.json`. `search_candidates` bounds a uniform search of legal part sizes, with endpoints and the memory boundary added. The objective minimizes expected transferred bytes plus a fixed 64 KiB-equivalent request cost per expected request. Retry waste assumes each non-final part independently incurs up to `max_retries` attempts with the supplied per-attempt retry probability.
 
-Fixtures cover a small upload, the maximum part count, constrained buffering, and an infeasible 1 TiB upload under the 10,000-part service limit.
+Create a checkpoint JSON file by saving the plan's `parts` layout in application state and using the checkpoint format shown below as a resume manifest. Completed parts map their one-based part numbers to non-empty digest strings. Checkpoint version 1 binds the upload to object size, part size, and part count. The planner checks completed part ranges and digests for emptiness before recovery.
+
+```json
+{
+  "version": 1,
+  "object_size_bytes": 10485760,
+  "part_size_bytes": 5242880,
+  "part_count": 2,
+  "completed_parts": {"1": "sha256:example-digest"}
+}
+```
+
+Inspect a checkpoint with `multipart-upload-planner inspect checkpoint.json`. Simulate recovering a failed part with `multipart-upload-planner recover model.json checkpoint.json 2 3`. The recovery report lists remaining part numbers, retained completed bytes, and the transfer upper bound for retrying the failed part `retries + 1` times. The CLI emits JSON to stdout and exits with status 2 for invalid input or constraints.
+
+Fixtures cover a small upload, maximum part count, constrained buffering, and infeasible part-count limits.

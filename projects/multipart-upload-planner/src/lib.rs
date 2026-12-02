@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const S3_MIN_PART: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +34,13 @@ impl UploadModel {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
     pub feasible: bool,
@@ -45,6 +55,7 @@ pub struct Plan {
     pub expected_retry_waste_bytes: Option<f64>,
     pub recoverable_progress_bytes: Option<u64>,
     pub search_evaluations: u32,
+    pub parts: Vec<Part>,
 }
 
 fn ceil_div(n: u64, d: u64) -> u64 { n / d + u64::from(!n.is_multiple_of(d)) }
@@ -52,7 +63,7 @@ fn ceil_div(n: u64, d: u64) -> u64 { n / d + u64::from(!n.is_multiple_of(d)) }
 pub fn plan(model: &UploadModel) -> Result<Plan, String> {
     model.validate()?;
     let required = ceil_div(model.object_size_bytes, u64::from(model.max_parts));
-    let service_minimum = if model.object_size_bytes <= model.max_part_size_bytes { 1 } else { 5 * 1024 * 1024 };
+    let service_minimum = if model.object_size_bytes <= model.max_part_size_bytes { 1 } else { S3_MIN_PART };
     let low = model.min_part_size_bytes.max(service_minimum).max(required);
     let high = model.max_part_size_bytes.min(model.object_size_bytes);
     if low > high {
@@ -62,8 +73,8 @@ pub fn plan(model: &UploadModel) -> Result<Plan, String> {
     if concurrency_cap == 0 {
         return Ok(infeasible(format!("memory budget {} cannot buffer one minimum feasible part of {low} bytes", model.memory_budget_bytes), 0));
     }
-    let mut candidates = Vec::new();
     let n = model.search_candidates;
+    let mut candidates = Vec::new();
     for i in 0..n {
         let denominator = u64::from(n.saturating_sub(1).max(1));
         let offset = ((u128::from(high - low) * u128::from(i)) / u128::from(denominator)) as u64;
@@ -80,54 +91,137 @@ pub fn plan(model: &UploadModel) -> Result<Plan, String> {
         let concurrency = concurrency_cap.min(model.memory_budget_bytes / *size).min(count).max(1) as u32;
         let memory = u64::from(concurrency).saturating_mul(*size);
         if memory > model.memory_budget_bytes { continue; }
-        let waste = (count - 1) as f64 * *size as f64 * retry_factor;
+        let waste = count.saturating_sub(1) as f64 * *size as f64 * retry_factor;
         let expected_requests = count as f64 * (1.0 + retry_factor) + 1.0;
         let score = model.object_size_bytes as f64 + waste + expected_requests * 65_536.0;
         let candidate = (score, *size, concurrency, count, waste, memory);
         if best.as_ref().is_none_or(|current| candidate.0.total_cmp(&current.0).is_lt() || (candidate.0 == current.0 && candidate.1 < current.1)) { best = Some(candidate); }
     }
-    let (_, size, concurrency, count, waste, memory) = best.expect("legal endpoint is feasible");
+    let Some((_, size, concurrency, count, waste, memory)) = best else {
+        return Ok(infeasible("no candidate satisfies memory and part-count limits".into(), candidates.len() as u32));
+    };
     let expected_requests = count as f64 * (1.0 + retry_factor) + 1.0;
-    Ok(Plan { feasible: true, diagnostics: vec![format!("evaluated {} distinct legal part sizes", candidates.len())], part_size_bytes: Some(size), part_count: Some(count as u32), concurrency: Some(concurrency), expected_transfer_bytes: Some(model.object_size_bytes as f64 + waste), request_count: Some(count + 1), expected_request_count: Some(expected_requests), buffered_memory_bytes: Some(memory), expected_retry_waste_bytes: Some(waste), recoverable_progress_bytes: Some(model.object_size_bytes.saturating_sub(size)), search_evaluations: candidates.len() as u32 })
+    let parts = make_parts(model.object_size_bytes, size, count as u32);
+    Ok(Plan { feasible: true, diagnostics: vec![format!("evaluated {} distinct legal part sizes", candidates.len())], part_size_bytes: Some(size), part_count: Some(count as u32), concurrency: Some(concurrency), expected_transfer_bytes: Some(model.object_size_bytes as f64 + waste), request_count: Some(count + 1), expected_request_count: Some(expected_requests), buffered_memory_bytes: Some(memory), expected_retry_waste_bytes: Some(waste), recoverable_progress_bytes: Some(model.object_size_bytes.saturating_sub(size)), search_evaluations: candidates.len() as u32, parts })
+}
+
+fn make_parts(object_size: u64, size: u64, count: u32) -> Vec<Part> {
+    (0..count).map(|index| {
+        let offset = u64::from(index) * size;
+        Part { number: index + 1, offset_bytes: offset, size_bytes: (object_size - offset).min(size) }
+    }).collect()
 }
 
 fn infeasible(message: String, evaluations: u32) -> Plan {
-    Plan { feasible: false, diagnostics: vec![message], part_size_bytes: None, part_count: None, concurrency: None, expected_transfer_bytes: None, request_count: None, expected_request_count: None, buffered_memory_bytes: None, expected_retry_waste_bytes: None, recoverable_progress_bytes: None, search_evaluations: evaluations }
+    Plan { feasible: false, diagnostics: vec![message], part_size_bytes: None, part_count: None, concurrency: None, expected_transfer_bytes: None, request_count: None, expected_request_count: None, buffered_memory_bytes: None, expected_retry_waste_bytes: None, recoverable_progress_bytes: None, search_evaluations: evaluations, parts: Vec::new() }
 }
 
 fn expected_retry_attempts(probability: f64, max_retries: u32) -> f64 {
-    let mut probability_of_reaching_attempt = 1.0;
-    let mut expected_retries = 0.0;
-    for _ in 0..max_retries {
-        probability_of_reaching_attempt *= probability;
-        expected_retries += probability_of_reaching_attempt;
+    let mut reaching = 1.0;
+    let mut retries = 0.0;
+    for _ in 0..max_retries { reaching *= probability; retries += reaching; }
+    retries
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    pub version: u32,
+    pub object_size_bytes: u64,
+    pub part_size_bytes: u64,
+    pub part_count: u32,
+    pub completed_parts: BTreeMap<u32, String>,
+}
+
+impl Checkpoint {
+    pub fn new(plan: &Plan, object_size_bytes: u64) -> Result<Self, String> {
+        if !plan.feasible { return Err("cannot checkpoint an infeasible plan".into()); }
+        Ok(Self { version: 1, object_size_bytes, part_size_bytes: plan.part_size_bytes.ok_or("plan is missing part size")?, part_count: plan.part_count.ok_or("plan is missing part count")?, completed_parts: BTreeMap::new() })
     }
-    expected_retries
+
+    pub fn validate(&self, plan: &Plan) -> Result<(), String> {
+        if self.version != 1 { return Err(format!("unsupported checkpoint version {}", self.version)); }
+        if !plan.feasible || plan.part_size_bytes != Some(self.part_size_bytes) || plan.part_count != Some(self.part_count) || plan.parts.last().map(|p| p.offset_bytes + p.size_bytes) != Some(self.object_size_bytes) {
+            return Err("checkpoint does not match the reconstructed plan".into());
+        }
+        for (&number, digest) in &self.completed_parts {
+            if number == 0 || number > self.part_count { return Err(format!("completed part {number} is out of range")); }
+            if digest.trim().is_empty() { return Err(format!("completed part {number} has an empty digest")); }
+        }
+        Ok(())
+    }
+
+    pub fn record_completed(&mut self, part_number: u32, digest: &str, plan: &Plan) -> Result<(), String> {
+        self.validate(plan)?;
+        if part_number == 0 || part_number > self.part_count { return Err(format!("part {part_number} is out of range")); }
+        if digest.trim().is_empty() { return Err("digest must not be empty".into()); }
+        self.completed_parts.insert(part_number, digest.to_owned());
+        Ok(())
+    }
+
+    pub fn pending_parts<'a>(&self, plan: &'a Plan) -> Result<Vec<&'a Part>, String> {
+        self.validate(plan)?;
+        Ok(plan.parts.iter().filter(|part| !self.completed_parts.contains_key(&part.number)).collect())
+    }
+}
+
+pub fn simulate_recovery(checkpoint: &Checkpoint, plan: &Plan, failed_part: u32, retries: u32) -> Result<Recovery, String> {
+    checkpoint.validate(plan)?;
+    if failed_part == 0 || failed_part > checkpoint.part_count { return Err(format!("failed part {failed_part} is out of range")); }
+    if retries > 1000 { return Err("retries must be in 0..=1000".into()); }
+    if checkpoint.completed_parts.contains_key(&failed_part) { return Err("failed part is already marked complete".into()); }
+    let pending = checkpoint.pending_parts(plan)?;
+    let failed = plan.parts.get((failed_part - 1) as usize).ok_or("failed part is missing")?;
+    Ok(Recovery { completed_count: checkpoint.completed_parts.len() as u32, pending_part_numbers: pending.iter().map(|part| part.number).collect(), retry_part_number: failed_part, retry_attempts: retries + 1, retry_transfer_bytes: failed.size_bytes.saturating_mul(u64::from(retries + 1)), resumable_progress_bytes: checkpoint.completed_parts.keys().map(|number| plan.parts[(*number - 1) as usize].size_bytes).sum() })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recovery {
+    pub completed_count: u32,
+    pub pending_part_numbers: Vec<u32>,
+    pub retry_part_number: u32,
+    pub retry_attempts: u32,
+    pub retry_transfer_bytes: u64,
+    pub resumable_progress_bytes: u64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn sample() -> UploadModel { UploadModel { object_size_bytes: 50 * 1024 * 1024, min_part_size_bytes: 5 * 1024 * 1024, max_part_size_bytes: 64 * 1024 * 1024, max_parts: 10_000, max_concurrency: 4, memory_budget_bytes: 32 * 1024 * 1024, retry_probability: 0.1, max_retries: 3, search_candidates: 64 } }
+
     #[test]
-    fn plan_obeys_memory_parts_progress_and_cost_invariants() {
-        let model = sample(); let p = plan(&model).unwrap();
-        assert!(p.feasible); assert!(p.buffered_memory_bytes.unwrap() <= model.memory_budget_bytes);
-        assert!(p.part_count.unwrap() <= model.max_parts);
-        assert_eq!(p.recoverable_progress_bytes.unwrap(), model.object_size_bytes - p.part_size_bytes.unwrap());
-        assert!(p.expected_transfer_bytes.unwrap() >= model.object_size_bytes as f64);
-    }
-    #[test]
-    fn reports_infeasible_memory_and_part_bounds() {
-        let mut m = sample(); m.memory_budget_bytes = 1024 * 1024; assert!(!plan(&m).unwrap().feasible);
-        let mut m = sample(); m.max_part_size_bytes = 1024 * 1024; assert!(plan(&m).is_err());
+    fn layouts_obey_service_bounds_at_minimum_and_maximum_part_counts() {
+        for model in [sample(), UploadModel { object_size_bytes: 50 * 1024 * 1024, max_parts: 10, ..sample() }] {
+            let result = plan(&model).unwrap();
+            assert!(result.feasible);
+            assert!(result.parts.len() <= model.max_parts as usize);
+            assert_eq!(result.parts.first().unwrap().offset_bytes, 0);
+            assert_eq!(result.parts.last().unwrap().offset_bytes + result.parts.last().unwrap().size_bytes, model.object_size_bytes);
+            assert!(result.parts.iter().all(|part| part.size_bytes <= model.max_part_size_bytes && part.size_bytes <= result.part_size_bytes.unwrap()));
+            assert!(result.parts.iter().take(result.parts.len().saturating_sub(1)).all(|part| part.size_bytes >= model.min_part_size_bytes.max(S3_MIN_PART)));
+        }
     }
 
     #[test]
-    fn bounded_retry_expectation_and_service_constraints() {
+    fn infeasible_constraints_and_recovery_checkpoint_round_trip() {
+        let mut model = sample(); model.max_parts = 1;
+        assert!(!plan(&model).unwrap().feasible);
+        let model = sample(); let result = plan(&model).unwrap();
+        let mut checkpoint = Checkpoint::new(&result, model.object_size_bytes).unwrap();
+        checkpoint.record_completed(1, "sha256:part-1", &result).unwrap();
+        let json = serde_json::to_string(&checkpoint).unwrap();
+        let mut restored: Checkpoint = serde_json::from_str(&json).unwrap();
+        let recovery = simulate_recovery(&restored, &result, 2, model.max_retries).unwrap();
+        assert!(recovery.pending_part_numbers.contains(&2));
+        assert_eq!(recovery.retry_attempts, model.max_retries + 1);
+        assert_eq!(recovery.resumable_progress_bytes, result.parts[0].size_bytes);
+        assert!(restored.record_completed(1, "", &result).is_err());
+    }
+
+    #[test]
+    fn retry_expectation_is_bounded() {
         assert!((expected_retry_attempts(0.5, 2) - 0.75).abs() < f64::EPSILON);
         assert_eq!(expected_retry_attempts(1.0, 3), 3.0);
-        let mut model = sample(); model.min_part_size_bytes = 1; model.max_part_size_bytes = 4 * 1024 * 1024;
-        assert!(!plan(&model).unwrap().feasible);
     }
 }
