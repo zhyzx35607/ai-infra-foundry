@@ -1,0 +1,1 @@
+{"schema_version":1,"environment":{"python_version":"3.11"},"roots":[{"name":"demo","specifier":">=1"}],"packages":[{"name":"demo","releases":[{"version":"1.0"},{"version":"2.0"}]}]}

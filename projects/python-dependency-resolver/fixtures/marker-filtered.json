@@ -1,0 +1,1 @@
+{"schema_version":1,"environment":{"python_version":"3.11"},"roots":[{"name":"alpha"}],"packages":[{"name":"alpha","releases":[{"version":"1","dependencies":[{"name":"absent","marker":"python_version == '3.9'"}]}]}]}

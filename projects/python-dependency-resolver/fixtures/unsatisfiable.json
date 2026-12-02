@@ -1,0 +1,1 @@
+{"schema_version":1,"environment":{},"roots":[{"name":"alpha","specifier":">=3"}],"packages":[{"name":"alpha","releases":[{"version":"1"},{"version":"2"}]}]}
