@@ -61,6 +61,8 @@ struct Report {
     dropped_full: usize,
     blocked_retries: usize,
     peak_occupancy: usize,
+    average_sampled_occupancy: f64,
+    occupancy_samples: usize,
     latency_histogram: Vec<HistogramBucket>,
     producer_fairness: Vec<ProducerReport>,
 }
@@ -76,6 +78,7 @@ struct ProducerReport {
     accepted: usize,
     dropped_full: usize,
     blocked_retries: usize,
+    acceptance_ratio: f64,
 }
 
 struct ProducerCounts {
@@ -154,6 +157,8 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
     let running = Arc::new(AtomicBool::new(true));
     let start_gate = Arc::new(Barrier::new(config.producers + 2));
     let peak = Arc::new(AtomicUsize::new(0));
+    let occupancy_total = Arc::new(AtomicUsize::new(0));
+    let occupancy_samples = Arc::new(AtomicUsize::new(0));
     let latency = Arc::new(Mutex::new([0usize; 16]));
     let counts = (0..config.producers)
         .map(|_| {
@@ -176,6 +181,8 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         let running = Arc::clone(&running);
         let gate = Arc::clone(&start_gate);
         let peak = Arc::clone(&peak);
+        let occupancy_total = Arc::clone(&occupancy_total);
+        let occupancy_samples = Arc::clone(&occupancy_samples);
         let latency = Arc::clone(&latency);
         let pause = Duration::from_micros(config.consumer_pause_us);
         thread::spawn(move || {
@@ -198,6 +205,9 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
                     thread::yield_now();
                 }
                 peak.fetch_max(queue.len(), Ordering::Relaxed);
+                let occupancy = queue.len();
+                occupancy_total.fetch_add(occupancy, Ordering::Relaxed);
+                occupancy_samples.fetch_add(1, Ordering::Relaxed);
             }
             consumed
         })
@@ -213,6 +223,8 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         let burst_size = config.burst_size;
         let block_on_full = config.block_on_full;
         let peak = Arc::clone(&peak);
+        let occupancy_total = Arc::clone(&occupancy_total);
+        let occupancy_samples = Arc::clone(&occupancy_samples);
         let worker = thread::spawn(move || {
             let mut rng = SeededWorkload::new(seed);
             gate.wait();
@@ -230,6 +242,9 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
                         Ok(()) => {
                             counts.accepted.fetch_add(1, Ordering::Relaxed);
                             peak.fetch_max(queue.len(), Ordering::Relaxed);
+                            let occupancy = queue.len();
+                            occupancy_total.fetch_add(occupancy, Ordering::Relaxed);
+                            occupancy_samples.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                         Err(mpsc_contention_lab::PushError::Full(value)) if block_on_full => {
@@ -263,6 +278,11 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
             accepted: count.accepted.load(Ordering::Relaxed),
             dropped_full: count.dropped.load(Ordering::Relaxed),
             blocked_retries: count.retries.load(Ordering::Relaxed),
+            acceptance_ratio: if requested[producer_id] == 0 {
+                0.0
+            } else {
+                count.accepted.load(Ordering::Relaxed) as f64 / requested[producer_id] as f64
+            },
         })
         .collect::<Vec<_>>();
     let accepted = producer_fairness.iter().map(|entry| entry.accepted).sum();
@@ -306,6 +326,12 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         return Err("accounting invariant failed".into());
     }
     let peak_occupancy = peak.load(Ordering::Relaxed);
+    let occupancy_samples = occupancy_samples.load(Ordering::Relaxed);
+    let average_sampled_occupancy = if occupancy_samples == 0 {
+        0.0
+    } else {
+        occupancy_total.load(Ordering::Relaxed) as f64 / occupancy_samples as f64
+    };
     if peak_occupancy > config.capacity {
         return Err("capacity invariant failed".into());
     }
@@ -332,6 +358,8 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         dropped_full,
         blocked_retries,
         peak_occupancy,
+        average_sampled_occupancy,
+        occupancy_samples,
         latency_histogram,
         producer_fairness,
     })
@@ -375,9 +403,9 @@ impl Report {
             .collect::<Vec<_>>()
             .join(",");
         let producers = self.producer_fairness.iter().map(|producer| {
-            format!("{{\"producer_id\":{},\"requested\":{},\"accepted\":{},\"dropped_full\":{},\"blocked_retries\":{}}}", producer.producer_id, producer.requested, producer.accepted, producer.dropped_full, producer.blocked_retries)
+            format!("{{\"producer_id\":{},\"requested\":{},\"accepted\":{},\"acceptance_ratio\":{},\"dropped_full\":{},\"blocked_retries\":{}}}", producer.producer_id, producer.requested, producer.accepted, producer.acceptance_ratio, producer.dropped_full, producer.blocked_retries)
         }).collect::<Vec<_>>().join(",");
-        format!("{{\"schema_version\":{},\"strategy\":\"{}\",\"seed\":{},\"capacity\":{},\"producers\":{},\"operations_requested\":{},\"payload_size_bytes\":{},\"pattern\":\"{}\",\"burst_size\":{},\"consumer_pause_us\":{},\"backpressure\":\"{}\",\"elapsed_ns\":{},\"throughput_ops_per_second\":{},\"accepted\":{},\"consumed\":{},\"dropped_full\":{},\"blocked_retries\":{},\"peak_occupancy\":{},\"latency_histogram\":[{}],\"producer_fairness\":[{}]}}", self.schema_version, self.strategy, self.seed, self.capacity, self.producers, self.operations_requested, self.payload_size_bytes, self.pattern, self.burst_size, self.consumer_pause_us, self.backpressure, self.elapsed_ns, self.throughput_ops_per_second, self.accepted, self.consumed, self.dropped_full, self.blocked_retries, self.peak_occupancy, histogram, producers)
+        format!("{{\"schema_version\":{},\"strategy\":\"{}\",\"seed\":{},\"capacity\":{},\"producers\":{},\"operations_requested\":{},\"payload_size_bytes\":{},\"pattern\":\"{}\",\"burst_size\":{},\"consumer_pause_us\":{},\"backpressure\":\"{}\",\"elapsed_ns\":{},\"throughput_ops_per_second\":{},\"accepted\":{},\"consumed\":{},\"dropped_full\":{},\"blocked_retries\":{},\"peak_occupancy\":{},\"average_sampled_occupancy\":{},\"occupancy_samples\":{},\"latency_histogram\":[{}],\"producer_fairness\":[{}]}}", self.schema_version, self.strategy, self.seed, self.capacity, self.producers, self.operations_requested, self.payload_size_bytes, self.pattern, self.burst_size, self.consumer_pause_us, self.backpressure, self.elapsed_ns, self.throughput_ops_per_second, self.accepted, self.consumed, self.dropped_full, self.blocked_retries, self.peak_occupancy, self.average_sampled_occupancy, self.occupancy_samples, histogram, producers)
     }
 }
 
@@ -388,5 +416,36 @@ fn main() {
             eprintln!("{error}\nusage: mpsc-contention-lab [--capacity N --producers N --ops N --payload-size N --pattern steady|burst --burst-size N --consumer-pause-us N --backpressure drop|block --strategy mutex|spin --seed N]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_exposes_occupancy_and_zero_work_producer_fairness() {
+        let report = run(Config {
+            capacity: 2,
+            producers: 2,
+            operations: 1,
+            payload_size: 0,
+            burst_size: 1,
+            consumer_pause_us: 0,
+            seed: 7,
+            pattern: Pattern::Steady,
+            strategy: Strategy::Mutex,
+            block_on_full: false,
+        })
+        .unwrap();
+
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.producer_fairness[1].acceptance_ratio, 0.0);
+        assert!(report.occupancy_samples > 0);
+        let json = report.to_json();
+        assert!(json.contains("\"average_sampled_occupancy\":"));
+        assert!(json.contains("\"acceptance_ratio\":"));
+        assert!(json.contains("\"dropped_full\":"));
+        assert!(json.contains("\"blocked_retries\":"));
     }
 }
