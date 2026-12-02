@@ -1,0 +1,32 @@
+{
+  "images": [
+    {
+      "name": "broken",
+      "manifest": {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+          "mediaType": "application/vnd.oci.image.config.v1+json",
+          "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "size": 1
+        },
+        "layers": [
+          {
+            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+            "digest": "sha256:xyz",
+            "size": 42
+          }
+        ]
+      }
+    }
+  ],
+  "cache": {
+    "digests": []
+  },
+  "planner": {
+    "concurrency": 1,
+    "bandwidth_bytes_per_sec": 1000,
+    "max_retries": 0,
+    "progress_bytes": {}
+  }
+}
