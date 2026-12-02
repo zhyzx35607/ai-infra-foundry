@@ -1,7 +1,27 @@
-use std::io::{self, BufRead, BufReader};
-use vector_clock_analyzer::{Analyzer, AnalyzerConfig, Event};
+use serde::Deserialize;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
+use vector_clock_analyzer::{analyze, Event, VectorClock, DEFAULT_MAX_NODES};
 
-const MAX_LINE_BYTES: usize = 1024 * 1024;
+#[derive(Serialize)]
+struct Output<'a> {
+    analysis: &'a vector_clock_analyzer::Analysis,
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    events: usize,
+    nodes: usize,
+    bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct InputEvent {
+    id: String,
+    node: String,
+    clock: BTreeMap<String, u64>,
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -10,94 +30,86 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut config = AnalyzerConfig::default();
-    let mut input_path = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(argument) = args.next() {
-        match argument.as_str() {
-            "--max-events" => config.max_events = parse_limit(&mut args, &argument)?,
-            "--max-members" => config.max_members = parse_limit(&mut args, &argument)?,
-            "--max-pairs" => config.max_pairs = parse_limit(&mut args, &argument)?,
-            "-h" | "--help" => {
-                println!("Usage: vector-clock-analyzer [--max-events N] [--max-members N] [--max-pairs N] [FILE]\nReads event JSONL from FILE or stdin. Each line contains id and clock with epoch, sorted members, and counters. Maximum line size is 1 MiB.");
-                return Ok(());
-            }
-            value if value.starts_with('-') => return Err(format!("unknown option {value}")),
-            value if input_path.is_none() => input_path = Some(value.to_owned()),
-            value => return Err(format!("unexpected argument {value}")),
-        }
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let limits = parse_limits()?;
+    let mut input = Vec::new();
+    io::stdin()
+        .take(limits.bytes.saturating_add(1) as u64)
+        .read_to_end(&mut input)?;
+    if input.len() > limits.bytes {
+        return Err(format!("input exceeds byte limit {}", limits.bytes).into());
     }
 
-    let reader: Box<dyn BufRead> = if let Some(path) = input_path {
-        Box::new(BufReader::new(
-            std::fs::File::open(path).map_err(|error| error.to_string())?,
-        ))
-    } else {
-        Box::new(BufReader::new(io::stdin()))
-    };
-    let events = read_events(reader)?;
-    let report = Analyzer::new(config)
-        .analyze(&events)
-        .map_err(|error| error.to_string())?;
-    serde_json::to_writer(io::stdout().lock(), &report).map_err(|error| error.to_string())?;
-    println!();
+    let text = std::str::from_utf8(&input)?;
+    let mut events = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut nodes = BTreeSet::new();
+    for (line_number, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if events.len() >= limits.events {
+            return Err(format!("event limit {} exceeded", limits.events).into());
+        }
+        let input_event: InputEvent = serde_json::from_str(line)
+            .map_err(|error| format!("line {}: {error}", line_number + 1))?;
+        if input_event.id.is_empty() {
+            return Err(format!("line {}: event id must not be empty", line_number + 1).into());
+        }
+        if input_event.node.is_empty() || input_event.node.chars().any(char::is_control) {
+            return Err(format!("line {}: invalid event node", line_number + 1).into());
+        }
+        if !ids.insert(input_event.id.clone()) {
+            return Err(format!(
+                "line {}: duplicate event id {:?}",
+                line_number + 1,
+                input_event.id
+            )
+            .into());
+        }
+        nodes.insert(input_event.node.clone());
+        nodes.extend(input_event.clock.keys().cloned());
+        if nodes.len() > limits.nodes {
+            return Err(format!("node limit {} exceeded", limits.nodes).into());
+        }
+        let clock = VectorClock::new(input_event.clock, limits.nodes)
+            .map_err(|error| format!("line {}: {error}", line_number + 1))?;
+        events.push(Event {
+            id: input_event.id,
+            node: input_event.node,
+            clock,
+        });
+    }
+
+    let result = analyze(&events);
+    let output = Output { analysis: &result };
+    println!("{}", serde_json::to_string(&output)?);
     Ok(())
 }
 
-fn read_events(mut reader: Box<dyn BufRead>) -> Result<Vec<Event>, String> {
-    let mut events = Vec::new();
-    let mut line = Vec::new();
-    let mut line_number = 0;
-    loop {
-        line.clear();
-        let mut ended_by_newline = false;
-        let mut reached_eof = false;
-        loop {
-            let available = reader.fill_buf().map_err(|error| error.to_string())?;
-            if available.is_empty() {
-                reached_eof = true;
-                break;
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let bytes_to_copy = newline.unwrap_or(available.len());
-            if line.len() + bytes_to_copy > MAX_LINE_BYTES {
-                return Err(format!(
-                    "JSONL line {} exceeds {MAX_LINE_BYTES} bytes",
-                    line_number + 1
-                ));
-            }
-            line.extend_from_slice(&available[..bytes_to_copy]);
-            let consumed = bytes_to_copy + usize::from(newline.is_some());
-            reader.consume(consumed);
-            if newline.is_some() {
-                ended_by_newline = true;
-                break;
-            }
+fn parse_limits() -> Result<Limits, Box<dyn std::error::Error>> {
+    let mut limits = Limits {
+        events: 100_000,
+        nodes: DEFAULT_MAX_NODES,
+        bytes: 64 * 1024 * 1024,
+    };
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        let raw = arguments
+            .next()
+            .ok_or_else(|| format!("missing value for {argument}"))?;
+        let value: usize = raw
+            .parse()
+            .map_err(|_| format!("invalid value for {argument}: {raw}"))?;
+        if value == 0 {
+            return Err(format!("{argument} must be greater than zero").into());
         }
-        if reached_eof && line.is_empty() {
-            break;
-        }
-        line_number += 1;
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let event = serde_json::from_slice(&line)
-            .map_err(|error| format!("invalid JSONL event on line {line_number}: {error}"))?;
-        events.push(event);
-        if reached_eof && !ended_by_newline {
-            break;
+        match argument.as_str() {
+            "--max-events" => limits.events = value,
+            "--max-nodes" => limits.nodes = value,
+            "--max-bytes" => limits.bytes = value,
+            _ => return Err(format!("unknown argument {argument:?}").into()),
         }
     }
-    Ok(events)
-}
-
-fn parse_limit(args: &mut impl Iterator<Item = String>, option: &str) -> Result<usize, String> {
-    args.next()
-        .ok_or_else(|| format!("{option} requires a value"))?
-        .parse()
-        .map_err(|_| format!("invalid value for {option}"))
+    Ok(limits)
 }

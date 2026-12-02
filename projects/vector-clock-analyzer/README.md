@@ -1,15 +1,18 @@
 # Vector clock analyzer
 
-The library stores a vector clock as a membership epoch, sorted member IDs, and counters aligned to those IDs. `increment` checks member existence and counter overflow. `reconfigure` requires a strictly newer epoch, carries counters for retained members, initializes new members to zero, and discards retired members. Clocks from different epochs or with different member sets compare as `incomparable`.
+The library represents a clock as a sparse map from node identifiers to positive counters. Zero components are omitted, keys serialize in sorted order, node identifiers must be nonempty and contain no control characters, and deserialized clocks are limited to 256 nodes. `increment` and `merge` accept a caller-selected node limit and report overflow or limit violations.
 
-The JSONL CLI accepts one event per line. Each event has a unique nonempty `id` and a `clock` object. Counters must align with the sorted `members` array.
+`relation` returns `before`, `after`, `equal`, or `concurrent` using component-wise partial order. `analyze` reports causal predecessors for each event and a stable conflict group for each concurrent event pair. Pairwise groups ensure every reported group contains only mutually concurrent events.
+
+The CLI reads JSONL events from standard input. Each line has a unique `id`, a `node`, and a sparse `clock` object.
 
 ```json
-{"id":"write-a","clock":{"epoch":1,"members":["node-a","node-b"],"counters":[2,0]}}
+{"id":"write-a","node":"node-a","clock":{"node-a":1}}
+{"id":"write-b","node":"node-b","clock":{"node-b":1}}
 ```
 
-Run with stdin or provide a file path. `--max-events`, `--max-members`, and `--max-pairs` bound analysis. The report includes every pair classification and `minimal_concurrent_pairs`, the deterministic list of event pairs classified as concurrent.
+It emits one canonical JSON line containing the full analysis. Limits default to 100,000 events, 256 nodes, and 64 MiB of input. Configure them with `--max-events`, `--max-nodes`, and `--max-bytes`.
 
-```text
-cargo run --manifest-path projects/vector-clock-analyzer/Cargo.toml -- trace.jsonl
+```sh
+cargo run --manifest-path projects/vector-clock-analyzer/Cargo.toml -- --max-events 5000 < trace.jsonl
 ```

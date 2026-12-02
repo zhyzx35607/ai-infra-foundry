@@ -1,0 +1,4 @@
+{"id":"before","node":"n1","clock":{"n1":1}}
+{"id":"concurrent","node":"n2","clock":{"n2":1}}
+{"id":"after","node":"n1","clock":{"n1":2}}
+{"id":"equal","node":"n3","clock":{"n1":1}}

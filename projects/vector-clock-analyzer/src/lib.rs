@@ -2,39 +2,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VectorClock {
-    epoch: u64,
-    members: Vec<String>,
-    counters: Vec<u64>,
-}
+pub const DEFAULT_MAX_NODES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Relation {
-    Before,
-    After,
-    Concurrent,
-    Incomparable,
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct VectorClock(BTreeMap<String, u64>);
+
+impl<'de> Deserialize<'de> for VectorClock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let components = BTreeMap::<String, u64>::deserialize(deserializer)?;
+        Self::new(components, DEFAULT_MAX_NODES).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClockError {
-    InvalidMembers,
-    DimensionMismatch,
-    UnknownMember(String),
-    CounterOverflow(String),
-    EpochMustAdvance,
+    EmptyNode,
+    InvalidNode(String),
+    TooManyNodes { limit: usize },
+    CounterOverflow,
 }
 
 impl fmt::Display for ClockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidMembers => write!(f, "members must be nonempty, unique, and sorted"),
-            Self::DimensionMismatch => write!(f, "member and counter dimensions differ"),
-            Self::UnknownMember(member) => write!(f, "unknown member {member}"),
-            Self::CounterOverflow(member) => write!(f, "counter overflow for member {member}"),
-            Self::EpochMustAdvance => write!(f, "membership epoch must advance"),
+            Self::EmptyNode => write!(f, "node identifier must not be empty"),
+            Self::InvalidNode(node) => write!(f, "invalid node identifier {node:?}"),
+            Self::TooManyNodes { limit } => write!(f, "clock exceeds node limit {limit}"),
+            Self::CounterOverflow => write!(f, "vector clock counter overflow"),
         }
     }
 }
@@ -42,334 +40,247 @@ impl fmt::Display for ClockError {
 impl std::error::Error for ClockError {}
 
 impl VectorClock {
-    pub fn new(epoch: u64, members: Vec<String>, counters: Vec<u64>) -> Result<Self, ClockError> {
-        let clock = Self {
-            epoch,
-            members,
-            counters,
-        };
-        clock.validate()?;
-        Ok(clock)
-    }
-
-    pub fn zero(epoch: u64, mut members: Vec<String>) -> Result<Self, ClockError> {
-        members.sort();
-        let counters = vec![0; members.len()];
-        Self::new(epoch, members, counters)
-    }
-
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    pub fn members(&self) -> &[String] {
-        &self.members
-    }
-    pub fn counters(&self) -> &[u64] {
-        &self.counters
-    }
-
-    pub fn validate(&self) -> Result<(), ClockError> {
-        if self.members.len() != self.counters.len() {
-            return Err(ClockError::DimensionMismatch);
+    pub fn new(
+        components: impl IntoIterator<Item = (String, u64)>,
+        max_nodes: usize,
+    ) -> Result<Self, ClockError> {
+        let mut values = BTreeMap::new();
+        for (node, value) in components {
+            validate_node(&node)?;
+            if value > 0 {
+                values.insert(node, value);
+            }
         }
-        if self.members.iter().any(String::is_empty)
-            || self.members.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err(ClockError::InvalidMembers);
+        if values.len() > max_nodes {
+            return Err(ClockError::TooManyNodes { limit: max_nodes });
         }
-        Ok(())
+        Ok(Self(values))
     }
 
-    pub fn increment(&mut self, member: &str) -> Result<(), ClockError> {
-        self.validate()?;
-        let index = self
-            .members
-            .binary_search_by(|candidate| candidate.as_str().cmp(member))
-            .map_err(|_| ClockError::UnknownMember(member.to_owned()))?;
-        self.counters[index] = self.counters[index]
+    pub fn get(&self, node: &str) -> u64 {
+        self.0.get(node).copied().unwrap_or(0)
+    }
+    pub fn components(&self) -> &BTreeMap<String, u64> {
+        &self.0
+    }
+
+    pub fn increment(&mut self, node: &str, max_nodes: usize) -> Result<(), ClockError> {
+        validate_node(node)?;
+        if !self.0.contains_key(node) && self.0.len() >= max_nodes {
+            return Err(ClockError::TooManyNodes { limit: max_nodes });
+        }
+        let next = self
+            .get(node)
             .checked_add(1)
-            .ok_or_else(|| ClockError::CounterOverflow(member.to_owned()))?;
+            .ok_or(ClockError::CounterOverflow)?;
+        self.0.insert(node.to_owned(), next);
         Ok(())
     }
 
-    pub fn compare(&self, other: &Self) -> Result<Relation, ClockError> {
-        self.validate()?;
-        other.validate()?;
-        if self.epoch != other.epoch || self.members != other.members {
-            return Ok(Relation::Incomparable);
+    pub fn merge(&self, other: &Self, max_nodes: usize) -> Result<Self, ClockError> {
+        let nodes: BTreeSet<_> = self.0.keys().chain(other.0.keys()).cloned().collect();
+        if nodes.len() > max_nodes {
+            return Err(ClockError::TooManyNodes { limit: max_nodes });
         }
-        let less = self
-            .counters
-            .iter()
-            .zip(&other.counters)
-            .any(|(a, b)| a < b);
-        let greater = self
-            .counters
-            .iter()
-            .zip(&other.counters)
-            .any(|(a, b)| a > b);
-        Ok(match (less, greater) {
+        Ok(Self(
+            nodes
+                .into_iter()
+                .filter_map(|node| {
+                    let value = self.get(&node).max(other.get(&node));
+                    (value > 0).then_some((node, value))
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn relation(&self, other: &Self) -> Relation {
+        let nodes: BTreeSet<_> = self.0.keys().chain(other.0.keys()).collect();
+        let less = nodes.iter().any(|node| self.get(node) < other.get(node));
+        let greater = nodes.iter().any(|node| self.get(node) > other.get(node));
+        match (less, greater) {
+            (false, false) => Relation::Equal,
             (true, false) => Relation::Before,
             (false, true) => Relation::After,
             (true, true) => Relation::Concurrent,
-            (false, false) => Relation::Incomparable,
-        })
-    }
-
-    pub fn reconfigure(
-        &self,
-        new_epoch: u64,
-        mut new_members: Vec<String>,
-    ) -> Result<Self, ClockError> {
-        self.validate()?;
-        if new_epoch <= self.epoch {
-            return Err(ClockError::EpochMustAdvance);
         }
-        new_members.sort();
-        if new_members.iter().any(String::is_empty)
-            || new_members.windows(2).any(|pair| pair[0] == pair[1])
-        {
-            return Err(ClockError::InvalidMembers);
-        }
-        let previous: BTreeMap<_, _> = self
-            .members
-            .iter()
-            .cloned()
-            .zip(self.counters.iter().copied())
-            .collect();
-        let counters = new_members
-            .iter()
-            .map(|member| previous.get(member).copied().unwrap_or(0))
-            .collect();
-        Self::new(new_epoch, new_members, counters)
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+fn validate_node(node: &str) -> Result<(), ClockError> {
+    if node.is_empty() {
+        return Err(ClockError::EmptyNode);
+    }
+    if node.chars().any(char::is_control) {
+        return Err(ClockError::InvalidNode(node.to_owned()));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    Before,
+    After,
+    Equal,
+    Concurrent,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Event {
     pub id: String,
+    pub node: String,
     pub clock: VectorClock,
 }
 
-#[derive(Clone, Debug)]
-pub struct AnalyzerConfig {
-    pub max_events: usize,
-    pub max_members: usize,
-    pub max_pairs: usize,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EventAnalysis {
+    pub id: String,
+    pub causal_predecessors: Vec<String>,
+    pub concurrent: Vec<String>,
 }
 
-impl Default for AnalyzerConfig {
-    fn default() -> Self {
-        Self {
-            max_events: 10_000,
-            max_members: 128,
-            max_pairs: 1_000_000,
-        }
-    }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ConflictGroup {
+    pub id: String,
+    pub events: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EventPair {
-    pub left: String,
-    pub right: String,
-    pub relation: Relation,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Analysis {
+    pub events: Vec<EventAnalysis>,
+    pub conflicts: Vec<ConflictGroup>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Report {
-    pub classifications: Vec<EventPair>,
-    pub minimal_concurrent_pairs: Vec<EventPair>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AnalysisError {
-    TooManyEvents { limit: usize },
-    TooManyPairs { limit: usize },
-    TooManyMembers { event: String, limit: usize },
-    EmptyEventId,
-    DuplicateEventId(String),
-    InvalidClock { event: String, source: ClockError },
-    ConflictingEpochDefinition { epoch: u64 },
-}
-
-impl fmt::Display for AnalysisError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyEvents { limit } => write!(f, "event count exceeds limit {limit}"),
-            Self::TooManyPairs { limit } => write!(f, "pair count exceeds limit {limit}"),
-            Self::TooManyMembers { event, limit } => {
-                write!(f, "event {event} exceeds member limit {limit}")
+pub fn analyze(events: &[Event]) -> Analysis {
+    let mut rows = Vec::with_capacity(events.len());
+    let mut edges = BTreeSet::new();
+    for (index, event) in events.iter().enumerate() {
+        let mut predecessors = Vec::new();
+        let mut concurrent = Vec::new();
+        for (other_index, other) in events.iter().enumerate() {
+            if other_index == index {
+                continue;
             }
-            Self::EmptyEventId => write!(f, "event ID must not be empty"),
-            Self::DuplicateEventId(id) => write!(f, "duplicate event ID {id}"),
-            Self::InvalidClock { event, source } => {
-                write!(f, "event {event} has invalid clock: {source}")
-            }
-            Self::ConflictingEpochDefinition { epoch } => {
-                write!(f, "epoch {epoch} has conflicting member definitions")
-            }
-        }
-    }
-}
-
-impl std::error::Error for AnalysisError {}
-
-pub struct Analyzer {
-    config: AnalyzerConfig,
-}
-
-impl Analyzer {
-    pub fn new(config: AnalyzerConfig) -> Self {
-        Self { config }
-    }
-
-    pub fn analyze(&self, events: &[Event]) -> Result<Report, AnalysisError> {
-        if events.len() > self.config.max_events {
-            return Err(AnalysisError::TooManyEvents {
-                limit: self.config.max_events,
-            });
-        }
-        let pair_count = events.len().saturating_mul(events.len().saturating_sub(1)) / 2;
-        if pair_count > self.config.max_pairs {
-            return Err(AnalysisError::TooManyPairs {
-                limit: self.config.max_pairs,
-            });
-        }
-        let mut ids = BTreeSet::new();
-        let mut epochs = BTreeMap::new();
-        for event in events {
-            if event.id.is_empty() {
-                return Err(AnalysisError::EmptyEventId);
-            }
-            if !ids.insert(event.id.as_str()) {
-                return Err(AnalysisError::DuplicateEventId(event.id.clone()));
-            }
-            event
-                .clock
-                .validate()
-                .map_err(|source| AnalysisError::InvalidClock {
-                    event: event.id.clone(),
-                    source,
-                })?;
-            if event.clock.members.len() > self.config.max_members {
-                return Err(AnalysisError::TooManyMembers {
-                    event: event.id.clone(),
-                    limit: self.config.max_members,
-                });
-            }
-            if let Some(previous) = epochs.insert(event.clock.epoch, &event.clock.members) {
-                if previous != &event.clock.members {
-                    return Err(AnalysisError::ConflictingEpochDefinition {
-                        epoch: event.clock.epoch,
-                    });
+            match other.clock.relation(&event.clock) {
+                Relation::Before => {
+                    predecessors.push(other.id.clone());
                 }
+                Relation::Concurrent => {
+                    concurrent.push(other.id.clone());
+                    edges.insert(ordered_pair(&other.id, &event.id));
+                }
+                Relation::After | Relation::Equal => {}
             }
         }
-        let mut ordered: Vec<_> = events.iter().collect();
-        ordered.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut classifications = Vec::with_capacity(pair_count);
-        for left_index in 0..ordered.len() {
-            for right_index in left_index + 1..ordered.len() {
-                let left = ordered[left_index];
-                let right = ordered[right_index];
-                let relation = left.clock.compare(&right.clock).map_err(|source| {
-                    AnalysisError::InvalidClock {
-                        event: left.id.clone(),
-                        source,
-                    }
-                })?;
-                classifications.push(EventPair {
-                    left: left.id.clone(),
-                    right: right.id.clone(),
-                    relation,
-                });
-            }
-        }
-        let minimal_concurrent_pairs = classifications
-            .iter()
-            .filter(|pair| pair.relation == Relation::Concurrent)
-            .cloned()
-            .collect();
-        Ok(Report {
-            classifications,
-            minimal_concurrent_pairs,
-        })
+        predecessors.sort();
+        concurrent.sort();
+        rows.push(EventAnalysis {
+            id: event.id.clone(),
+            causal_predecessors: predecessors,
+            concurrent,
+        });
     }
+    let conflicts = edges
+        .into_iter()
+        .map(|(left, right)| {
+            let events = vec![left, right];
+            let id = stable_group_id(&events);
+            ConflictGroup { id, events }
+        })
+        .collect();
+    Analysis {
+        events: rows,
+        conflicts,
+    }
+}
+
+fn ordered_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_owned(), b.to_owned())
+    } else {
+        (b.to_owned(), a.to_owned())
+    }
+}
+
+fn stable_group_id(events: &[String]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for event in events {
+        for byte in event
+            .as_bytes()
+            .iter()
+            .copied()
+            .chain(std::iter::once(0xff))
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("conflict-{hash:016x}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn clock(epoch: u64, members: &[&str], values: &[u64]) -> VectorClock {
+    fn clock(values: &[(&str, u64)]) -> VectorClock {
         VectorClock::new(
-            epoch,
-            members.iter().map(|member| (*member).to_owned()).collect(),
-            values.to_vec(),
+            values
+                .iter()
+                .map(|(node, value)| ((*node).to_owned(), *value)),
+            8,
         )
         .unwrap()
     }
 
     #[test]
-    fn compares_causality_concurrency_and_epoch_boundaries() {
-        let base = clock(1, &["a", "b"], &[1, 0]);
+    fn clock_operations_preserve_sparse_canonical_components_and_order() {
+        let mut left = clock(&[("a", 1), ("zero", 0)]);
+        assert_eq!(serde_json::to_string(&left).unwrap(), r#"{"a":1}"#);
+        left.increment("a", 2).unwrap();
+        assert_eq!(left.relation(&clock(&[("a", 1)])), Relation::After);
         assert_eq!(
-            base.compare(&clock(1, &["a", "b"], &[2, 0])).unwrap(),
-            Relation::Before
+            clock(&[("a", 1)])
+                .merge(&clock(&[("b", 2)]), 2)
+                .unwrap()
+                .components()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
         );
         assert_eq!(
-            base.compare(&clock(1, &["a", "b"], &[0, 1])).unwrap(),
+            clock(&[("a", 1)]).relation(&clock(&[("b", 1)])),
             Relation::Concurrent
         );
-        assert_eq!(
-            base.compare(&clock(2, &["a", "b", "c"], &[1, 0, 0]))
-                .unwrap(),
-            Relation::Incomparable
-        );
+        let mut maximum = clock(&[("a", u64::MAX)]);
+        assert_eq!(maximum.increment("a", 1), Err(ClockError::CounterOverflow));
+        assert_eq!(maximum.get("a"), u64::MAX);
     }
 
     #[test]
-    fn updates_are_checked_and_reconfiguration_preserves_only_retained_dimensions() {
-        let mut initial = clock(3, &["a", "b"], &[u64::MAX, 4]);
-        assert_eq!(
-            initial.increment("a"),
-            Err(ClockError::CounterOverflow("a".to_owned()))
-        );
-        assert_eq!(initial.counters(), &[u64::MAX, 4]);
-        assert_eq!(
-            initial.increment("missing"),
-            Err(ClockError::UnknownMember("missing".to_owned()))
-        );
-        let next = initial
-            .reconfigure(4, vec!["b".into(), "c".into()])
-            .unwrap();
-        assert_eq!(next.counters(), &[4, 0]);
-    }
-
-    #[test]
-    fn report_is_stable_and_marks_incomparable_epoch_events() {
+    fn analysis_reports_predecessors_and_stable_concurrent_group() {
         let events = vec![
             Event {
-                id: "b".into(),
-                clock: clock(1, &["a", "b"], &[0, 1]),
+                id: "a".into(),
+                node: "n1".into(),
+                clock: clock(&[("n1", 1)]),
             },
             Event {
-                id: "a".into(),
-                clock: clock(1, &["a", "b"], &[1, 0]),
+                id: "b".into(),
+                node: "n2".into(),
+                clock: clock(&[("n2", 1)]),
             },
             Event {
                 id: "c".into(),
-                clock: clock(2, &["a", "b", "c"], &[1, 0, 0]),
+                node: "n1".into(),
+                clock: clock(&[("n1", 2), ("n2", 1)]),
             },
         ];
-        let analyzer = Analyzer::new(AnalyzerConfig::default());
-        let first = analyzer.analyze(&events).unwrap();
-        assert_eq!(first, analyzer.analyze(&events).unwrap());
-        assert_eq!(first.classifications[0].relation, Relation::Concurrent);
-        assert_eq!(first.minimal_concurrent_pairs.len(), 1);
-        assert!(first
-            .classifications
-            .iter()
-            .any(|pair| pair.relation == Relation::Incomparable));
+        let output = analyze(&events);
+        assert_eq!(output.events[2].causal_predecessors, vec!["a", "b"]);
+        assert_eq!(output.events[1].concurrent, vec!["a"]);
+        assert_eq!(output.conflicts.len(), 1);
+        assert_eq!(output.conflicts[0].events, vec!["a", "b"]);
+        assert_eq!(output, analyze(&events));
     }
 }
