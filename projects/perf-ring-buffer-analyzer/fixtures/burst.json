@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "time_unit": "ns",
+  "duration_ns": 1000000000,
+  "ring_capacity_samples": 3,
+  "producer_rates": [
+    {"start_ns": 0, "end_ns": 250000000, "samples_per_second": 20},
+    {"start_ns": 250000000, "end_ns": 1000000000, "samples_per_second": 0}
+  ],
+  "drain_interval_ns": 500000000,
+  "drain_rate_samples_per_second": 2,
+  "loss_records": [{"time_ns": 250000000, "samples": 2}]
+}
