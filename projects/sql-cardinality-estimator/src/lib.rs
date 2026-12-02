@@ -22,7 +22,7 @@ pub struct ColumnStats {
     #[serde(default)]
     pub histogram: Vec<Bucket>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
     pub upper: f64,
@@ -459,7 +459,7 @@ fn hist_equal(s: &ColumnStats, n: f64) -> f64 {
         .last()
         .map(|b| b.cumulative_fraction)
         .unwrap_or(0.0);
-    (upper - prev).max(0.0).min(1.0)
+    (upper - prev).clamp(0.0, 1.0)
 }
 fn hist_range(s: &ColumnStats, n: f64) -> f64 {
     s.histogram
@@ -532,7 +532,7 @@ mod tests {
         assert!(h.len() <= 10);
         assert_eq!(h, build_histogram(&uniform, 10).unwrap());
         assert!((h.last().unwrap().cumulative_fraction - 1.0).abs() < 1e-12);
-        let skew = vec![1.0; 90].into_iter().chain(10..20).map(|x| x as f64).collect::<Vec<_>>();
+        let skew = vec![1.0; 90].into_iter().chain((10..20).map(f64::from)).collect::<Vec<_>>();
         assert!(build_histogram(&skew, 5).unwrap().len() <= 5);
         assert!(build_histogram(&uniform, 0).is_err());
     }
