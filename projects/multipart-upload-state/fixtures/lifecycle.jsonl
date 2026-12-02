@@ -1,0 +1,6 @@
+{"id":"create-1","type":"create","upload_id":"upload-1","at":100,"expires_at":1000}
+{"id":"part-1","type":"part","upload_id":"upload-1","at":110,"part_number":1,"etag":"etag-1","checksum":"sha256:abc","idempotency_key":"part-key-1"}
+{"id":"part-1","type":"part","upload_id":"upload-1","at":110,"part_number":1,"etag":"etag-1","checksum":"sha256:abc","idempotency_key":"part-key-1"}
+{"id":"completion-start","type":"complete_start","upload_id":"upload-1","at":120,"idempotency_key":"completion-key"}
+{"id":"create-2","type":"create","upload_id":"upload-2","at":100,"expires_at":1000}
+{"id":"expire-2","type":"expire","upload_id":"upload-2","at":1000}
