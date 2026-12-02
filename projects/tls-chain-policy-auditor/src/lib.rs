@@ -311,7 +311,13 @@ pub fn audit(
                     .intermediate_certificates()
                     .map(|c| fingerprint(c.der().as_ref())),
             );
-            path.push("explicit-trust-anchor".into());
+            if let Some((anchor, _)) = anchors
+                .iter()
+                .zip(&trust)
+                .find(|(_, candidate)| std::ptr::eq(*candidate, verified.anchor()))
+            {
+                path.push(fingerprint(anchor.as_ref()));
+            }
             evidence.push(DecisionEvidence {
                 check: "path_and_server_policy".into(),
                 outcome: "passed".into(),

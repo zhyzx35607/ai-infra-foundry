@@ -26,6 +26,7 @@ fn verifies_policy_failures_and_explicit_trust() {
     .unwrap();
     assert!(good.valid, "{good:?}");
     assert_eq!(good.certificates.len(), 2);
+    assert_eq!(good.chain.last().unwrap(), &good.certificates[1]);
     let bad_host = audit(
         cert("leaf.crt"),
         vec![],
