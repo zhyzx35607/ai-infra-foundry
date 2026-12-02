@@ -1,0 +1,31 @@
+{
+  "policies": [
+    {
+      "name": "errors-and-slow-traces",
+      "policy": {
+        "kind": "any",
+        "policies": [
+          { "kind": "error" },
+          { "kind": "latency", "min_ms": 250 }
+        ]
+      }
+    },
+    {
+      "name": "checkout-errors",
+      "policy": {
+        "kind": "all",
+        "policies": [
+          { "kind": "error" },
+          { "kind": "attribute", "key": "route", "equals": "checkout" }
+        ]
+      }
+    },
+    {
+      "name": "stable-10-percent",
+      "policy": { "kind": "probabilistic", "rate": 0.1, "seed": 608 }
+    }
+  ],
+  "max_traces": 1000,
+  "max_buffer_bytes": 16777216,
+  "incomplete": "drop"
+}
