@@ -1,0 +1,6 @@
+{
+  "listener": { "open": true, "timeout_us": 0, "fail_closed": true },
+  "policy": { "rules": [], "default": { "kind": "allow" } },
+  "requests": [{ "id": 1, "pid": 100, "syscall": "openat", "args": [257, 0, 0] }],
+  "responses": {}
+}
