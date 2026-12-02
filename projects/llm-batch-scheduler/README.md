@@ -1,11 +1,15 @@
-# Deadline- and Token-Aware LLM Batch Scheduler
+# LLM Continuous-Batching Admission and Preemption Simulator
 
-A deterministic offline scheduler for inference requests. The library validates request and service-profile bounds, groups requests only when model and adapter match, and enforces aggregate prompt-plus-generation token and sequence limits. Service time is estimated from batch-maximum prompt and decode lengths, per-profile token rates, and launch overhead. Requests that cannot meet their deadline even alone receive an explicit rejection reason; batching is reduced when a combination would miss an admitted request's deadline.
+This crate simulates deterministic continuous-batching admission for LLM inference requests. Each request has an arrival time, deadline, prompt and output token counts, priority, model, and optional adapter. The service profile limits batch tokens, concurrent sequences, per-request tokens, and KV-cache tokens while defining prefill and decode rates.
 
-Policies are `earliest_deadline`, `priority` (larger numeric priority wins), and `best_fit` (largest token demand first). All ties resolve by stable request fields and ID. The seeded workload generator is dependency-free and emits integer metrics as stable JSON.
+The simulator preserves generated-token progress across preemption. FIFO, shortest-remaining-work, and deadline-aware policies select queued requests, with priority as a tie-breaker for deadline-aware scheduling. Admission waits for both a sequence slot and prompt KV capacity. Running requests retain their prompt and generated tokens in KV, and capacity is checked again as output grows. Metrics report completion, queue delay, deadline misses, preemptions, throughput, and token and KV utilization.
+
+The workload generator uses a fixed integer PRNG, so a seed produces byte-stable JSON metrics. Run the focused test suite and strict Clippy checks with:
 
 ```sh
-cargo test --manifest-path projects/llm-batch-scheduler/Cargo.toml
-cargo clippy --manifest-path projects/llm-batch-scheduler/Cargo.toml --all-targets -- -D warnings
-cargo run --quiet --manifest-path projects/llm-batch-scheduler/Cargo.toml -- benchmark --seed 7 --requests 1000 --policy earliest_deadline
+cargo test --manifest-path projects/llm-batch-scheduler/Cargo.toml --offline
+cargo clippy --manifest-path projects/llm-batch-scheduler/Cargo.toml --all-targets --offline -- -D warnings
+cargo run --quiet --manifest-path projects/llm-batch-scheduler/Cargo.toml -- benchmark --seed 7 --requests 1000 --policy deadline_aware
 ```
+
+The CLI accepts `fifo`, `shortest_remaining_work`, and `deadline_aware` policies. Results are emitted as one JSON object, including per-request completion and queue-delay details.
