@@ -64,3 +64,15 @@ fn no_cache_requires_validation_even_when_age_is_zero() {
     ));
     assert!(!r.fresh);
 }
+
+#[test]
+fn json_input_and_decision_round_trip() {
+    let input: Input = serde_json::from_str(
+        r#"{"context":"private","now":"Wed, 21 Oct 2015 07:28:00 GMT","request":{},"response":{"cache-control":"max-age=120","date":"Wed, 21 Oct 2015 07:27:00 GMT"}}"#,
+    )
+    .unwrap();
+
+    let output = serde_json::to_value(evaluate(input)).unwrap();
+    assert_eq!(output["decision"], "serve_from_cache");
+    assert_eq!(output["remaining_freshness_seconds"], 60);
+}
