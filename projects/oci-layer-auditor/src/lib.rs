@@ -416,6 +416,7 @@ fn normalize_path(raw: &str) -> Option<String> {
         Some(parts.join("/"))
     }
 }
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, max: u64) -> Result<T, String> {
     let data = read_limited(
         File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -463,6 +464,14 @@ fn blob_path(root: &Path, digest: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_paths_normalize_without_allowing_traversal() {
+        assert_eq!(normalize_path("./a//b/"), Some("a/b".into()));
+        assert_eq!(normalize_path("a/../b"), None);
+        assert_eq!(normalize_path("/absolute"), None);
+    }
+
     #[test]
     fn committed_fixture_is_repeatable_and_applies_whiteouts() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oci");
