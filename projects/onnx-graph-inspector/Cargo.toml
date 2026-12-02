@@ -1,0 +1,13 @@
+[package]
+name = "onnx-graph-inspector"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded structural inspector for ONNX protobuf models"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "onnx-graph-inspector"
+path = "src/main.rs"
