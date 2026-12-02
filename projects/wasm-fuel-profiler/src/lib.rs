@@ -54,7 +54,7 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Self:
 struct Aggregate { fuel: u64, instructions: u64, host_fuel: u64 }
 fn add(target: &mut u64, value: u64) -> Result<(), Error> { *target = target.checked_add(value).ok_or(Error::Overflow)?; Ok(()) }
 
-pub fn profile<R: BufRead>(reader: R, table: &CostTable, limits: &Limits) -> Result<Summary, Error> {
+pub fn profile<R: BufRead>(mut reader: R, table: &CostTable, limits: &Limits) -> Result<Summary, Error> {
     let mut result = Summary { schema_version: 1, cost_table_version: table.version.clone(), fuel_total: 0, instruction_fuel: 0, host_call_fuel: 0, records: 0, rejected_records: 0, functions: Vec::new(), host_calls: BTreeMap::new(), diagnostics: Vec::new() };
     let mut aggregates: BTreeMap<(String,String), Aggregate> = BTreeMap::new();
     let mut stack: Vec<(String,String)> = Vec::new();
@@ -62,7 +62,7 @@ pub fn profile<R: BufRead>(reader: R, table: &CostTable, limits: &Limits) -> Res
     let mut line_number = 0;
     loop {
         line.clear();
-        let mut limited = reader.take((limits.max_line_bytes as u64).saturating_add(1));
+        let mut limited = (&mut reader).take((limits.max_line_bytes as u64).saturating_add(1));
         let bytes = limited.read_until(b'\n', &mut line)?;
         if bytes == 0 { break; }
         line_number += 1;
