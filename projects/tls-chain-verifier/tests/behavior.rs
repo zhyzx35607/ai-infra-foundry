@@ -119,3 +119,28 @@ fn bundle_loader_enforces_encoded_size() {
     };
     assert!(load_bundle(&path, &limits).is_err());
 }
+
+#[test]
+fn cli_reports_valid_and_hostname_failure_from_fixtures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = |hostname: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_tls-chain-verifier"))
+            .args(["--leaf"])
+            .arg(root.join("fixtures/leaf.crt"))
+            .args(["--anchor"])
+            .arg(root.join("fixtures/root.crt"))
+            .args(["--hostname", hostname, "--at", "2030-01-01T00:00:00Z"])
+            .output()
+            .unwrap()
+    };
+    let valid = run("service.example");
+    assert!(valid.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+
+    let invalid = run("wrong.example");
+    assert_eq!(invalid.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(report["valid"], false);
+    assert_eq!(report["diagnostics"][0]["code"], "hostname");
+}
