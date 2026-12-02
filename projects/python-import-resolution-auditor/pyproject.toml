@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-import-resolution-auditor"
+version = "0.1.0"
+description = "Static Python import resolution and shadowing auditor"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+python-import-auditor = "python_import_auditor.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
