@@ -1,6 +1,7 @@
 program store-buffering
 init x 0
 init y 0
+forbidden t0.r0=0 t1.r1=0
 thread
 store x = 1 relaxed
 load r0 = y relaxed
