@@ -1,0 +1,1 @@
+{"type":"record","name":"Purchase","version":2,"fields":[{"name":"id","type":"string"},{"name":"amount","type":"long"},{"name":"currency","type":"string","default":"USD"},{"name":"note","type":["null","string"],"default":null}]}

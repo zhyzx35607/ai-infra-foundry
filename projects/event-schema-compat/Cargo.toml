@@ -1,0 +1,14 @@
+[package]
+name = "event-schema-compat"
+version = "0.1.0"
+edition = "2021"
+description = "Directional event schema evolution compatibility analyzer"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "event-schema-compat"
+path = "src/main.rs"

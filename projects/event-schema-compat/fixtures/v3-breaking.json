@@ -1,0 +1,1 @@
+{"type":"record","name":"Purchase","version":3,"fields":[{"name":"id","type":"long"},{"name":"amount","type":"long"}]}
