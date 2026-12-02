@@ -1,0 +1,9 @@
+program store-buffering
+init x 0
+init y 0
+thread
+store x = 1 relaxed
+load r0 = y relaxed
+thread
+store y = 1 relaxed
+load r1 = x relaxed

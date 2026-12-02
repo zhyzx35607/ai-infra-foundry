@@ -1,0 +1,9 @@
+program message-passing
+init data 0
+init flag 0
+thread
+store data = 1 relaxed
+store flag = 1 relaxed
+thread
+load rflag = flag relaxed
+load rdata = data relaxed
