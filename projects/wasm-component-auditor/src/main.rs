@@ -14,6 +14,8 @@ struct Args {
     max_depth: usize,
     #[arg(long, default_value_t = 4096)]
     max_name_bytes: usize,
+    #[arg(long, default_value_t = 4096)]
+    max_interfaces: usize,
 }
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -33,27 +35,42 @@ fn main() -> ExitCode {
         input_bytes: args.max_bytes,
         nesting_depth: args.max_depth,
         decoded_name_bytes: args.max_name_bytes,
-        ..Limits::default()
+        interfaces: args.max_interfaces,
     };
     let result = audit_path(&args.input, &limits, &policy);
     match result {
         Ok(inventory) => {
-            let failed = !inventory.policy_violations.is_empty();
+            let exit = finding_exit(&inventory.policy_violations);
             println!(
                 "{}",
                 serde_json::to_string(&inventory).expect("serializing inventory cannot fail")
             );
-            if failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(exit)
         }
         Err(error) => {
             let out = serde_json::json!({"error":{"code": error_code(&error), "message": error.to_string()}});
             println!("{}", out);
             ExitCode::from(2)
         }
+    }
+}
+fn finding_exit(findings: &[wasm_component_auditor::Diagnostic]) -> u8 {
+    if findings
+        .iter()
+        .any(|finding| finding.code == "unresolved_link")
+    {
+        4
+    } else if findings.iter().any(|finding| {
+        matches!(
+            finding.code.as_str(),
+            "forbidden_import" | "import_not_allowed" | "forbidden_interface"
+        )
+    }) {
+        3
+    } else if findings.is_empty() {
+        0
+    } else {
+        1
     }
 }
 fn error_code(error: &AuditError) -> &'static str {

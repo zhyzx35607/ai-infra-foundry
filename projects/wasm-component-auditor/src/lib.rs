@@ -22,6 +22,7 @@ impl Default for Limits {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Policy {
     pub forbidden_import_prefixes: Vec<String>,
     pub max_imports: usize,
@@ -33,6 +34,15 @@ pub struct Policy {
     /// Required exact component function signatures, keyed by external name.
     #[serde(default)]
     pub expected_function_signatures: std::collections::BTreeMap<String, String>,
+    /// Exact import names that are permitted. When set, every other import is denied.
+    #[serde(default)]
+    pub allowed_imports: Vec<String>,
+    /// Exact import names that are denied in addition to forbidden prefixes.
+    #[serde(default)]
+    pub forbidden_imports: Vec<String>,
+    /// Exact export names that are required to provide a compatible link.
+    #[serde(default)]
+    pub required_imports: Vec<String>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -43,6 +53,9 @@ impl Default for Policy {
             require_exports: vec![],
             forbidden_interface_prefixes: vec![],
             expected_function_signatures: Default::default(),
+            allowed_imports: vec![],
+            forbidden_imports: vec![],
+            required_imports: vec![],
         }
     }
 }
@@ -60,6 +73,7 @@ pub struct Diagnostic {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Inventory {
+    pub schema_version: u32,
     pub format: String,
     pub bytes: usize,
     pub imports: Vec<Interface>,
@@ -69,6 +83,8 @@ pub struct Inventory {
     pub interface_shapes: Vec<InterfaceShape>,
     pub diagnostics: Vec<Diagnostic>,
     pub policy_violations: Vec<Diagnostic>,
+    /// Required imports that are not provided by this component's exports.
+    pub unresolved_links: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FunctionSignature {
@@ -252,6 +268,49 @@ pub fn audit_bytes(
                     });
                 }
             }
+            Payload::ImportSection(reader) => {
+                validator
+                    .payload(&Payload::ImportSection(reader.clone()))
+                    .map_err(|e| AuditError::Parse(e.to_string()))?;
+                for item in reader {
+                    let item = item.map_err(|e| AuditError::Parse(e.to_string()))?;
+                    check_name(item.module, limits)?;
+                    check_name(item.name, limits)?;
+                    let name = format!("{}::{}", item.module, item.name);
+                    imports.push(Interface {
+                        name: name.clone(),
+                        kind: format!("{:?}", item.ty).to_lowercase(),
+                        direction: "import".into(),
+                        detail: "core_module".into(),
+                    });
+                    interface_shapes.push(InterfaceShape {
+                        name,
+                        direction: "import".into(),
+                        shape: format!("core:{:?}", item.ty),
+                    });
+                }
+            }
+            Payload::ExportSection(reader) => {
+                validator
+                    .payload(&Payload::ExportSection(reader.clone()))
+                    .map_err(|e| AuditError::Parse(e.to_string()))?;
+                for item in reader {
+                    let item = item.map_err(|e| AuditError::Parse(e.to_string()))?;
+                    check_name(item.name, limits)?;
+                    let kind = format!("{:?}", item.kind).to_lowercase();
+                    exports.push(Interface {
+                        name: item.name.to_owned(),
+                        kind: kind.clone(),
+                        direction: "export".into(),
+                        detail: format!("core_module:index={}", item.index),
+                    });
+                    interface_shapes.push(InterfaceShape {
+                        name: item.name.to_owned(),
+                        direction: "export".into(),
+                        shape: format!("core:{kind}:index={}", item.index),
+                    });
+                }
+            }
             _ => {
                 validator
                     .payload(&payload)
@@ -266,6 +325,19 @@ pub fn audit_bytes(
         return Err(AuditError::NotComponent);
     }
     let mut policy_violations = Vec::new();
+    let provided: BTreeSet<&str> = exports.iter().map(|e| e.name.as_str()).collect();
+    let unresolved_links = policy
+        .required_imports
+        .iter()
+        .filter(|name| !provided.contains(name.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in &unresolved_links {
+        policy_violations.push(diag(
+            "unresolved_link",
+            format!("required import '{}' has no matching export", name),
+        ));
+    }
     if imports.len() > policy.max_imports {
         policy_violations.push(diag(
             "too_many_imports",
@@ -287,6 +359,18 @@ pub fn audit_bytes(
         ));
     }
     for import in &imports {
+        if !policy.allowed_imports.is_empty() && !policy.allowed_imports.contains(&import.name) {
+            policy_violations.push(diag(
+                "import_not_allowed",
+                format!("import '{}' is not allowlisted", import.name),
+            ));
+        }
+        if policy.forbidden_imports.contains(&import.name) {
+            policy_violations.push(diag(
+                "forbidden_import",
+                format!("import '{}' is explicitly denied", import.name),
+            ));
+        }
         if policy
             .forbidden_import_prefixes
             .iter()
@@ -342,7 +426,24 @@ pub fn audit_bytes(
     });
     interface_shapes
         .sort_by(|a, b| (&a.direction, &a.name, &a.shape).cmp(&(&b.direction, &b.name, &b.shape)));
+    imports.sort_by(|a, b| {
+        (&a.direction, &a.name, &a.kind, &a.detail).cmp(&(
+            &b.direction,
+            &b.name,
+            &b.kind,
+            &b.detail,
+        ))
+    });
+    exports.sort_by(|a, b| {
+        (&a.direction, &a.name, &a.kind, &a.detail).cmp(&(
+            &b.direction,
+            &b.name,
+            &b.kind,
+            &b.detail,
+        ))
+    });
     Ok(Inventory {
+        schema_version: 1,
         format: "webassembly_component".into(),
         bytes: bytes.len(),
         imports,
@@ -352,6 +453,7 @@ pub fn audit_bytes(
         interface_shapes,
         diagnostics: vec![],
         policy_violations,
+        unresolved_links,
     })
 }
 fn function_signature(ty: &wasmparser::component_types::ComponentFuncType) -> String {

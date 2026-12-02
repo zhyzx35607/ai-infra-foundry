@@ -104,3 +104,60 @@ fn cli_emits_identical_typed_findings() {
     let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(report["functions"][0]["signature"], "(value:u32)->u32");
 }
+
+#[test]
+fn cli_distinguishes_capability_link_and_input_findings() {
+    let directory = std::env::temp_dir().join(format!("wasm-auditor-cases-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let valid = directory.join("valid.wasm");
+    let malformed = directory.join("malformed.wasm");
+    fs::write(&valid, function_component()).unwrap();
+    fs::write(&malformed, [0, 97, 115, 109, 13, 0, 1]).unwrap();
+
+    let denied_policy = directory.join("denied.json");
+    fs::write(&denied_policy, r#"{"forbidden_imports":["api:foo/bar"]}"#).unwrap();
+    let denied = Command::new(env!("CARGO_BIN_EXE_wasm-component-auditor"))
+        .arg(&valid)
+        .arg("--policy")
+        .arg(&denied_policy)
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(3));
+
+    let link_policy = directory.join("link.json");
+    fs::write(&link_policy, r#"{"required_imports":["required:service"]}"#).unwrap();
+    let link = Command::new(env!("CARGO_BIN_EXE_wasm-component-auditor"))
+        .arg(&valid)
+        .arg("--policy")
+        .arg(&link_policy)
+        .output()
+        .unwrap();
+    assert_eq!(link.status.code(), Some(4));
+    let first: serde_json::Value = serde_json::from_slice(&link.stdout).unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_wasm-component-auditor"))
+        .arg(&valid)
+        .arg("--policy")
+        .arg(&link_policy)
+        .output()
+        .unwrap();
+    assert_eq!(link.stdout, second.stdout);
+    assert_eq!(first["schema_version"], 1);
+
+    let invalid = Command::new(env!("CARGO_BIN_EXE_wasm-component-auditor"))
+        .arg(&malformed)
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    let oversized = Command::new(env!("CARGO_BIN_EXE_wasm-component-auditor"))
+        .arg(&valid)
+        .arg("--max-bytes")
+        .arg("8")
+        .output()
+        .unwrap();
+    assert_eq!(oversized.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&oversized.stdout).unwrap()["error"]["code"],
+        "input_limit"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
