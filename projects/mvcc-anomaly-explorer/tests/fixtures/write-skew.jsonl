@@ -1,0 +1,1 @@
+{"transactions":[{"id":"T1","snapshot":0,"operations":[{"op":"read","key":"doctor_a_on_call"},{"op":"read","key":"doctor_b_on_call"},{"op":"write","key":"doctor_a_on_call"}]},{"id":"T2","snapshot":0,"operations":[{"op":"read","key":"doctor_a_on_call"},{"op":"read","key":"doctor_b_on_call"},{"op":"write","key":"doctor_b_on_call"}]}],"commit_order":["T1","T2"]}

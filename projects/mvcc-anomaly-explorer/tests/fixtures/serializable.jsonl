@@ -1,0 +1,1 @@
+{"transactions":[{"id":"T1","snapshot":0,"operations":[{"op":"write","key":"balance"}]},{"id":"T2","snapshot":1,"operations":[{"op":"read","key":"balance"}]}],"commit_order":["T1","T2"]}
