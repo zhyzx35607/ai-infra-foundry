@@ -1,0 +1,1 @@
+{"version":"v1","fields":{"mode":{"type":"string","required":true,"default":"safe","enum_values":["safe","fast"]},"retries":{"type":"integer","required":true,"default":2,"minimum":0,"maximum":10}}}
