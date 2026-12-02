@@ -1,0 +1,11 @@
+{
+  "workload": {
+    "arrivals": { "kind": "burst", "rate_per_sec": 45.0, "burst_rate_per_sec": 320.0, "burst_start_ms": 1000.0, "burst_end_ms": 1500.0 },
+    "requests": 3000,
+    "seed": 42
+  },
+  "service": { "kind": "exponential", "mean_ms": 22.0 },
+  "workers": 4,
+  "admission_limit": 512,
+  "deadline_ms": 150.0
+}
