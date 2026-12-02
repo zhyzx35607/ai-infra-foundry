@@ -1,0 +1,1 @@
+{"schema_version":1,"name":"embedding","shape":[1000,64],"dtype":"f32","quantization":{"scales":[0.02],"zero_points":[0],"storage_dtype":"i8"},"observed_range":{"min":-2.1,"max":2.1}}
