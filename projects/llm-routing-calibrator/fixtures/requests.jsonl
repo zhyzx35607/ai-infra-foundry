@@ -1,0 +1,2 @@
+{"schema_version":1,"id":"fixture-1","input_tokens":120,"output_tokens":40,"required":["text"],"max_cost_micros":null,"max_latency_ms":null}
+{"schema_version":1,"id":"fixture-2","input_tokens":300,"output_tokens":80,"required":["tools"],"max_cost_micros":null,"max_latency_ms":null}

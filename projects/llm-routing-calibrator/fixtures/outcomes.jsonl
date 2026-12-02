@@ -1,0 +1,4 @@
+{"schema_version":1,"request_id":"fixture-1","provider":"north","model":"swift","input_tokens":120,"output_tokens":40,"latency_ms":52,"cost_micros":480,"capabilities":["text"],"success":true}
+{"schema_version":1,"request_id":"fixture-1","provider":"south","model":"reasoner","input_tokens":120,"output_tokens":40,"latency_ms":125,"cost_micros":1280,"capabilities":["text","tools"],"success":true}
+{"schema_version":1,"request_id":"fixture-2","provider":"north","model":"swift","input_tokens":300,"output_tokens":80,"latency_ms":60,"cost_micros":1140,"capabilities":["text"],"success":true}
+{"schema_version":1,"request_id":"fixture-2","provider":"south","model":"reasoner","input_tokens":300,"output_tokens":80,"latency_ms":130,"cost_micros":3040,"capabilities":["text","tools"],"success":true}
