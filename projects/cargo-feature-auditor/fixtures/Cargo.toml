@@ -1,0 +1,12 @@
+[package]
+name = "auditor-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+engine = { path = "engine", default-features = false, features = ["simd"] }
+codec = { path = "codec", optional = true }
+
+[features]
+default = ["codec"]
+app = ["engine/fast", "codec/serde"]
