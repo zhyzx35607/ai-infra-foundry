@@ -1,0 +1,11 @@
+[package]
+name = "kv-cache-capacity-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic KV cache memory and admission analyzer"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+

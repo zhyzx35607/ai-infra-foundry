@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "model": {
+    "name": "example-decoder",
+    "layers": 32,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "precision_bytes": 2
+  },
+  "workload": {
+    "requests": [
+      { "id": "request-001", "prompt_tokens": 512, "generation_tokens": 256, "shared_prefix_id": "system-128", "shared_prefix_tokens": 128 },
+      { "id": "request-002", "prompt_tokens": 384, "generation_tokens": 128, "shared_prefix_id": "system-128", "shared_prefix_tokens": 128 },
+      { "id": "request-003", "prompt_tokens": 1024, "generation_tokens": 256 },
+      { "id": "request-004", "prompt_tokens": 256, "generation_tokens": 512, "shared_prefix_id": "system-128", "shared_prefix_tokens": 128 },
+      { "id": "request-005", "prompt_tokens": 128, "generation_tokens": 64 }
+    ],
+    "total_memory_bytes": 268435456,
+    "reserved_bytes": 8388608,
+    "reserved_percent_bps": 500,
+    "policy": { "block_tokens": 16 }
+  }
+}
