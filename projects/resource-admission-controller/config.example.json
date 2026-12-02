@@ -1,0 +1,5 @@
+{
+  "capacity": {"accelerator_mb": 16000, "cpu_millis": 16000, "host_memory_mb": 65536},
+  "tenant_limits": {"interactive": 2, "batch": 1},
+  "policy": {"kind": "preempt", "max_wait_ms": 5000}
+}
