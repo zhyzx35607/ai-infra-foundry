@@ -1,0 +1,14 @@
+[package]
+name = "dependency-provenance-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline dependency lock graph provenance auditor"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "dependency-provenance-auditor"
+path = "src/main.rs"

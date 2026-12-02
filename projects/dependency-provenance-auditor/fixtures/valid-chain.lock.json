@@ -1,0 +1,1 @@
+{"schema_version":1,"roots":["app@1"],"packages":[{"id":"app@1","source":"registry:main","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib@2"]},{"id":"lib@2","source":"git:lib#0123456789abcdef","digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","dependencies":[]}]}
