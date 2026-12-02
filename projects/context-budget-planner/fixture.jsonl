@@ -1,0 +1,5 @@
+{"id":"system","estimated_tokens":8,"priority":1.0,"source":"policy","mandatory":true}
+{"id":"history","estimated_tokens":6,"priority":5.0,"source":"conversation"}
+{"id":"tool-schema","estimated_tokens":5,"priority":4.0,"source":"tooling"}
+{"id":"tool-example","estimated_tokens":4,"priority":3.0,"source":"tooling","depends_on":["tool-schema"]}
+{"id":"retrieval-a","estimated_tokens":7,"priority":6.0,"source":"retrieval"}
