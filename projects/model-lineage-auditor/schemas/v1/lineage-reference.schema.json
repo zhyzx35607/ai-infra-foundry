@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"lineage-reference.schema.json","title":"Lineage reference v1","type":"object","required":["digest"],"properties":{"digest":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"role":{"type":"string"}},"additionalProperties":false}

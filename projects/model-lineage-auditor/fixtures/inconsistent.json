@@ -1,0 +1,81 @@
+{
+  "artifacts": [
+    {
+      "dataset": "corpus-v2",
+      "dependencies": [],
+      "digest": "sha256:83199c54dbb50d0ba57d8106d942309773e07594ef98ae5aa5f73f36c1a38b09",
+      "framework": null,
+      "inputs": [],
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "path": "records/train-data.json",
+      "schema_version": "1.0"
+    },
+    {
+      "dataset": null,
+      "dependencies": [],
+      "digest": "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503",
+      "framework": null,
+      "inputs": [],
+      "kind": "software_dependency",
+      "license": "BSD-3-Clause",
+      "path": "records/pytorch.json",
+      "schema_version": "1.0"
+    },
+    {
+      "dataset": "corpus-v2",
+      "dependencies": [
+        {
+          "digest": "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503",
+          "name": "torch",
+          "version": "2.4.0"
+        }
+      ],
+      "digest": "sha256:7949d54c2b0bf59da8e301903cb4b16bb4fa681adc816a6c6c5e25a9b7278caf",
+      "framework": "torch",
+      "inputs": [
+        "sha256:83199c54dbb50d0ba57d8106d942309773e07594ef98ae5aa5f73f36c1a38b09",
+        "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503",
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      ],
+      "kind": "model",
+      "license": "Apache-2.0",
+      "path": "records/model.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "evaluations": [
+    {
+      "dataset": "benchmark-v1",
+      "digest": "sha256:34256037572e14b3bfdd49a5e62d73a47834867e84f1f215df3465dc4e0c0520",
+      "inputs": [
+        "sha256:7949d54c2b0bf59da8e301903cb4b16bb4fa681adc816a6c6c5e25a9b7278caf"
+      ],
+      "metrics": {
+        "accuracy": 0.91
+      },
+      "path": "records/eval.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "model_cards": [
+    {
+      "artifact_digest": "sha256:7949d54c2b0bf59da8e301903cb4b16bb4fa681adc816a6c6c5e25a9b7278caf",
+      "dataset": "other-corpus",
+      "evaluations": [
+        {
+          "dataset": "wrong-benchmark",
+          "digest": "sha256:34256037572e14b3bfdd49a5e62d73a47834867e84f1f215df3465dc4e0c0520",
+          "metrics": {
+            "accuracy": 0.1
+          }
+        }
+      ],
+      "framework": "tensorflow",
+      "license": "MIT",
+      "path": "cards/inconsistent.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "schema_version": "1.0"
+}

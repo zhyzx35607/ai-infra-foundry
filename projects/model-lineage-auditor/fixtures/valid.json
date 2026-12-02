@@ -1,0 +1,80 @@
+{
+  "artifacts": [
+    {
+      "dataset": "corpus-v2",
+      "dependencies": [],
+      "digest": "sha256:83199c54dbb50d0ba57d8106d942309773e07594ef98ae5aa5f73f36c1a38b09",
+      "framework": null,
+      "inputs": [],
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "path": "records/train-data.json",
+      "schema_version": "1.0"
+    },
+    {
+      "dataset": null,
+      "dependencies": [],
+      "digest": "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503",
+      "framework": null,
+      "inputs": [],
+      "kind": "software_dependency",
+      "license": "BSD-3-Clause",
+      "path": "records/pytorch.json",
+      "schema_version": "1.0"
+    },
+    {
+      "dataset": "corpus-v2",
+      "dependencies": [
+        {
+          "digest": "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503",
+          "name": "torch",
+          "version": "2.4.0"
+        }
+      ],
+      "digest": "sha256:1795c608e5ff03a1163c7eb5142ec990054d331892a1e8f9a77b4383ebc80509",
+      "framework": "torch",
+      "inputs": [
+        "sha256:83199c54dbb50d0ba57d8106d942309773e07594ef98ae5aa5f73f36c1a38b09",
+        "sha256:ea92fe1642411ebd8701b26d516b10e902e30a08f90986b49b9df23cf1936503"
+      ],
+      "kind": "model",
+      "license": "Apache-2.0",
+      "path": "records/model.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "evaluations": [
+    {
+      "dataset": "benchmark-v1",
+      "digest": "sha256:6f1e3e8bd535b0bca3eb564aed4800b9bf11fa7c8aca22b561e31e7042f214d2",
+      "inputs": [
+        "sha256:1795c608e5ff03a1163c7eb5142ec990054d331892a1e8f9a77b4383ebc80509"
+      ],
+      "metrics": {
+        "accuracy": 0.91
+      },
+      "path": "records/eval.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "model_cards": [
+    {
+      "artifact_digest": "sha256:1795c608e5ff03a1163c7eb5142ec990054d331892a1e8f9a77b4383ebc80509",
+      "dataset": "corpus-v2",
+      "evaluations": [
+        {
+          "dataset": "benchmark-v1",
+          "digest": "sha256:6f1e3e8bd535b0bca3eb564aed4800b9bf11fa7c8aca22b561e31e7042f214d2",
+          "metrics": {
+            "accuracy": 0.91
+          }
+        }
+      ],
+      "framework": "torch",
+      "license": "Apache-2.0",
+      "path": "cards/valid.json",
+      "schema_version": "1.0"
+    }
+  ],
+  "schema_version": "1.0"
+}
