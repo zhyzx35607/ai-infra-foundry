@@ -52,7 +52,6 @@ def extract(root: str | Path, *, include_private: bool = False) -> Snapshot:
         rel = path.relative_to(root)
         parts = list(rel.with_suffix("").parts)
         is_package_initializer = parts[-1] == "__init__"
-        package_root_initializer = is_package_initializer and len(parts) == 1
         if is_package_initializer:
             parts.pop()
         module = ".".join(parts)
@@ -103,8 +102,7 @@ def extract(root: str | Path, *, include_private: bool = False) -> Snapshot:
                     exposed = alias.asname or alias.name
                     if include_private or _is_public(exposed, module, exports):
                         target = ("." * node.level) + (node.module or "") + "." + alias.name
-                        public_module = f"{module}.__init__" if is_package_initializer and not package_root_initializer else module
-                        qname = f"{public_module}.{exposed}" if public_module else exposed
+                        qname = f"{module}.{exposed}" if module else exposed
                         symbols[qname] = Symbol(qname, "alias", returns=target.rstrip("."), source=_range(path, node, root))
             elif isinstance(node, ast.Import):
                 for alias in node.names:

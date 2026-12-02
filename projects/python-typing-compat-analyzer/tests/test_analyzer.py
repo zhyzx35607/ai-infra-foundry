@@ -13,7 +13,7 @@ def test_fixture_pair_covers_signature_and_annotation_changes():
     assert ("default_required", "api.fetch") in pairs
     assert ("return_narrowed", "api.make") in pairs
     assert ("dynamic_annotation", "api.dynamic") in pairs
-    assert ("alias_changed", "__init__.Client") in pairs
+    assert ("alias_changed", "Client") in pairs
     assert not any(f.category == "parameter_narrowed" for f in findings)
 
 
