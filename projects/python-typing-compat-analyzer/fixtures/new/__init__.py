@@ -1,1 +1,1 @@
-from .api import Client as Client
+from .api import fetch as Client
