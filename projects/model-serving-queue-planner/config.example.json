@@ -1,0 +1,8 @@
+{
+  "workload": { "requests": 1000, "arrival_rate_per_sec": 120.0, "seed": 42, "max_tokens": 64 },
+  "service": { "kind": "fixed", "base_ms": 8.0, "per_token_ms": 0.15 },
+  "batching": { "max_batch_size": 8, "window_ms": 3.0 },
+  "concurrency": 4,
+  "queue_capacity": 512,
+  "deadline_ms": 150.0
+}
