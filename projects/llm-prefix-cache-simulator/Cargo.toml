@@ -1,0 +1,10 @@
+[package]
+name = "llm-prefix-cache-simulator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[bin]]
+name = "prefix-cache-sim"
+path = "src/main.rs"
