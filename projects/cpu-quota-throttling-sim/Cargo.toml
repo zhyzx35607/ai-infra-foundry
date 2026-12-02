@@ -1,0 +1,9 @@
+[package]
+name = "cpu-quota-throttling-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic discrete-event simulator for cgroup-style CPU quotas"
+license = "MIT"
+
+[dependencies]
+
