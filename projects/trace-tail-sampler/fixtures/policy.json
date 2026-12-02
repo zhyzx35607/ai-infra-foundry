@@ -1,0 +1,1 @@
+{"policy":{"kind":"any","policies":[{"kind":"error"},{"kind":"latency","min_ms":100},{"kind":"attribute","key":"priority","equals":"high"}]},"max_traces":2,"max_bytes":4096,"ttl_ms":50,"incomplete":"drop"}
