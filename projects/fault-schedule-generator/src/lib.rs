@@ -34,6 +34,14 @@ pub struct Schedule {
     pub events: Vec<Event>,
 }
 
+/// JSONL begins with this record so replay metadata survives serialization.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "record", rename_all = "snake_case")]
+pub enum ScheduleRecord {
+    Schedule { seed: u64, duration: u64 },
+    Event { #[serde(flatten)] event: Event },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub seed: u64,
@@ -135,7 +143,9 @@ pub fn validate(s: &Schedule, max_events: usize) -> Result<(), ScheduleError> {
 
 pub fn to_jsonl(s: &Schedule) -> Result<String, serde_json::Error> {
     let mut out = String::new();
-    for e in &s.events { out.push_str(&serde_json::to_string(e)?); out.push('\n'); }
+    out.push_str(&serde_json::to_string(&ScheduleRecord::Schedule { seed: s.seed, duration: s.duration })?);
+    out.push('\n');
+    for e in &s.events { out.push_str(&serde_json::to_string(&ScheduleRecord::Event { event: e.clone() })?); out.push('\n'); }
     Ok(out)
 }
 

@@ -1,0 +1,9 @@
+{"record":"schedule","seed":476,"duration":12}
+{"record":"event","start":2,"end":3,"order":0,"target":{"kind":"link","from":"api-1","to":"api-2"},"fault":{"type":"loss"}}
+{"record":"event","start":2,"end":3,"order":1,"target":{"kind":"link","from":"api-2","to":"db-1"},"fault":{"type":"restart"}}
+{"record":"event","start":4,"end":5,"order":2,"target":{"kind":"link","from":"db-1","to":"api-1"},"fault":{"type":"duplicate","copies":2}}
+{"record":"event","start":6,"end":7,"order":3,"target":{"kind":"link","from":"api-1","to":"db-1"},"fault":{"type":"restart"}}
+{"record":"event","start":8,"end":9,"order":4,"target":{"kind":"link","from":"api-1","to":"api-2"},"fault":{"type":"restart"}}
+{"record":"event","start":9,"end":10,"order":5,"target":{"kind":"link","from":"db-1","to":"api-2"},"fault":{"type":"duplicate","copies":4}}
+{"record":"event","start":11,"end":12,"order":6,"target":{"kind":"link","from":"db-1","to":"api-2"},"fault":{"type":"delay","millis":25}}
+{"record":"event","start":11,"end":12,"order":7,"target":{"kind":"link","from":"db-1","to":"api-1"},"fault":{"type":"delay","millis":17}}
