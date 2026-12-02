@@ -1,0 +1,11 @@
+{"type":"header","config":{"block_size":1,"capacity_blocks":10}}
+{"type":"arrive","at":0,"id":"a","prompt_tokens":3,"max_generation_tokens":0,"lifetime":10}
+{"type":"arrive","at":0,"id":"b","prompt_tokens":2,"max_generation_tokens":0,"lifetime":2}
+{"type":"arrive","at":0,"id":"c","prompt_tokens":3,"max_generation_tokens":0,"lifetime":10}
+{"type":"arrive","at":0,"id":"d","prompt_tokens":2,"max_generation_tokens":0,"lifetime":10}
+{"type":"complete","at":1,"id":"a"}
+{"type":"complete","at":2,"id":"b"}
+{"type":"arrive","at":2,"id":"e","prompt_tokens":2,"max_generation_tokens":0,"lifetime":3}
+{"type":"complete","at":5,"id":"e"}
+{"type":"complete","at":10,"id":"c"}
+{"type":"complete","at":10,"id":"d"}
