@@ -1,0 +1,5 @@
+{"id":"root","bytes":10,"generation":10,"references":["shared","cycle-a"]}
+{"id":"shared","bytes":20,"generation":9,"references":["cycle-a"]}
+{"id":"cycle-a","bytes":30,"generation":8,"references":["shared"]}
+{"id":"old-garbage","bytes":40,"generation":2,"references":[]}
+{"id":"recent-garbage","bytes":50,"generation":19,"references":[]}
