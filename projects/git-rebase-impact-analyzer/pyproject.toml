@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-rebase-impact-analyzer"
+version = "0.1.0"
+description = "Read-only heuristic analyzer for Git rebase change interactions"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+git-rebase-impact = "git_rebase_impact.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
