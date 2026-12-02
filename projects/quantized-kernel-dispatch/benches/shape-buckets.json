@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "buckets": [
+    {"name":"small","min_m":1,"max_m":64,"min_n":1,"max_n":128,"min_k":1,"max_k":64,"frequency":0.55,"workload":{"id":"small","m":32,"n":64,"k":32,"lhs_format":"int8","rhs_format":"int8","accumulation":"i32","workspace_limit_bytes":2048}},
+    {"name":"medium","min_m":65,"max_m":512,"min_n":129,"max_n":1024,"min_k":65,"max_k":512,"frequency":0.35,"workload":{"id":"medium","m":256,"n":512,"k":256,"lhs_format":"int8","rhs_format":"int8","accumulation":"i32","workspace_limit_bytes":8192}},
+    {"name":"low-bit","min_m":1,"max_m":1024,"min_n":1,"max_n":1024,"min_k":1,"max_k":1024,"frequency":0.1,"workload":{"id":"low-bit","m":128,"n":256,"k":128,"lhs_format":"int4","rhs_format":"int8","accumulation":"i32","workspace_limit_bytes":8192}}
+  ],
+  "candidates": [
+    {"name":"generic","lhs_formats":["int4","int8"],"rhs_formats":["int8"],"m_multiple":1,"n_multiple":1,"k_multiple":1,"lhs_alignment_bytes":16,"rhs_alignment_bytes":16,"accumulation_types":["i32"],"workspace_bytes":256,"max_workspace_bytes":4096,"latency_factor":1.0},
+    {"name":"matrix_fast","lhs_formats":["int8"],"rhs_formats":["int8"],"m_multiple":32,"n_multiple":32,"k_multiple":32,"lhs_alignment_bytes":64,"rhs_alignment_bytes":64,"accumulation_types":["i32"],"workspace_bytes":2048,"max_workspace_bytes":8192,"latency_factor":0.72}
+  ],
+  "policies": [
+    {"name":"latency-first","workspace_weight":0.0},
+    {"name":"workspace-aware","workspace_weight":0.02}
+  ]
+}

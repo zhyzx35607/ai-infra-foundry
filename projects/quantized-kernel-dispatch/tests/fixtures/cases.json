@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "workloads": [
+    {"id":"supported","m":64,"n":128,"k":64,"lhs_format":"int8","rhs_format":"int8","accumulation":"i32","workspace_limit_bytes":4096},
+    {"id":"ambiguous","m":64,"n":128,"k":64,"lhs_format":"int8","rhs_format":"int8","accumulation":"i32","workspace_limit_bytes":4096},
+    {"id":"impossible","m":63,"n":127,"k":65,"lhs_format":"int4","rhs_format":"uint8","accumulation":"f16","workspace_limit_bytes":0}
+  ],
+  "candidates": [
+    {"name":"balanced","lhs_formats":["int8"],"rhs_formats":["int8"],"m_multiple":16,"n_multiple":16,"k_multiple":16,"lhs_alignment_bytes":16,"rhs_alignment_bytes":16,"accumulation_types":["i32"],"workspace_bytes":1024,"max_workspace_bytes":4096,"latency_factor":1.0},
+    {"name":"fast","lhs_formats":["int8"],"rhs_formats":["int8"],"m_multiple":32,"n_multiple":32,"k_multiple":32,"lhs_alignment_bytes":32,"rhs_alignment_bytes":32,"accumulation_types":["i32"],"workspace_bytes":2048,"max_workspace_bytes":4096,"latency_factor":0.8},
+    {"name":"small-workspace","lhs_formats":["int8","int4"],"rhs_formats":["int8","uint8"],"m_multiple":1,"n_multiple":1,"k_multiple":1,"lhs_alignment_bytes":1,"rhs_alignment_bytes":1,"accumulation_types":["i32"],"workspace_bytes":0,"max_workspace_bytes":0,"latency_factor":1.4}
+  ]
+}
