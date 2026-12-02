@@ -1,0 +1,17 @@
+[package]
+name = "json-token-index"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded JSON token index with structural queries"
+license = "MIT"
+
+[lib]
+name = "json_token_index"
+
+[[bin]]
+name = "json-token-index"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
