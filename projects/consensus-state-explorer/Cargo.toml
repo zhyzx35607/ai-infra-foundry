@@ -1,0 +1,17 @@
+[package]
+name = "consensus-state-explorer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded breadth-first explorer for small distributed protocol models"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "consensus_state_explorer"
+
+[[bin]]
+name = "consensus-state-explorer"
+path = "src/main.rs"

@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    { "id": "a", "variables": { "decided": ["undecided", "yes"] } },
+    { "id": "b", "variables": { "decided": ["undecided", "yes"] } }
+  ],
+  "initial": [{ "decided": "undecided" }, { "decided": "undecided" }],
+  "transitions": [
+    { "name": "a-decides", "node": "a", "when": [{ "var": "decided", "equals": "undecided" }], "set": { "decided": "yes" }, "send": { "to": "b", "kind": "proposal" } },
+    { "name": "b-accepts", "node": "b", "when": [{ "var": "decided", "equals": "undecided" }], "set": { "decided": "yes" }, "receive": "proposal" }
+  ],
+  "invariants": [{ "name": "agreement", "all_equal": "decided", "ignore_value": "undecided" }],
+  "max_messages": 2
+}
