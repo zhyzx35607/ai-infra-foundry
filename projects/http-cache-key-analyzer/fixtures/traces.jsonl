@@ -1,0 +1,4 @@
+{"id":"static-en","request":{"method":"GET","uri":"/app.js","headers":[{"name":"Accept-Encoding","value":"gzip"}]},"response":{"status":200,"headers":[{"name":"Cache-Control","value":"public, max-age=3600"},{"name":"Vary","value":"Accept-Encoding"}]}}
+{"id":"static-br","request":{"method":"GET","uri":"/app.js","headers":[{"name":"accept-encoding","value":"br"}]},"response":{"status":200,"headers":[{"name":"cache-control","value":"public, max-age=3600"},{"name":"vary","value":"accept-encoding"}]}}
+{"id":"private","request":{"method":"GET","uri":"/account","headers":[{"name":"Authorization","value":"Bearer redacted"}]},"response":{"status":200,"headers":[{"name":"Cache-Control","value":"max-age=60"}]}}
+{malformed fixture line
