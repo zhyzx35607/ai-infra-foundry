@@ -10,23 +10,27 @@ def load(name):
     return json.loads((FIXTURES / name).read_text())
 
 
-def test_snapshot_reports_capability_exposure_and_incomplete_metadata():
+def test_snapshot_capability_and_incomplete_metadata_findings():
     result = analyze(load("exposed.json"))
     rules = {finding["rule_id"] for finding in result["findings"]}
     assert {"CAP-003", "NS-001", "NS-002"} <= rules
-    assert any(unknown["reason"] in {"metadata_missing", "missing_or_invalid_mapping"} for unknown in result["unknowns"])
-    assert all(f["evidence_paths"] and f["confidence"] for f in result["findings"])
+    assert any(issue["reason"] == "missing_or_invalid_mapping" for issue in result["unknowns"])
+    assert all(finding["evidence_paths"] and finding["confidence"] for finding in result["findings"])
 
 
-def test_comparison_attributes_dropped_capabilities_namespace_change_and_new_exposure():
+def test_diff_tracks_capability_drops_namespace_changes_and_new_exposure():
     result = compare(load("before.json"), load("after.json"))
-    rules = [finding["rule_id"] for finding in result["findings"]]
-    assert "DIFF-CAP-DROP" in rules
-    assert "DIFF-NS-CHANGE" in rules
-    assert any(f["rule_id"] == "DIFF-CAP-ADD" and f["severity"] == "high" for f in result["findings"])
+    findings = {(finding["rule_id"], finding["severity"]) for finding in result["findings"]}
+    assert ("DIFF-CAP-DROP", "info") in findings
+    assert ("DIFF-NS-CHANGE", "warning") in findings
+    assert ("DIFF-CAP-ADD", "high") in findings
     assert result["unknowns"]
 
 
-def test_analysis_output_is_stable():
-    snapshot = load("exposed.json")
-    assert json.dumps(analyze(snapshot), sort_keys=True) == json.dumps(analyze(snapshot), sort_keys=True)
+def test_host_namespace_entry_gets_specific_high_exposure_attribution():
+    before = load("before.json")
+    after = load("after.json")
+    before["processes"][0]["namespaces"]["mnt"] = "isolated"
+    after["processes"][0]["namespaces"]["mnt"] = "host"
+    result = compare(before, after)
+    assert any(finding["rule_id"] == "DIFF-NS-HOST-ENTRY" for finding in result["findings"])

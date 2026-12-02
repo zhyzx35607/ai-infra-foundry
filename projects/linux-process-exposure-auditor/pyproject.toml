@@ -1,19 +1,11 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "linux-process-exposure-auditor"
 version = "0.1.0"
-description = "Offline analysis of captured Linux process capabilities and namespaces"
-requires-python = ">=3.10"
-dependencies = []
+requires-python = ">=3.11"
+description = "Offline analyzer for captured Linux process security metadata"
 
 [project.scripts]
-process-exposure = "exposure_auditor.cli:main"
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+linux-process-exposure-auditor = "linux_process_exposure_auditor.cli:main"
 
 [tool.ruff]
 line-length = 100

@@ -1,13 +1,12 @@
 # Linux Process Exposure Auditor
 
-An offline analyzer for captured Linux process security metadata. It reads only supplied JSON snapshots; it never probes `/proc`, changes namespaces, or requires privileges.
+An offline analyzer for captured process-security metadata. It never inspects the running host and needs no elevated privileges. Snapshot JSON uses the strict `linux-process-exposure/v1` schema. Each process provides a PID, name, capability sets (`permitted`, `effective`, `inheritable`, `bounding`, `ambient`), namespace identifiers, and UID mapping ranges. Unknown or unavailable metadata is represented as `null` or an omitted optional field. An empty set is distinct from unavailable metadata.
 
-## Snapshot schema 1.0
+```sh
+PYTHONPATH=projects/linux-process-exposure-auditor python3 -m linux_process_exposure_auditor.cli analyze --snapshot projects/linux-process-exposure-auditor/fixtures/exposed.json
+PYTHONPATH=projects/linux-process-exposure-auditor python3 -m linux_process_exposure_auditor.cli diff --before projects/linux-process-exposure-auditor/fixtures/base.json --after projects/linux-process-exposure-auditor/fixtures/exposed.json
+PYTHONPATH=projects/linux-process-exposure-auditor python3 -m unittest discover -s projects/linux-process-exposure-auditor/tests -v
+ruff check projects/linux-process-exposure-auditor
+```
 
-The top level is `{"schema_version":"1.0","processes":[...]}`. Each process has an integer `pid`, optional `name`, a `capabilities` object containing arrays of capability names or Linux capability numbers (`effective`, `permitted`, `inheritable`, `bounding`, `ambient`), a `namespaces` object keyed by `user`, `mnt`, `pid`, `net`, `ipc`, `uts`, `cgroup`, and `time`, and `uid_map`, an array of `{inside,outside,length}` integer extents. A namespace value is a captured identity string/integer or `null`. Missing and malformed fields are reported as unknowns; they are not treated as empty sets. UID map extents must have positive lengths and non-overlapping inside and outside ranges. `schema/schema-v1.json` describes the machine-readable contract.
-
-## Usage
-
-From this directory, run `PYTHONPATH=. python3 -m exposure_auditor.cli snapshot.json` to inspect one capture, or `PYTHONPATH=. python3 -m exposure_auditor.cli after.json --against before.json` to compare captures. Output is deterministic JSON with rule IDs, severity, evidence JSON pointers, confidence labels, and explicit unknown-state annotations. `DIFF-CAP-ADD` marks newly effective host-relevant privileges as high severity; removals and other surface changes are separately attributed.
-
-Run tests with `PYTHONPATH=. python3 -m pytest -q` and lint with `PYTHONPATH=. python3 -m ruff check exposure_auditor tests`.
+Use `-` as a snapshot path to read standard input. Analysis findings include stable rule IDs, severity, evidence paths, confidence, and unknown-state annotations. Diff reports introduced and removed exposure findings. Capability rules currently call out effective `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_DAC_OVERRIDE`; namespace rules identify host user/pid/mount combinations with relevant capabilities. This is an explainable metadata heuristic, not a proof of exploitability or a replacement for kernel policy inspection.

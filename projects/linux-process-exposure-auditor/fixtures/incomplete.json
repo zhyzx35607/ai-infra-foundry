@@ -1,0 +1,1 @@
+{"schema":"linux-process-exposure/v1","processes":[{"pid":100,"name":"api","capabilities":{"permitted":null,"effective":null,"inheritable":null,"bounding":null,"ambient":null},"namespaces":{"pid":"host"},"uid_map":null}]}

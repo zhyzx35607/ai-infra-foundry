@@ -57,7 +57,8 @@ def _mapping_valid(value: Any) -> bool:
             return False
         rows.append((row["inside"], row["inside"] + row["length"], row["outside"], row["outside"] + row["length"]))
     rows.sort()
-    return all(a[1] <= b[0] and a[3] <= b[2] for a, b in pairwise(rows))
+    return (all(a[1] <= b[0] for a, b in pairwise(sorted(rows, key=lambda row: row[0])))
+            and all(a[3] <= b[2] for a, b in pairwise(sorted(rows, key=lambda row: row[2]))))
 
 
 def _snapshot(snapshot: Any) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
@@ -101,6 +102,13 @@ def _snapshot(snapshot: Any) -> tuple[dict[str, Any] | None, list[dict[str, str]
                            "namespaces": namespaces, "uid_map": mappings, "path": base, "issues": pissues})
         issues.extend(pissues)
     return {"processes": normalized}, issues
+
+
+def validate_snapshot(snapshot: Any) -> None:
+    """Reject unsupported versions while retaining field-level unknowns for analysis."""
+    parsed, issues = _snapshot(snapshot)
+    if parsed is None or any(issue["reason"] == "unsupported_schema_version" for issue in issues):
+        raise ValueError("snapshot must follow schema version 1.0")
 
 
 def _finding(rule: str, severity: str, pid: int, message: str, evidence: list[str], confidence: str) -> dict[str, Any]:
@@ -149,8 +157,10 @@ def compare(before: Any, after: Any) -> dict[str, Any]:
     """Attribute additions/removals in capabilities and namespace membership."""
     old = _snapshot(before)
     new = _snapshot(after)
-    old_by = {p["pid"]: p for p in (old[0]["processes"] if old[0] else [])}
-    new_by = {p["pid"]: p for p in (new[0]["processes"] if new[0] else [])}
+    if old[0] is None or new[0] is None:
+        raise ValueError("both snapshots must provide a processes array")
+    old_by = {p["pid"]: p for p in old[0]["processes"]}
+    new_by = {p["pid"]: p for p in new[0]["processes"]}
     findings: list[dict[str, Any]] = []
     unknowns = [{"snapshot": side, **issue} for side, result in (("before", old), ("after", new)) for issue in result[1]]
     for pid in sorted(old_by.keys() | new_by.keys()):
@@ -180,6 +190,15 @@ def compare(before: Any, after: Any) -> dict[str, Any]:
                 findings.append(_finding("DIFF-NS-CHANGE", "warning", pid,
                     f"{ns_type} namespace membership changed from {left} to {right}.",
                     [f"{a['path']}/namespaces/{ns_type}", f"{b['path']}/namespaces/{ns_type}"], "high"))
+                if left != "host" and right == "host":
+                    findings.append(_finding("DIFF-NS-HOST-ENTRY", "high", pid,
+                        f"{ns_type} namespace membership expanded to the host namespace.",
+                        [f"{a['path']}/namespaces/{ns_type}", f"{b['path']}/namespaces/{ns_type}"], "high"))
+        left_user, right_user = a["namespaces"].get("user"), b["namespaces"].get("user")
+        if left_user is not None and right_user is not None and left_user != "host" and right_user == "host":
+            findings.append(_finding("DIFF-NS-HOST-ENTRY", "critical", pid,
+                "User namespace membership expanded to the host namespace.",
+                [f"{a['path']}/namespaces/user", f"{b['path']}/namespaces/user"], "high"))
         if _mapping_valid(a["uid_map"]) and _mapping_valid(b["uid_map"]) and a["uid_map"] != b["uid_map"]:
             findings.append(_finding("DIFF-UID-MAP", "warning", pid, "UID mapping changed.",
                 [f"{a['path']}/uid_map", f"{b['path']}/uid_map"], "high"))
