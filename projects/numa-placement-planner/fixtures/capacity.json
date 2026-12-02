@@ -1,0 +1,15 @@
+{
+  "topology": {"nodes": [
+    {"id": 0, "cpus": [0], "memory_bytes": 512},
+    {"id": 1, "cpus": [1], "memory_bytes": 2048}
+  ]},
+  "workload": {
+    "workers": [{"id": "worker-0", "allowed_cpus": [0, 1], "preferred_node": 0}],
+    "regions": [
+      {"id": "large", "size_bytes": 1500, "preferred_node": 0},
+      {"id": "small", "size_bytes": 400, "preferred_node": 0}
+    ],
+    "access_bytes": [[1000, 0], [900, 100]]
+  },
+  "policy": "capacity_constrained"
+}
