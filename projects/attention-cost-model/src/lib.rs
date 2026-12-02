@@ -30,7 +30,7 @@ impl Workload {
     pub fn validate(&self) -> Result<(), EstimateError> {
         if self.batch == 0 || self.batch > MAX_BATCH || self.sequence == 0 || self.sequence > MAX_SEQUENCE
             || self.query_heads == 0 || self.query_heads > MAX_HEADS || self.kv_heads == 0 || self.kv_heads > self.query_heads
-            || self.query_heads % self.kv_heads != 0 || self.head_dim == 0 || self.head_dim > MAX_HEAD_DIM
+            || !self.query_heads.is_multiple_of(self.kv_heads) || self.head_dim == 0 || self.head_dim > MAX_HEAD_DIM
             || self.element_bytes == 0 || self.element_bytes > MAX_BYTES_PER_ELEMENT
             || self.kv_element_bytes == 0 || self.kv_element_bytes > MAX_BYTES_PER_ELEMENT {
             return Err(EstimateError("workload dimensions or element widths outside supported bounds; kv_heads must divide query_heads".into()));
@@ -67,7 +67,8 @@ pub fn estimate(w: &Workload) -> Result<Report, EstimateError> {
     let score=mul(&[b,h,s,s,w.element_bytes])?;
     let kv=mul(&[2,b,s,kh,d,w.kv_element_bytes])?;
     // One read of Q/K/V and one write of output; score matrix is not materialized by fused attention.
-    let traffic=mul(&[b,s,((h+2*kh)*d*2 + h*d),w.element_bytes])?;
+    let output=mul(&[b,s,h,d,w.element_bytes])?;
+    let traffic=qkv.checked_add(output).ok_or_else(|| EstimateError("arithmetic overflow".into()))?;
     let tiled=if w.tile_q == 0 { None } else {
         // Tiled K/V are reloaded once per query tile; Q and output are streamed once.
         let qout=mul(&[b,s,h,d,2,w.element_bytes])?;
@@ -75,7 +76,7 @@ pub fn estimate(w: &Workload) -> Result<Report, EstimateError> {
         Some(qout.checked_add(kvreads).ok_or_else(|| EstimateError("arithmetic overflow".into()))?)
     };
     let mut diagnostics=Vec::new();
-    if let Some(limit)=w.memory_budget_bytes { if kv.checked_add(qkv).and_then(|v|v.checked_add(score)).map_or(true, |v| v>limit) { diagnostics.push(format!("estimated resident bytes exceed memory budget {limit}")); } }
+    if let Some(limit)=w.memory_budget_bytes { if kv.checked_add(qkv).and_then(|v|v.checked_add(score)).is_none_or(|v| v>limit) { diagnostics.push(format!("estimated resident bytes exceed memory budget {limit}")); } }
     let feasible=diagnostics.is_empty();
     Ok(Report { report_version:1, workload:w.clone(), attention_flops:flops, qkv_activation_bytes:qkv, score_intermediate_bytes:score, kv_cache_bytes:kv, lower_bound_traffic_bytes:traffic, tiled_traffic_bytes:tiled, feasible, diagnostics, assumptions:vec!["FLOPs count multiply and add separately for QK^T and PV; causal masking is not modeled.","QKV activation bytes include Q, K, and V tensors; score intermediate is the full dense score matrix.","Lower-bound traffic reads Q/K/V once and writes output once; tiled traffic accounts for repeated K/V loads per query tile.","Memory budget checks QKV activations, score intermediate, and KV cache as concurrently resident."] })
 }

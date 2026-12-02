@@ -7,7 +7,7 @@ fn main() { if let Err(e)=run() { eprintln!("attention-cost-model: {e}"); proces
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.as_slice()!=["--jsonl"] && args.as_slice()!=["--help"] && args.as_slice()!=["-h"] { return Err("usage: attention-cost-model --jsonl (one JSON request per line)".into()); }
-    if args.len()==1 && args[0]!="--jsonl" { println!("{}", "Usage: attention-cost-model --jsonl\nJSONL requests: {\"operation\":\"estimate\",\"workload\":{...}} or sweep with parameter and values."); return Ok(()); }
+    if args.len()==1 && args[0]!="--jsonl" { println!("Usage: attention-cost-model --jsonl\nJSONL requests: {{\"operation\":\"estimate\",\"workload\":{{...}}}} or sweep with parameter and values."); return Ok(()); }
     for line in io::stdin().lock().lines() {
         let line=line?; if line.trim().is_empty() { continue; }
         let req: Request=serde_json::from_str(&line)?;
