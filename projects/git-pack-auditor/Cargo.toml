@@ -1,0 +1,15 @@
+[package]
+name = "git-pack-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded read-only Git pack integrity and reachability auditor"
+license = "MIT"
+
+[dependencies]
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
