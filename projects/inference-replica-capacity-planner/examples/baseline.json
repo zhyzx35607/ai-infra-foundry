@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "duration_seconds": 60,
+  "interval_seconds": 10,
+  "arrival_rate_per_second": 8.0,
+  "prompt_tokens": {"kind":"uniform","min":128,"max":768},
+  "output_tokens": {"kind":"uniform","min":64,"max":512},
+  "replicas": [
+    {"id":"r1","failure_domain":"zone-a","requests_per_second":6.0,"prefill_tokens_per_second":12000.0,"decode_tokens_per_second":7000.0,"memory_gib":80.0,"fixed_memory_gib":30.0,"kv_gib_per_token":0.00001,"latency_ms":120.0},
+    {"id":"r2","failure_domain":"zone-b","requests_per_second":6.0,"prefill_tokens_per_second":12000.0,"decode_tokens_per_second":7000.0,"memory_gib":80.0,"fixed_memory_gib":30.0,"kv_gib_per_token":0.00001,"latency_ms":130.0}
+  ],
+  "constraints":{"max_utilization":0.8,"max_latency_ms":500.0,"max_prompt_tokens":4096,"max_output_tokens":2048}
+}
