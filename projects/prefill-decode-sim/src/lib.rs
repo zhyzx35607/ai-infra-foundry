@@ -26,7 +26,7 @@ pub struct Config {
     pub decode_workers: usize,
     pub prefill_tokens_per_second: f64,
     pub decode_tokens_per_second: f64,
-    /// Maximum number of requests waiting in each stage queue (in-service excluded).
+    /// Maximum number of admitted requests in service or waiting for either stage.
     pub queue_capacity: usize,
 }
 impl Default for Config {
@@ -64,13 +64,6 @@ pub struct Metrics {
 struct Event {
     time: f64,
     request: usize,
-    kind: Kind,
-}
-#[derive(Clone, Copy, Debug)]
-enum Kind {
-    Arrival,
-    PrefillDone,
-    DecodeDone,
 }
 #[derive(Clone, Copy, Debug)]
 struct Timed {
@@ -138,17 +131,10 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
             .total_cmp(&b.arrival)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let shared = cfg.policy == Policy::Shared;
-    let pcount = if shared {
-        cfg.prefill_workers.min(cfg.decode_workers)
-    } else {
-        cfg.prefill_workers
-    };
-    let dcount = if shared { pcount } else { cfg.decode_workers };
-    let mut pfree = vec![0.0; pcount];
-    let mut dfree = vec![0.0; dcount];
-    let mut pq = std::collections::VecDeque::<usize>::new();
-    let mut dq = std::collections::VecDeque::<usize>::new();
+    let shared_workers = cfg.prefill_workers + cfg.decode_workers;
+    let mut shared_free = vec![0.0; shared_workers];
+    let mut pfree = vec![0.0; cfg.prefill_workers];
+    let mut dfree = vec![0.0; cfg.decode_workers];
     let mut events = BinaryHeap::<Reverse<Timed>>::new();
     let mut seq = 0_u64;
     let push = |events: &mut BinaryHeap<Reverse<Timed>>, seq: &mut u64, event: Event| {
@@ -159,115 +145,80 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
         }));
         *seq += 1;
     };
-    for (i, r) in workload.iter().enumerate() {
+    let (mut rejected, mut misses, mut completed, mut active) = (0, 0, 0, 0);
+    let (mut pb, mut db, mut end, mut tokens) = (0.0_f64, 0.0_f64, 0.0_f64, 0_u64);
+    let (mut queue_wait, mut ttfts, mut itls) = (Vec::new(), Vec::new(), Vec::new());
+    for (request, r) in workload.iter().enumerate() {
+        while events.peek().is_some_and(|event| event.0.time <= r.arrival) {
+            let Reverse(done) = events.pop().unwrap();
+            active -= 1;
+            let finished = &workload[done.event.request];
+            if finished.deadline.is_some_and(|d| done.time > d) {
+                misses += 1;
+            } else {
+                completed += 1;
+            }
+            end = end.max(done.time);
+            tokens += finished.output_tokens as u64;
+        }
+        if active >= cfg.queue_capacity {
+            rejected += 1;
+            continue;
+        }
+        active += 1;
+        let prefill = r.prompt_tokens as f64 / cfg.prefill_tokens_per_second;
+        let decode = r.output_tokens as f64 / cfg.decode_tokens_per_second;
+        let shared_worker = earliest(&shared_free);
+        let shared_start = r.arrival.max(shared_free[shared_worker]);
+        let shared_finish = shared_start + prefill + decode;
+        let prefill_worker = earliest(&pfree);
+        let decode_worker = earliest(&dfree);
+        let separate_prefill_start = r.arrival.max(pfree[prefill_worker]);
+        let separate_decode_start = (separate_prefill_start + prefill).max(dfree[decode_worker]);
+        let separate_finish = separate_decode_start + decode;
+        let use_shared = match cfg.policy {
+            Policy::Shared => true,
+            Policy::Separate => false,
+            Policy::LoadAware => shared_finish < separate_finish,
+        };
+        let (prefill_start, decode_start, finish) = if use_shared {
+            shared_free[shared_worker] = shared_finish;
+            (shared_start, shared_start + prefill, shared_finish)
+        } else {
+            pfree[prefill_worker] = separate_prefill_start + prefill;
+            dfree[decode_worker] = separate_finish;
+            (
+                separate_prefill_start,
+                separate_decode_start,
+                separate_finish,
+            )
+        };
+        pb += prefill;
+        db += decode;
+        queue_wait.push(prefill_start - r.arrival);
+        ttfts.push(decode_start + 1.0 / cfg.decode_tokens_per_second - r.arrival);
+        if r.output_tokens > 1 {
+            itls.push(1.0 / cfg.decode_tokens_per_second);
+        }
         push(
             &mut events,
             &mut seq,
             Event {
-                time: r.arrival,
-                request: i,
-                kind: Kind::Arrival,
+                time: finish,
+                request,
             },
         );
     }
-    let (mut rejected, mut misses, mut completed) = (0, 0, 0);
-    let (mut pb, mut db, mut end, mut tokens) = (0.0, 0.0, 0.0, 0_u64);
-    let (mut waits, mut ttfts, mut itls) = (Vec::new(), Vec::new(), Vec::new());
-    let mut queue_wait = Vec::new();
-    while let Some(Reverse(t)) = events.pop() {
-        let e = t.event;
-        match e.kind {
-            Kind::Arrival => {
-                let pworker = pfree.iter().position(|v| *v <= t.time);
-                if let Some(worker) = pworker {
-                    queue_wait.push(0.0);
-                    start_prefill(
-                        e.request,
-                        t.time,
-                        worker,
-                        &workload,
-                        cfg,
-                        &mut pfree,
-                        &mut pb,
-                        &mut waits,
-                        &mut events,
-                        &mut seq,
-                    );
-                } else if pq.len() < cfg.queue_capacity {
-                    pq.push_back(e.request);
-                } else {
-                    rejected += 1;
-                }
-            }
-            Kind::PrefillDone => {
-                let free_d = dfree.iter().position(|v| *v <= t.time);
-                if let Some(w) = free_d {
-                    start_decode(
-                        e.request,
-                        t.time,
-                        w,
-                        &workload,
-                        cfg,
-                        &mut dfree,
-                        &mut db,
-                        &mut ttfts,
-                        &mut itls,
-                        &mut events,
-                        &mut seq,
-                    );
-                } else if dq.len() < cfg.queue_capacity {
-                    dq.push_back(e.request);
-                } else {
-                    rejected += 1;
-                }
-                if let Some(w) = pfree.iter().position(|v| *v <= t.time) {
-                    if let Some(r) = pq.pop_front() {
-                        queue_wait.push(t.time - workload[r].arrival);
-                        start_prefill(
-                            r,
-                            t.time,
-                            w,
-                            &workload,
-                            cfg,
-                            &mut pfree,
-                            &mut pb,
-                            &mut waits,
-                            &mut events,
-                            &mut seq,
-                        );
-                    }
-                }
-            }
-            Kind::DecodeDone => {
-                let r = &workload[e.request];
-                if r.deadline.is_some_and(|d| t.time > d) {
-                    misses += 1;
-                } else {
-                    completed += 1;
-                }
-                end = end.max(t.time);
-                tokens += r.output_tokens as u64;
-                if let Some(w) = dfree.iter().position(|v| *v <= t.time) {
-                    if let Some(r) = dq.pop_front() {
-                        start_decode(
-                            r,
-                            t.time,
-                            w,
-                            &workload,
-                            cfg,
-                            &mut dfree,
-                            &mut db,
-                            &mut ttfts,
-                            &mut itls,
-                            &mut events,
-                            &mut seq,
-                        );
-                    }
-                }
-            }
+    while let Some(Reverse(done)) = events.pop() {
+        let r = &workload[done.event.request];
+        if r.deadline.is_some_and(|d| done.time > d) {
+            misses += 1;
+        } else {
+            completed += 1;
         }
+        end = end.max(done.time);
+        tokens += r.output_tokens as u64;
     }
-    queue_wait.extend(waits);
     queue_wait.sort_by(f64::total_cmp);
     Ok(Metrics {
         requests: workload.len(),
@@ -281,12 +232,22 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
         mean_inter_token_latency_seconds: mean(&itls),
         tokens_per_second: if end > 0.0 { tokens as f64 / end } else { 0.0 },
         prefill_utilization: if end > 0.0 {
-            pb / (end * pcount as f64)
+            pb / (end
+                * (if cfg.policy == Policy::Shared {
+                    shared_workers
+                } else {
+                    cfg.prefill_workers
+                }) as f64)
         } else {
             0.0
         },
         decode_utilization: if end > 0.0 {
-            db / (end * dcount as f64)
+            db / (end
+                * (if cfg.policy == Policy::Shared {
+                    shared_workers
+                } else {
+                    cfg.decode_workers
+                }) as f64)
         } else {
             0.0
         },
@@ -295,67 +256,12 @@ pub fn simulate(mut workload: Vec<Request>, cfg: &Config) -> anyhow::Result<Metr
     })
 }
 
-fn start_prefill(
-    r: usize,
-    now: f64,
-    w: usize,
-    work: &[Request],
-    cfg: &Config,
-    free: &mut [f64],
-    busy: &mut f64,
-    waits: &mut Vec<f64>,
-    events: &mut BinaryHeap<Reverse<Timed>>,
-    seq: &mut u64,
-) {
-    let start = now.max(work[r].arrival);
-    let finish = start + work[r].prompt_tokens as f64 / cfg.prefill_tokens_per_second;
-    free[w] = finish;
-    *busy += finish - start;
-    waits.push(start - work[r].arrival);
-    events.push(Reverse(Timed {
-        time: finish,
-        sequence: *seq,
-        event: Event {
-            time: finish,
-            request: r,
-            kind: Kind::PrefillDone,
-        },
-    }));
-    *seq += 1;
-}
-fn start_decode(
-    r: usize,
-    now: f64,
-    w: usize,
-    work: &[Request],
-    cfg: &Config,
-    free: &mut [f64],
-    busy: &mut f64,
-    ttft: &mut Vec<f64>,
-    itl: &mut Vec<f64>,
-    events: &mut BinaryHeap<Reverse<Timed>>,
-    seq: &mut u64,
-) {
-    let rate = cfg.decode_tokens_per_second;
-    let finish = now + work[r].output_tokens as f64 / rate;
-    free[w] = finish;
-    *busy += finish - now;
-    ttft.push(now + 1.0 / rate - work[r].arrival);
-    if work[r].output_tokens > 1 {
-        for _ in 1..work[r].output_tokens {
-            itl.push(1.0 / rate);
-        }
-    }
-    events.push(Reverse(Timed {
-        time: finish,
-        sequence: *seq,
-        event: Event {
-            time: finish,
-            request: r,
-            kind: Kind::DecodeDone,
-        },
-    }));
-    *seq += 1;
+fn earliest(free: &[f64]) -> usize {
+    free.iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(worker, _)| worker)
+        .unwrap()
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Request> {

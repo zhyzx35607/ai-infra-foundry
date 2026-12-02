@@ -8,4 +8,4 @@ cargo run --release -- run --input workload.jsonl --policy load-aware
 cargo run --release -- sweep --input workload.jsonl
 ```
 
-The sweep holds prefill worker count and service rate fixed while increasing decode workers. Metrics are emitted as JSON, one record per configuration. Queue capacity bounds admitted request count. `shared`, `separate`, and `load-aware` are accepted routing policy identifiers. Pool capacities and stage rates are configurable.
+The sweep holds prefill worker count and service rate fixed while increasing decode workers. Metrics are emitted as JSON, one record per configuration. Queue capacity bounds the total number of admitted requests in service or waiting for either stage, and admission reserves capacity for the full request before prefill begins. `separate` uses independent prefill and decode pools. `shared` routes through a combined pool whose workers can perform either stage sequentially. `load-aware` chooses per request between those pools using projected completion times. Pool capacities and stage rates are configurable.

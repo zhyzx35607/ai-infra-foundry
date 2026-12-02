@@ -37,14 +37,14 @@ fn request(id: &str, arrival: f64, prompt: u32, output: u32, deadline: Option<f6
 }
 
 #[test]
-fn routing_policies_produce_distinct_capacity_and_load_aware_improves_route() {
+fn routing_policies_select_shared_or_separate_capacity_by_load() {
     let workload = vec![
         request("a", 0.0, 100, 100, None),
         request("b", 0.0, 100, 1, None),
     ];
     let config = |policy| Config {
         policy,
-        prefill_workers: 1,
+        prefill_workers: 2,
         decode_workers: 1,
         prefill_tokens_per_second: 10.0,
         decode_tokens_per_second: 10.0,
@@ -53,8 +53,8 @@ fn routing_policies_produce_distinct_capacity_and_load_aware_improves_route() {
     let shared = simulate(workload.clone(), &config(Policy::Shared)).unwrap();
     let separate = simulate(workload.clone(), &config(Policy::Separate)).unwrap();
     let aware = simulate(workload, &config(Policy::LoadAware)).unwrap();
-    assert!(shared.makespan_seconds > separate.makespan_seconds);
-    assert!(aware.makespan_seconds <= separate.makespan_seconds);
+    assert!(shared.makespan_seconds < separate.makespan_seconds);
+    assert!(aware.makespan_seconds < separate.makespan_seconds);
 }
 
 #[test]
@@ -79,4 +79,6 @@ fn bounded_admission_rejects_overload_and_deadlines_are_counted() {
     assert_eq!(metrics.rejected, 2);
     assert_eq!(metrics.deadline_misses, 1);
     assert_eq!(metrics.completed, 0);
+    assert_eq!(metrics.prefill_utilization, 0.5);
+    assert_eq!(metrics.mean_time_to_first_token_seconds, 101.0);
 }
