@@ -9,14 +9,14 @@ run() {
 run fixtures/compatible.json > "$tmp/compatible.json"
 run fixtures/compatible.json > "$tmp/compatible-again.json"
 cmp "$tmp/compatible.json" "$tmp/compatible-again.json"
-run fixtures/field-number-reuse.json > "$tmp/reuse.json"
-run fixtures/field-number-reuse.json > "$tmp/reuse-again.json"
+if run fixtures/field-number-reuse.json > "$tmp/reuse.json"; then exit 1; else test "$?" -eq 1; fi
+if run fixtures/field-number-reuse.json > "$tmp/reuse-again.json"; then exit 1; else test "$?" -eq 1; fi
 cmp "$tmp/reuse.json" "$tmp/reuse-again.json"
-run fixtures/wire-type-change.json > "$tmp/wire.json"
-run fixtures/wire-type-change.json > "$tmp/wire-again.json"
+if run fixtures/wire-type-change.json > "$tmp/wire.json"; then exit 1; else test "$?" -eq 1; fi
+if run fixtures/wire-type-change.json > "$tmp/wire-again.json"; then exit 1; else test "$?" -eq 1; fi
 cmp "$tmp/wire.json" "$tmp/wire-again.json"
-run fixtures/enum-evolution.json > "$tmp/enum.json"
-run fixtures/enum-evolution.json > "$tmp/enum-again.json"
+if run fixtures/enum-evolution.json > "$tmp/enum.json"; then exit 1; else test "$?" -eq 1; fi
+if run fixtures/enum-evolution.json > "$tmp/enum-again.json"; then exit 1; else test "$?" -eq 1; fi
 cmp "$tmp/enum.json" "$tmp/enum-again.json"
 python3 - "$tmp" <<'PY'
 import json

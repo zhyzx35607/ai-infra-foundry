@@ -15,6 +15,7 @@ pub struct Field {
     pub kind: String,
     pub cardinality: String,
     pub oneof: Option<String>,
+    pub packed: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -88,6 +89,7 @@ pub struct FieldContext {
     pub kind: String,
     pub cardinality: String,
     pub oneof: Option<String>,
+    pub packed: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -353,7 +355,11 @@ fn parse_declarations(
                                 "parse error: invalid cardinality in {name}.{fname}"
                             )));
                         }
-                        x.to_owned()
+                        if x == "singular" {
+                            "optional".to_owned()
+                        } else {
+                            x.to_owned()
+                        }
                     };
                     let oneof = if proto {
                         f.get("oneofIndex")
@@ -363,12 +369,18 @@ fn parse_declarations(
                     } else {
                         f.get("oneof").and_then(Value::as_str).map(str::to_owned)
                     };
+                    let packed = f
+                        .get("options")
+                        .and_then(|v| v.get("packed"))
+                        .and_then(Value::as_bool)
+                        .or_else(|| f.get("packed").and_then(Value::as_bool));
                     let fld = Field {
                         name: fname.into(),
                         number,
                         kind,
                         cardinality,
                         oneof,
+                        packed,
                     };
                     if fields.insert(number, fld).is_some() {
                         return Err(err(format!(
@@ -556,6 +568,7 @@ fn ctx(f: &Field) -> FieldContext {
         kind: f.kind.clone(),
         cardinality: f.cardinality.clone(),
         oneof: f.oneof.clone(),
+        packed: f.packed,
     }
 }
 fn finding(
@@ -636,6 +649,11 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
                             Some(of),
                             Some(nf),
                         );
+                    }
+                    if of.packed != nf.packed
+                        && (of.cardinality == "repeated" || nf.cardinality == "repeated")
+                    {
+                        finding(&mut out, "packing_changed", "warning", path.clone(), format!("packed encoding changed from {:?} to {:?}; parsers should accept both encodings", of.packed, nf.packed), Some(of), Some(nf));
                     }
                     if of.oneof != nf.oneof {
                         finding(

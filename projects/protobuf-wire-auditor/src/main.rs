@@ -137,10 +137,30 @@ fn run() -> Result<(), i32> {
     }
 }
 fn run_compare(args: &[String]) -> Result<(), i32> {
-    if args.len() != 4 || args[2] != "--candidate" {
-        eprintln!("usage: protobuf-wire-auditor compare BASELINE.json --candidate CANDIDATE.json");
-        return Err(2);
+    let mut baseline = None;
+    let mut candidate = None;
+    let mut fail_on_breaking = true;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--candidate" => {
+                index += 1;
+                candidate = args.get(index).cloned();
+            }
+            "--fail-on-breaking" => fail_on_breaking = true,
+            "--allow-breaking" => fail_on_breaking = false,
+            value if baseline.is_none() => baseline = Some(value.to_owned()),
+            _ => {
+                eprintln!("usage: protobuf-wire-auditor compare BASELINE --candidate CANDIDATE [--allow-breaking]");
+                return Err(2);
+            }
+        }
+        index += 1;
     }
+    let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
+        eprintln!("usage: protobuf-wire-auditor compare BASELINE --candidate CANDIDATE [--allow-breaking]");
+        return Err(2);
+    };
     let read = |path: &str| -> Result<Vec<u8>, i32> {
         let file = File::open(path).map_err(|e| {
             eprintln!("{path}: {e}");
@@ -162,20 +182,24 @@ fn run_compare(args: &[String]) -> Result<(), i32> {
         }
         Ok(bytes)
     };
-    let old = protobuf_wire_auditor::compat::parse_descriptor(&read(&args[1])?).map_err(|e| {
+    let old = protobuf_wire_auditor::compat::parse_descriptor(&read(&baseline)?).map_err(|e| {
         eprintln!("baseline: {e}");
         2
     })?;
-    let new = protobuf_wire_auditor::compat::parse_descriptor(&read(&args[3])?).map_err(|e| {
+    let new = protobuf_wire_auditor::compat::parse_descriptor(&read(&candidate)?).map_err(|e| {
         eprintln!("candidate: {e}");
         2
     })?;
+    let report = protobuf_wire_auditor::compat::report(&old, &new);
     println!(
         "{}",
-        serde_json::to_string_pretty(&protobuf_wire_auditor::compat::report(&old, &new))
-            .expect("report serialization")
+        serde_json::to_string_pretty(&report).expect("report serialization")
     );
-    Ok(())
+    if fail_on_breaking && (!report.old_to_new.compatible || !report.new_to_old.compatible) {
+        Err(1)
+    } else {
+        Ok(())
+    }
 }
 fn print_error(error: Error) {
     println!(
