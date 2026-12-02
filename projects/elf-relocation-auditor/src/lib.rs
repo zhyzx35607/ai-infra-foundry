@@ -65,6 +65,7 @@ pub struct Symbol {
 #[derive(Serialize)]
 pub struct Relocation {
     pub section: usize,
+    pub record_file_offset: u64,
     pub offset: u64,
     pub relocation_type: u32,
     pub symbol_index: usize,
@@ -81,6 +82,7 @@ pub struct Report {
     pub sections: Vec<Section>,
     pub symbols: Vec<Symbol>,
     pub relocations: Vec<Relocation>,
+    pub dynamic_dependencies: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 fn diag(
@@ -128,6 +130,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         sections: vec![],
         symbols: vec![],
         relocations: vec![],
+        dynamic_dependencies: vec![],
         diagnostics: vec![],
     };
     if data.len() < 4 {
@@ -223,9 +226,10 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         )
     };
     let minsh = if is64 { 64 } else { 40 };
+    let table_bytes = u64::from(shentsize).checked_mul(u64::from(shnum));
     if shnum as usize > MAX_SECTIONS
         || (shentsize as usize) < minsh
-        || (shnum > 0 && range(data, shoff, u64::from(shentsize) * u64::from(shnum)).is_none())
+        || (shnum > 0 && table_bytes.and_then(|n| range(data, shoff, n)).is_none())
     {
         diag(
             &mut diagnostics,
@@ -314,6 +318,86 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
             size: s.size,
         });
     }
+    let mut dynamic_dependencies = Vec::new();
+    for (di, section) in raw.iter().enumerate().filter(|(_, s)| s.typ == 6) {
+        let min = if is64 { 16usize } else { 8usize };
+        let entry_size = usize::try_from(section.entsize).ok();
+        if entry_size.is_none_or(|n| {
+            n < min
+                || n == 0
+                || section.size % n as u64 != 0
+                || section.size / n as u64 > max_records as u64
+        }) {
+            diag(
+                &mut diagnostics,
+                "invalid_dynamic_table",
+                "dynamic entry size or count is invalid",
+                Some(di),
+                Some(section.off),
+            );
+            continue;
+        }
+        let Some(bytes) = range(data, section.off, section.size) else {
+            diag(
+                &mut diagnostics,
+                "dynamic_table_out_of_range",
+                "dynamic table exceeds file bounds",
+                Some(di),
+                Some(section.off),
+            );
+            continue;
+        };
+        let Some(strings_section) = raw.get(section.link as usize).filter(|s| s.typ == 3) else {
+            diag(
+                &mut diagnostics,
+                "invalid_dynamic_string_table",
+                "dynamic section links to an invalid string table",
+                Some(di),
+                None,
+            );
+            continue;
+        };
+        let Some(strings) = range(data, strings_section.off, strings_section.size) else {
+            diag(
+                &mut diagnostics,
+                "dynamic_string_table_out_of_range",
+                "dynamic strings exceed file bounds",
+                Some(section.link as usize),
+                Some(strings_section.off),
+            );
+            continue;
+        };
+        let n = entry_size.expect("validated entry size");
+        for (index, entry) in bytes.chunks_exact(n).enumerate() {
+            let tag = if is64 {
+                endian.u64(&entry[..8]) as i64
+            } else {
+                i64::from(endian.u32(&entry[..4]) as i32)
+            };
+            if tag == 0 {
+                break;
+            }
+            if tag == 1 {
+                let value = if is64 {
+                    endian.u64(&entry[8..16])
+                } else {
+                    u64::from(endian.u32(&entry[4..8]))
+                };
+                let name = cstr(strings, value as usize);
+                if name.is_empty() {
+                    diag(
+                        &mut diagnostics,
+                        "invalid_dynamic_dependency",
+                        "DT_NEEDED has an invalid or empty string",
+                        Some(di),
+                        Some(section.off + (index * n) as u64),
+                    );
+                } else {
+                    dynamic_dependencies.push(name);
+                }
+            }
+        }
+    }
     let mut symbols = Vec::new();
     let mut sym_lookup: HashMap<(usize, usize), String> = HashMap::new();
     let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
@@ -323,7 +407,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         .filter(|(_, s)| s.typ == 2 || s.typ == 11)
     {
         let min = if is64 { 24 } else { 16 };
-        if t.entsize < min as u64
+        if usize::try_from(t.entsize).ok().is_none_or(|n| n < min)
             || t.entsize == 0
             || t.size % t.entsize != 0
             || t.size / t.entsize > max_records as u64
@@ -377,7 +461,10 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
             );
             continue;
         };
-        for (si, b) in bytes.chunks_exact(t.entsize as usize).enumerate() {
+        for (si, b) in bytes
+            .chunks_exact(usize::try_from(t.entsize).expect("validated entry size"))
+            .enumerate()
+        {
             let (no, info, shndx, value, size) = if is64 {
                 (
                     endian.u32(&b[0..4]),
@@ -446,7 +533,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         } else {
             8
         };
-        if rel.entsize < min
+        if usize::try_from(rel.entsize).ok().is_none_or(|n| n < min)
             || rel.entsize == 0
             || rel.size % rel.entsize != 0
             || rel.size / rel.entsize > max_records as u64
@@ -500,7 +587,10 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
                 None,
             );
         }
-        for b in bytes.chunks_exact(rel.entsize as usize) {
+        for (record_index, b) in bytes
+            .chunks_exact(usize::try_from(rel.entsize).expect("validated entry size"))
+            .enumerate()
+        {
             let (off, info) = if is64 {
                 (endian.u64(&b[0..8]), endian.u64(&b[8..16]))
             } else {
@@ -544,6 +634,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
             }
             relocations.push(Relocation {
                 section: ri,
+                record_file_offset: rel.off + (record_index as u64) * rel.entsize,
                 offset: off,
                 relocation_type: ty,
                 symbol_index: si,
@@ -584,6 +675,7 @@ pub fn inspect_with_limits(data: &[u8], max_records: usize) -> Report {
         sections,
         symbols,
         relocations,
+        dynamic_dependencies,
         diagnostics,
     }
 }
