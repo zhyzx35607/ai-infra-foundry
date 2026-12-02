@@ -1,0 +1,1 @@
+{"replicas":3,"max_surge":1,"max_unavailable":0,"readiness_seconds":10,"termination_grace_seconds":30}
