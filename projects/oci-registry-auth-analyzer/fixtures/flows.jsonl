@@ -1,0 +1,2 @@
+{"headers":["Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:pull\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:push\",scope=\"repository:../bad:pull\""]}
+{"headers":["Basic realm=\"legacy login\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/base:pull,push\""]}

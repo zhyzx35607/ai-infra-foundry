@@ -1,0 +1,17 @@
+[package]
+name = "oci-registry-auth-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Offline OCI registry authentication challenge and scope analyzer"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[lib]
+name = "oci_registry_auth_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oci-registry-auth-analyzer"
+path = "src/main.rs"
