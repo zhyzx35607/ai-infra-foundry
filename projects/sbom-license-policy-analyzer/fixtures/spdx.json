@@ -1,0 +1,15 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "packages": [
+    {
+      "name": "permissive-lib",
+      "versionInfo": "1.2.3",
+      "SPDXID": "SPDXRef-PermissiveLib",
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "externalRefs": [
+        { "referenceType": "purl", "referenceLocator": "pkg:cargo/permissive-lib@1.2.3" }
+      ]
+    }
+  ]
+}
