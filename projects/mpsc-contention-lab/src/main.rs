@@ -1,4 +1,4 @@
-use mpsc_contention_lab::{BoundedMpsc, Queue, SeededWorkload, Strategy};
+use mpsc_contention_lab::{BoundedMpsc, Queue, SeededWorkload, Strategy, Timed};
 use std::env;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,7 +99,9 @@ fn parse_args() -> Result<Config, String> {
     };
     let mut args = env::args().skip(1);
     while let Some(key) = args.next() {
-        let value = args.next().ok_or_else(|| format!("missing value for {key}"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {key}"))?;
         match key.as_str() {
             "--capacity" => config.capacity = parse_num(&key, &value)?,
             "--producers" => config.producers = parse_num(&key, &value)?,
@@ -139,24 +141,34 @@ fn parse_args() -> Result<Config, String> {
 }
 
 fn parse_num<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
-    value.parse().map_err(|_| format!("invalid value for {key}"))
+    value
+        .parse()
+        .map_err(|_| format!("invalid value for {key}"))
 }
 
 fn run(config: Config) -> Result<Report, Box<dyn Error>> {
-    let queue = Arc::new(Queue::<Vec<u8>>::new(config.capacity, config.strategy)?);
+    let queue = Arc::new(Queue::<Timed<Vec<u8>>>::new(
+        config.capacity,
+        config.strategy,
+    )?);
     let running = Arc::new(AtomicBool::new(true));
     let start_gate = Arc::new(Barrier::new(config.producers + 2));
     let peak = Arc::new(AtomicUsize::new(0));
     let latency = Arc::new(Mutex::new([0usize; 16]));
     let counts = (0..config.producers)
-        .map(|_| Arc::new(ProducerCounts {
-            accepted: AtomicUsize::new(0),
-            dropped: AtomicUsize::new(0),
-            retries: AtomicUsize::new(0),
-        }))
+        .map(|_| {
+            Arc::new(ProducerCounts {
+                accepted: AtomicUsize::new(0),
+                dropped: AtomicUsize::new(0),
+                retries: AtomicUsize::new(0),
+            })
+        })
         .collect::<Vec<_>>();
     let requested = (0..config.producers)
-        .map(|producer| config.operations / config.producers + usize::from(producer < config.operations % config.producers))
+        .map(|producer| {
+            config.operations / config.producers
+                + usize::from(producer < config.operations % config.producers)
+        })
         .collect::<Vec<_>>();
     let run_start = Instant::now();
     let consumer = {
@@ -170,11 +182,14 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
             gate.wait();
             let mut consumed = 0usize;
             while running.load(Ordering::Acquire) || queue.len() > 0 {
-                let before = Instant::now();
-                if queue.try_pop().is_some() {
-                    let elapsed = before.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if let Some(item) = queue.try_pop() {
+                    std::hint::black_box(item.value);
+                    let elapsed =
+                        item.enqueued_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     let bucket = histogram_bucket(elapsed);
-                    latency.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[bucket] += 1;
+                    latency
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)[bucket] += 1;
                     consumed += 1;
                     if !pause.is_zero() {
                         thread::sleep(pause);
@@ -197,18 +212,24 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         let pattern = config.pattern;
         let burst_size = config.burst_size;
         let block_on_full = config.block_on_full;
+        let peak = Arc::clone(&peak);
         let worker = thread::spawn(move || {
             let mut rng = SeededWorkload::new(seed);
             gate.wait();
             for operation in 0..count {
-                if matches!(pattern, Pattern::Burst) && operation % burst_size == 0 {
+                if matches!(pattern, Pattern::Burst) && operation > 0 && operation % burst_size == 0
+                {
                     thread::yield_now();
                 }
-                let mut payload = rng.payload(payload_size);
+                let mut payload = Timed {
+                    enqueued_at: Instant::now(),
+                    value: rng.payload(payload_size),
+                };
                 loop {
                     match queue.try_push(payload) {
                         Ok(()) => {
                             counts.accepted.fetch_add(1, Ordering::Relaxed);
+                            peak.fetch_max(queue.len(), Ordering::Relaxed);
                             break;
                         }
                         Err(mpsc_contention_lab::PushError::Full(value)) if block_on_full => {
@@ -245,10 +266,34 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         })
         .collect::<Vec<_>>();
     let accepted = producer_fairness.iter().map(|entry| entry.accepted).sum();
-    let dropped_full = producer_fairness.iter().map(|entry| entry.dropped_full).sum();
-    let blocked_retries = producer_fairness.iter().map(|entry| entry.blocked_retries).sum();
-    let mut histogram = latency.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bounds = [50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 10_000_000, 100_000_000];
+    let dropped_full = producer_fairness
+        .iter()
+        .map(|entry| entry.dropped_full)
+        .sum();
+    let blocked_retries = producer_fairness
+        .iter()
+        .map(|entry| entry.blocked_retries)
+        .sum();
+    let mut histogram = latency
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bounds = [
+        50,
+        100,
+        200,
+        500,
+        1_000,
+        2_000,
+        5_000,
+        10_000,
+        20_000,
+        50_000,
+        100_000,
+        500_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+    ];
     let latency_histogram = histogram
         .iter_mut()
         .enumerate()
@@ -275,7 +320,11 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
         pattern: config.pattern.name(),
         burst_size: config.burst_size,
         consumer_pause_us: config.consumer_pause_us,
-        backpressure: if config.block_on_full { "block" } else { "drop" },
+        backpressure: if config.block_on_full {
+            "block"
+        } else {
+            "drop"
+        },
         elapsed_ns: elapsed.as_nanos(),
         throughput_ops_per_second: accepted as f64 / elapsed.as_secs_f64(),
         accepted,
@@ -289,15 +338,42 @@ fn run(config: Config) -> Result<Report, Box<dyn Error>> {
 }
 
 fn histogram_bucket(ns: u64) -> usize {
-    const BOUNDS: [u64; 15] = [50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 10_000_000, 100_000_000];
+    const BOUNDS: [u64; 15] = [
+        50,
+        100,
+        200,
+        500,
+        1_000,
+        2_000,
+        5_000,
+        10_000,
+        20_000,
+        50_000,
+        100_000,
+        500_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+    ];
     BOUNDS.iter().position(|bound| ns <= *bound).unwrap_or(15)
 }
 
 impl Report {
     fn to_json(&self) -> String {
-        let histogram = self.latency_histogram.iter().map(|bucket| {
-            format!("{{\"upper_bound_ns\":{},\"count\":{}}}", bucket.upper_bound_ns.map_or("null".to_string(), |value| value.to_string()), bucket.count)
-        }).collect::<Vec<_>>().join(",");
+        let histogram = self
+            .latency_histogram
+            .iter()
+            .map(|bucket| {
+                format!(
+                    "{{\"upper_bound_ns\":{},\"count\":{}}}",
+                    bucket
+                        .upper_bound_ns
+                        .map_or("null".to_string(), |value| value.to_string()),
+                    bucket.count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let producers = self.producer_fairness.iter().map(|producer| {
             format!("{{\"producer_id\":{},\"requested\":{},\"accepted\":{},\"dropped_full\":{},\"blocked_retries\":{}}}", producer.producer_id, producer.requested, producer.accepted, producer.dropped_full, producer.blocked_retries)
         }).collect::<Vec<_>>().join(",");
@@ -309,8 +385,8 @@ fn main() {
     match parse_args().and_then(|config| run(config).map_err(|error| error.to_string())) {
         Ok(report) => println!("{}", report.to_json()),
         Err(error) => {
-        eprintln!("{error}\nusage: mpsc-contention-lab [--capacity N --producers N --ops N --payload-size N --pattern steady|burst --burst-size N --consumer-pause-us N --backpressure drop|block --strategy mutex|spin --seed N]");
-        std::process::exit(2);
+            eprintln!("{error}\nusage: mpsc-contention-lab [--capacity N --producers N --ops N --payload-size N --pattern steady|burst --burst-size N --consumer-pause-us N --backpressure drop|block --strategy mutex|spin --seed N]");
+            std::process::exit(2);
         }
     }
 }

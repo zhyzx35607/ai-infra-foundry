@@ -2,6 +2,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Strategy {
@@ -47,6 +48,13 @@ pub trait BoundedMpsc<T>: Send + Sync {
     fn try_pop(&self) -> Option<T>;
 }
 
+/// An item annotated with its enqueue timestamp for queue-wait measurements.
+#[derive(Debug)]
+pub struct Timed<T> {
+    pub enqueued_at: Instant,
+    pub value: T,
+}
+
 /// Selects a synchronization strategy over the same bounded FIFO semantics.
 pub struct Queue<T> {
     capacity: usize,
@@ -72,7 +80,10 @@ impl<T> Queue<T> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<T>> {
         match self.strategy {
-            Strategy::Mutex => self.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            Strategy::Mutex => self
+                .items
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             Strategy::Spin => loop {
                 match self.items.try_lock() {
                     Ok(guard) => break guard,
@@ -147,7 +158,10 @@ mod tests {
             assert_eq!(queue.try_pop(), Some(4));
             assert_eq!(queue.try_pop(), Some(5));
         }
-        assert_eq!(Queue::<u8>::new(0, Strategy::Mutex).err(), Some(QueueError::ZeroCapacity));
+        assert_eq!(
+            Queue::<u8>::new(0, Strategy::Mutex).err(),
+            Some(QueueError::ZeroCapacity)
+        );
     }
 
     #[test]
