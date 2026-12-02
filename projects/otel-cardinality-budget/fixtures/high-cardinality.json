@@ -1,0 +1,16 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}, {"key": "deployment.environment", "value": {"stringValue": "prod"}}]},
+      "scopeMetrics": [
+        {"scope": {"name": "example"}, "metrics": [
+          {"name": "http.server.request.duration", "unit": "s", "histogram": {"dataPoints": [
+            {"attributes": [{"key": "http.route", "value": {"stringValue": "/orders/{id}"}}, {"key": "customer.id", "value": {"stringValue": "cust-001"}}], "count": "2", "sum": 0.4, "bucketCounts": [0, 1, 1], "explicitBounds": [0.1, 1.0], "timeUnixNano": "1000000000"},
+            {"attributes": [{"key": "http.route", "value": {"stringValue": "/orders/{id}"}}, {"key": "customer.id", "value": {"stringValue": "cust-002"}}], "count": "1", "sum": 0.2, "bucketCounts": [0, 1, 0], "explicitBounds": [0.1, 1.0], "timeUnixNano": "2000000000"},
+            {"attributes": [{"key": "http.route", "value": {"stringValue": "/cart"}}, {"key": "customer.id", "value": {"stringValue": "cust-003"}}], "count": "1", "sum": 0.1, "bucketCounts": [1, 0, 0], "explicitBounds": [0.1, 1.0], "timeUnixNano": "3000000000"}
+          ]}}
+        ]}
+      ]
+    }
+  ]
+}
