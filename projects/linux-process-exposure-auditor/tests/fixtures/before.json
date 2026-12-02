@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.0",
+  "processes": [{
+    "pid": 42,
+    "capabilities": {"effective": [], "permitted": ["CAP_NET_ADMIN", "CAP_SYS_ADMIN"], "inheritable": [], "bounding": ["CAP_NET_ADMIN", "CAP_SYS_ADMIN"]},
+    "namespaces": {"user": "user:[1]", "mnt": "mnt:[1]", "pid": null, "net": "net:[1]", "ipc": null, "uts": null, "cgroup": null, "time": null},
+    "uid_map": [{"inside": 0, "outside": 1000, "length": 1}]
+  }]
+}

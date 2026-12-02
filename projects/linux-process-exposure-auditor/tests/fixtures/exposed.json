@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "processes": [
+    {
+      "pid": 12,
+      "name": "worker",
+      "capabilities": {
+        "effective": ["CAP_SYS_ADMIN", "CAP_NET_ADMIN"],
+        "permitted": ["CAP_SYS_ADMIN", "CAP_NET_ADMIN"],
+        "inheritable": [],
+        "bounding": ["CAP_SYS_ADMIN", "CAP_NET_ADMIN"],
+        "ambient": []
+      },
+      "namespaces": {"user": "user:[4026533001]", "mnt": "mnt:[4026533002]", "pid": null, "net": "net:[4026533003]", "ipc": null, "uts": null, "cgroup": null, "time": null},
+      "uid_map": [{"inside": 0, "outside": 100000, "length": 65536}]
+    },
+    {
+      "pid": 13,
+      "capabilities": {"effective": [], "permitted": [], "inheritable": [], "bounding": [], "ambient": []},
+      "namespaces": {"user": "user:[4026533004]", "mnt": null, "pid": null, "net": null, "ipc": null, "uts": null, "cgroup": null, "time": null}
+    }
+  ]
+}

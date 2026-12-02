@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/linux-process-exposure-auditor/schema-v1.json",
+  "title": "Linux process exposure snapshot",
+  "type": "object",
+  "required": ["schema_version", "processes"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "captured_at": {"type": "string"},
+    "processes": {"type": "array", "items": {"$ref": "#/$defs/process"}}
+  },
+  "$defs": {
+    "id": {"type": ["string", "integer"]},
+    "idMap": {"type": "array", "items": {"type": "object", "required": ["inside", "outside", "length"], "properties": {"inside": {"type": "integer", "minimum": 0}, "outside": {"type": "integer", "minimum": 0}, "length": {"type": "integer", "minimum": 1}}, "additionalProperties": false}},
+    "process": {"type": "object", "required": ["pid", "capabilities", "namespaces", "uid_map"], "properties": {
+      "pid": {"type": "integer", "minimum": 0}, "name": {"type": "string"},
+      "capabilities": {"type": "object", "properties": {"effective": {"$ref": "#/$defs/capSet"}, "permitted": {"$ref": "#/$defs/capSet"}, "inheritable": {"$ref": "#/$defs/capSet"}, "bounding": {"$ref": "#/$defs/capSet"}, "ambient": {"$ref": "#/$defs/capSet"}}, "additionalProperties": false},
+      "namespaces": {"type": "object", "properties": {"user": {"$ref": "#/$defs/id"}, "mnt": {"$ref": "#/$defs/id"}, "pid": {"$ref": "#/$defs/id"}, "net": {"$ref": "#/$defs/id"}, "ipc": {"$ref": "#/$defs/id"}, "uts": {"$ref": "#/$defs/id"}, "cgroup": {"$ref": "#/$defs/id"}, "time": {"$ref": "#/$defs/id"}}, "additionalProperties": false},
+      "uid_map": {"$ref": "#/$defs/idMap"}
+    }, "additionalProperties": false},
+    "capSet": {"type": "array", "items": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 40}, {"type": "string", "pattern": "^CAP_[A-Z0-9_]+$"}]}}
+  },
+  "additionalProperties": false
+}
