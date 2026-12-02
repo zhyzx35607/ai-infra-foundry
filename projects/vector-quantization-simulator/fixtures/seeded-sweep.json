@@ -1,0 +1,1 @@
+{"memory_budget_bytes":1000,"k":2,"scalar_bits":[1,4,8],"product_bits":[1,2],"subvectors":[1,2,4],"iterations":4}
