@@ -140,6 +140,9 @@ pub struct TensorInfo {
 pub struct Report {
     pub file_size: u64,
     pub header_bytes: u64,
+    pub payload_bytes: u64,
+    pub dtype_totals: BTreeMap<String, usize>,
+    pub estimated_payload_bytes: u64,
     pub metadata: Value,
     pub tensors: Vec<TensorInfo>,
     pub diagnostics: Vec<Diagnostic>,
@@ -495,9 +498,20 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             tensor.checksum_fnv1a64 = Some(format!("{hash:016x}"));
         }
     }
+    let mut dtype_totals = BTreeMap::new();
+    let mut estimated_payload_bytes = 0u64;
+    for tensor in &tensors {
+        *dtype_totals.entry(tensor.dtype.clone()).or_insert(0) += 1;
+        estimated_payload_bytes = estimated_payload_bytes
+            .checked_add(tensor.byte_length)
+            .ok_or_else(|| fail("size_overflow", "aggregate tensor byte size overflows u64"))?;
+    }
     Ok(Report {
         file_size,
         header_bytes,
+        payload_bytes: payload_len,
+        dtype_totals,
+        estimated_payload_bytes,
         metadata,
         tensors,
         diagnostics,

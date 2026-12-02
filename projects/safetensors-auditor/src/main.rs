@@ -2,9 +2,13 @@ use safetensors_auditor::{inspect, inspect_index, AuditError, Diagnostic, Limits
 use serde::Serialize;
 use std::{
     env, fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct FileResult {
@@ -84,7 +88,7 @@ fn main() -> ExitCode {
                 println!("usage: safetensors-auditor [--json|--jsonl] [--metadata-keys KEY[,KEY...]] [--checksum] [--max-header-bytes N] [--max-tensors N] [--max-dimensions N] [--max-metadata-bytes N] [--fail-on never|duplicate|error] FILE_OR_DIRECTORY...");
                 return ExitCode::SUCCESS;
             }
-            _ if arg.starts_with('-') => return usage(),
+            _ if arg.starts_with('-') && arg != "-" => return usage(),
             _ => paths.push(arg),
         }
     }
@@ -109,10 +113,29 @@ fn main() -> ExitCode {
         }
     }
     for path in &expanded {
-        match fs::File::open(path)
+        let stdin_path = if path == Path::new("-") {
+            match spool_stdin(limits.max_file_bytes) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    summary.files.push(FileResult {
+                        path: "-".to_owned(),
+                        report: None,
+                        diagnostics: vec![error.0],
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let input_path = stdin_path.as_deref().unwrap_or(path);
+        let result = fs::File::open(input_path)
             .map_err(AuditError::from)
-            .and_then(|file| inspect(file, &limits))
-        {
+            .and_then(|file| inspect(file, &limits));
+        if let Some(temp_path) = stdin_path {
+            let _ = fs::remove_file(temp_path);
+        }
+        match result {
             Ok(mut report) => {
                 if let (Some(keys), Some(metadata)) =
                     (&metadata_keys, report.metadata.as_object_mut())
@@ -197,11 +220,70 @@ fn expand_paths(paths: &[String]) -> std::io::Result<Vec<PathBuf>> {
     }
     let mut output = Vec::new();
     for path in paths {
+        if path == "-" {
+            output.push(PathBuf::from("-"));
+            continue;
+        }
         visit(Path::new(path), &mut output)?;
     }
     output.sort();
     output.dedup();
     Ok(output)
+}
+
+fn spool_stdin(max_file_bytes: u64) -> Result<PathBuf, AuditError> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&directory).map_err(AuditError::from)?;
+    let (path, mut file) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "stdin-{}-{sequence}.safetensors",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(AuditError::from(error)),
+        }
+    };
+    let mut stdin = io::stdin().lock();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let result = (|| {
+        loop {
+            let count = stdin.read(&mut buffer).map_err(AuditError::from)?;
+            if count == 0 {
+                break;
+            }
+            total = total.checked_add(count as u64).ok_or_else(|| {
+                AuditError(safetensors_auditor::Diagnostic {
+                    code: "file_limit",
+                    message: "stdin length overflows u64".to_owned(),
+                    offset: None,
+                    range: None,
+                })
+            })?;
+            if total > max_file_bytes {
+                return Err(AuditError(safetensors_auditor::Diagnostic {
+                    code: "file_limit",
+                    message: format!("stdin exceeds file limit {max_file_bytes}"),
+                    offset: None,
+                    range: None,
+                }));
+            }
+            file.write_all(&buffer[..count]).map_err(AuditError::from)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 fn print_summary(summary: &Summary) {

@@ -46,6 +46,9 @@ fn accepts_valid_tensor_and_rejects_corruption_classes() {
     );
     let report = inspect(Cursor::new(good), &Limits::default()).unwrap();
     assert_eq!(report.tensors[0].byte_length, 8);
+    assert_eq!(report.payload_bytes, 8);
+    assert_eq!(report.dtype_totals.get("F32"), Some(&1));
+    assert_eq!(report.estimated_payload_bytes, 8);
 
     let cases = [
         (file("{", &[]), "truncated_json"),
