@@ -1,0 +1,1 @@
+{"schema_version":1,"module":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"demo-copy"},"runtime":{"engine":"example","engine_version":"1.1","abi":"wasm32-v1","features":["bulk-memory","simd"]},"imports":[],"memory":{"pages":3,"maximum_pages":10,"shared":false,"memory64":false},"snapshot_version":1}

@@ -1,0 +1,1 @@
+{"schema_version":1,"module":{"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"demo"},"runtime":{"engine":"other","engine_version":"1.0","abi":"wasm32-v2","features":[]},"imports":[],"memory":{"pages":2,"maximum_pages":8,"shared":true,"memory64":false},"snapshot_version":2}
