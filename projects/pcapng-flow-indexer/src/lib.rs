@@ -303,8 +303,7 @@ pub fn read_capture<R: Read>(mut input: R, limits: Limits) -> io::Result<Capture
         let is_shb = first[..4] == [0x0a, 0x0d, 0x0d, 0x0a];
         if is_shb {
             let mut bom = [0; 4];
-            let mut section_len = [0; 4];
-            if input.read_exact(&mut bom).is_err() || input.read_exact(&mut section_len).is_err() {
+            if input.read_exact(&mut bom).is_err() {
                 out.truncated = true;
                 out.diagnostics.push(Diagnostic {
                     offset,
@@ -323,7 +322,7 @@ pub fn read_capture<R: Read>(mut input: R, limits: Limits) -> io::Result<Capture
                     break;
                 }
             };
-            let len = e.u32(&section_len) as usize;
+            let len = e.u32(&first[4..8]) as usize;
             if len < 28 || !len.is_multiple_of(4) {
                 out.diagnostics.push(Diagnostic {
                     offset,
@@ -344,8 +343,7 @@ pub fn read_capture<R: Read>(mut input: R, limits: Limits) -> io::Result<Capture
             let mut v = vec![0; len];
             v[..8].copy_from_slice(&first);
             v[8..12].copy_from_slice(&bom);
-            v[12..16].copy_from_slice(&section_len);
-            if len > 16 && input.read_exact(&mut v[16..]).is_err() {
+            if input.read_exact(&mut v[12..]).is_err() {
                 out.truncated = true;
                 out.diagnostics.push(Diagnostic {
                     offset,
@@ -361,7 +359,7 @@ pub fn read_capture<R: Read>(mut input: R, limits: Limits) -> io::Result<Capture
                 break;
             }
             endian = Some(e);
-            if e.u16(&v[16..18]) != 1 {
+            if e.u16(&v[12..14]) != 1 {
                 out.diagnostics.push(Diagnostic {
                     offset,
                     message: "unsupported pcapng major version".into(),
@@ -563,6 +561,7 @@ mod tests {
         v.extend(w16(1, e));
         v.extend(w16(0, e));
         v.extend(w32(u32::MAX, e));
+        v.extend(w32(0, e));
         v.extend(w32(len, e));
         v
     }
