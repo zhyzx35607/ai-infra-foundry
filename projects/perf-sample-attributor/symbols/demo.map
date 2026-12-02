@@ -1,0 +1,4 @@
+# MODULE ADDRESS NAME
+app 0x100 start_request
+app 0x110 parse_payload
+libc.so 0x20 malloc

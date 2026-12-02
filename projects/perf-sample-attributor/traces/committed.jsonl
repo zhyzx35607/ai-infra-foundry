@@ -1,0 +1,7 @@
+{"version":1,"type":"process","ts":1000,"pid":42,"name":"api-worker"}
+{"version":1,"type":"thread","ts":1001,"pid":42,"tid":7}
+{"version":1,"type":"sample","ts":1010,"pid":42,"tid":7,"frames":[{"module":"app","addr":256},{"module":"app","addr":272},{"module":"libc.so","addr":32}]}
+{"version":1,"type":"sample","ts":1020,"pid":42,"tid":7,"frames":[{"module":"app","addr":256},{"module":"missing.so","addr":1536}]}
+{"version":1,"type":"lost","ts":1030,"count":3}
+{"version":1,"type":"sample","ts":1040,"pid":42,"tid":7,"frames":[{"module":"missing.so","addr":2048}]}
+{"version":1,"type":"sample","ts":10,"pid":42,"tid":7,"frames":[{"module":"app","addr":256}]}

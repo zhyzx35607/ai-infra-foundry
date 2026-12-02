@@ -1,0 +1,8 @@
+[package]
+name = "perf-sample-attributor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded offline CPU sampling trace attribution engine"
+license = "MIT"
+
+[dependencies]
