@@ -9,7 +9,12 @@ fn cli_emits_one_result_per_file_and_continues_after_diagnostics() {
     let good_b = dir.join("b.parquet");
     let index = dir.join("index.parquet");
     let generator = env!("CARGO_BIN_EXE_fixture-gen");
-    for (path, mode) in [(&good_a, None), (&bad, Some("bad-range")), (&good_b, None), (&index, Some("page-index"))] {
+    for (path, mode) in [
+        (&good_a, None),
+        (&bad, Some("bad-range")),
+        (&good_b, None),
+        (&index, Some("page-index")),
+    ] {
         let mut command = Command::new(generator);
         command.arg(path);
         if let Some(mode) = mode {
@@ -30,9 +35,15 @@ fn cli_emits_one_result_per_file_and_continues_after_diagnostics() {
         .unwrap();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["diagnostics"].as_array().unwrap().len(), 0);
-    assert_eq!(lines[1]["diagnostics"][0]["code"], "PARQUET_CHUNK_OUT_OF_BOUNDS");
+    assert_eq!(
+        lines[1]["diagnostics"][0]["code"],
+        "PARQUET_CHUNK_OUT_OF_BOUNDS"
+    );
     assert_eq!(lines[2]["diagnostics"].as_array().unwrap().len(), 0);
-    assert_eq!(lines[3]["diagnostics"][0]["code"], "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS");
+    assert_eq!(
+        lines[3]["diagnostics"][0]["code"],
+        "PARQUET_PAGE_INDEX_OUT_OF_BOUNDS"
+    );
 
     let limited = Command::new(env!("CARGO_BIN_EXE_parquet-page-auditor"))
         .args(["--max-metadata-bytes", "0"])

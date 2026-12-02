@@ -47,6 +47,7 @@ pub struct ColumnChunk {
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
+    pub schema_version: u32,
     pub file: String,
     pub file_size: u64,
     pub footer_start: Option<u64>,
@@ -110,6 +111,7 @@ pub fn audit_reader_with_limits<R: Read + Seek>(
     limits: Limits,
 ) -> Result<Report, AuditError> {
     let mut out = Report {
+        schema_version: 1,
         file: name,
         file_size: size,
         footer_start: None,
@@ -202,7 +204,201 @@ pub fn audit_reader_with_limits<R: Read + Seek>(
         out.diagnostics
             .push(diag("PARQUET_MALFORMED_METADATA", e, start, size - 8));
     }
+    inspect_pages(r, &mut out, start)?;
     Ok(out)
+}
+
+fn inspect_pages<R: Read + Seek>(
+    r: &mut R,
+    out: &mut Report,
+    footer: u64,
+) -> Result<(), AuditError> {
+    for chunk in &out.chunks {
+        if chunk.compressed_size == 0 || chunk.file_offset < 4 {
+            continue;
+        }
+        let mut at = chunk.file_offset;
+        let end = at.saturating_add(chunk.compressed_size).min(footer);
+        let mut pages = 0usize;
+        while at < end && pages < 100_000 {
+            pages += 1;
+            r.seek(SeekFrom::Start(at))?;
+            let mut header = Vec::with_capacity(16);
+            let mut decoded = None;
+            for _ in 0..64 {
+                let mut b = [0u8; 1];
+                if r.read(&mut b)? == 0 {
+                    break;
+                }
+                header.push(b[0]);
+                if let Ok((n, payload)) = page_header_len(&header) {
+                    decoded = Some((n, payload));
+                    break;
+                }
+            }
+            let Some((header_len, payload_len)) = decoded else {
+                out.diagnostics.push(diag(
+                    "PARQUET_PAGE_HEADER_MALFORMED",
+                    "page header is malformed or exceeds the 64-byte framing limit",
+                    at,
+                    (at + header.len() as u64).min(end),
+                ));
+                break;
+            };
+            let next = at
+                .saturating_add(header_len as u64)
+                .saturating_add(payload_len);
+            if next > end {
+                out.diagnostics.push(diag(
+                    "PARQUET_PAGE_TRUNCATED",
+                    "page header declares payload beyond its column chunk",
+                    at,
+                    end,
+                ));
+                break;
+            }
+            at = next;
+        }
+        if pages == 100_000 {
+            out.diagnostics.push(diag(
+                "PARQUET_PAGE_LIMIT",
+                "page count exceeds inspection limit",
+                at,
+                end,
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Compact Protocol page headers are thrift structs. The first field is page_type
+// (i32), followed by uncompressed_page_size and compressed_page_size (i32).
+fn page_header_len(bytes: &[u8]) -> Result<(usize, u64), ()> {
+    let mut p = 0usize;
+    let mut last = 0i16;
+    let mut compressed = None;
+    let mut required = 0;
+    loop {
+        let h = *bytes.get(p).ok_or(())?;
+        p += 1;
+        if h == 0 {
+            break;
+        }
+        let id = if h >> 4 == 0 {
+            let (v, n) = compact_zig(bytes, p)?;
+            p = n;
+            last.checked_add(i16::try_from(v).map_err(|_| ())?)
+                .ok_or(())?
+        } else {
+            last.checked_add((h >> 4) as i16).ok_or(())?
+        };
+        last = id;
+        match h & 15 {
+            5 => {
+                let (v, n) = compact_zig(bytes, p)?;
+                p = n;
+                if id == 1 || id == 2 {
+                    if v < 0 {
+                        return Err(());
+                    }
+                    required += 1;
+                    if id == 2 {
+                        compressed = Some(v as u64)
+                    }
+                }
+            }
+            12 => {
+                let mut depth = 0;
+                p = skip_compact_struct(bytes, p, &mut depth)?;
+            }
+            _ => return Err(()),
+        }
+    }
+    if required < 2 {
+        return Err(());
+    }
+    Ok((p, compressed.ok_or(())?))
+}
+fn compact_zig(b: &[u8], mut p: usize) -> Result<(i64, usize), ()> {
+    let mut x = 0u64;
+    for i in 0..10 {
+        let v = *b.get(p).ok_or(())?;
+        p += 1;
+        if i == 9 && v > 1 {
+            return Err(());
+        }
+        x |= ((v & 127) as u64) << (7 * i);
+        if v & 128 == 0 {
+            return Ok((((x >> 1) as i64) ^ (-((x & 1) as i64)), p));
+        }
+    }
+    Err(())
+}
+fn skip_compact_struct(b: &[u8], mut p: usize, depth: &mut usize) -> Result<usize, ()> {
+    *depth += 1;
+    if *depth > 32 {
+        return Err(());
+    }
+    let mut last = 0i16;
+    loop {
+        let h = *b.get(p).ok_or(())?;
+        p += 1;
+        if h == 0 {
+            break;
+        }
+        let id = if h >> 4 == 0 {
+            let (v, n) = compact_zig(b, p)?;
+            p = n;
+            last.checked_add(i16::try_from(v).map_err(|_| ())?)
+                .ok_or(())?
+        } else {
+            last.checked_add((h >> 4) as i16).ok_or(())?
+        };
+        last = id;
+        let ty = h & 15;
+        p = skip_compact_value(b, p, ty, depth)?;
+    }
+    *depth -= 1;
+    Ok(p)
+}
+fn skip_compact_value(b: &[u8], mut p: usize, ty: u8, d: &mut usize) -> Result<usize, ()> {
+    match ty {
+        1..=3 => p += 1,
+        4..=6 => p = compact_zig(b, p)?.1,
+        7 => p += 8,
+        8 => {
+            let (n, e) = compact_zig(b, p)?;
+            if n < 0 {
+                return Err(());
+            }
+            p = e.checked_add(n as usize).ok_or(())?
+        }
+        12 => return skip_compact_struct(b, p, d),
+        9 | 10 => {
+            let h = *b.get(p).ok_or(())?;
+            p += 1;
+            let mut n = (h >> 4) as usize;
+            if n == 15 {
+                let (v, e) = compact_zig(b, p)?;
+                if v < 0 {
+                    return Err(());
+                }
+                n = v as usize;
+                p = e
+            }
+            if n > 1_000_000 {
+                return Err(());
+            }
+            for _ in 0..n {
+                p = skip_compact_value(b, p, h & 15, d)?
+            }
+        }
+        _ => return Err(()),
+    }
+    if p > b.len() {
+        return Err(());
+    }
+    Ok(p)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -714,5 +910,10 @@ mod tests {
             check(b, Limits::default()).diagnostics[0].code,
             "PARQUET_MALFORMED_METADATA"
         );
+    }
+    #[test]
+    fn page_framing_reports_truncated_and_malformed_headers() {
+        assert_eq!(page_header_len(&[0x15, 0x02]), Err(()));
+        assert!(page_header_len(&[0x15, 0x02, 0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x00]).is_ok());
     }
 }

@@ -44,7 +44,12 @@ fn fixture(chunk_offset: u64, chunk_len: u64, page_index: bool) -> Vec<u8> {
     metadata.push(0);
     metadata.push(0);
     let mut bytes = b"PAR1".to_vec();
-    bytes.extend_from_slice(&vec![0; chunk_offset.saturating_sub(4) as usize]);
+    let page = [0x15, 0x02, 0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x00];
+    if chunk_offset >= 4 {
+        bytes.extend_from_slice(&vec![0; chunk_offset.saturating_sub(4) as usize]);
+    }
+    bytes.extend_from_slice(&page);
+    bytes.push(0);
     bytes.extend_from_slice(&metadata);
     bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
     bytes.extend_from_slice(b"PAR1");
@@ -53,10 +58,13 @@ fn fixture(chunk_offset: u64, chunk_len: u64, page_index: bool) -> Vec<u8> {
 
 fn main() {
     let mut args = env::args_os().skip(1);
-    let output = PathBuf::from(args.next().expect("usage: fixture-gen <output> [bad-range]"));
+    let output = PathBuf::from(
+        args.next()
+            .expect("usage: fixture-gen <output> [bad-range]"),
+    );
     let mode = args.next();
     let bad = mode.is_some();
     let index = mode.as_deref() == Some(std::ffi::OsStr::new("page-index"));
-    let bytes = fixture(4, if bad && !index { 64 } else { 1 }, index);
+    let bytes = fixture(4, if bad && !index { 64 } else { 10 }, index);
     fs::write(output, bytes).expect("write fixture");
 }
