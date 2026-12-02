@@ -1,0 +1,14 @@
+[package]
+name = "oci-registry-gc-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Offline reachability and dry-run garbage collection planner for OCI registries"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "oci-registry-gc-planner"
+path = "src/main.rs"
