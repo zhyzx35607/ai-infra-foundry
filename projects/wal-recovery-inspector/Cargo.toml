@@ -1,0 +1,9 @@
+[package]
+name = "wal-recovery-inspector"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only framed write-ahead log recovery analyzer"
+license = "MIT"
+
+[dependencies]
+
