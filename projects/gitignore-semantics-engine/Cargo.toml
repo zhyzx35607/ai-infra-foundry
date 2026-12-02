@@ -1,0 +1,6 @@
+[package]
+name = "gitignore-semantics-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Explainable ordered gitignore rule evaluation"
+license = "MIT"

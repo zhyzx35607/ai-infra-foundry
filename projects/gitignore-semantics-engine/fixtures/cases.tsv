@@ -1,0 +1,7 @@
+# name|rule-stack|path|file-or-dir|ignored-or-included|last-pattern-or-dash
+nested-ignored|root@build:*.tmp|build/x.tmp|file|ignored|*.tmp
+nested-reinclude|root@:build/;child@build:!keep.txt|build/keep.txt|file|included|keep.txt
+directory-only|root@:cache/|cache|dir|ignored|cache
+anchored-glob|root@:/cache/**/obj?.[ch]|cache/a/obj1.c|file|ignored|cache/**/obj?.[ch]
+escaped-bang|root@:\!literal|!literal|file|ignored|!literal
+escaped-star|root@:name\*|name*|file|ignored|name\*

@@ -1,0 +1,4 @@
+[
+  {"name":"nested precedence and reinclude","rules":[{"source":".gitignore","base":"","text":"build/\n"},{"source":"build/.gitignore","base":"build","text":"!keep.txt\n*.tmp\n"}],"paths":[{"path":"build","is_dir":true,"ignored":true,"last_pattern":"build"},{"path":"build/drop.txt","is_dir":false,"ignored":true,"last_pattern":"build"},{"path":"build/keep.txt","is_dir":false,"ignored":false,"last_pattern":"keep.txt"},{"path":"build/x.tmp","is_dir":false,"ignored":false,"last_pattern":"keep.txt"}]},
+  {"name":"glob escapes and anchors","rules":[{"source":"root","base":"","text":"/cache/**/obj?.[ch]\n\\!literal\nname\\*\n"}],"paths":[{"path":"cache/a/obj1.c","is_dir":false,"ignored":true,"last_pattern":"cache/**/obj?.[ch]"},{"path":"else/cache/obj1.c","is_dir":false,"ignored":false,"last_pattern":null},{"path":"!literal","is_dir":false,"ignored":true,"last_pattern":"!literal"},{"path":"name*","is_dir":false,"ignored":true,"last_pattern":"name\\*"}]}
+]
