@@ -1,0 +1,9 @@
+{
+  "sql": "SELECT * FROM customers c JOIN orders o ON c.id = o.customer_id JOIN items i ON o.id = i.order_id WHERE c.region = 'west'",
+  "tables": {
+    "c": { "rows": 10000, "default_filter_selectivity": 0.1, "filter_selectivities": { "c.region=": 0.2 } },
+    "o": { "rows": 100000, "default_filter_selectivity": 0.1 },
+    "i": { "rows": 1000000, "default_filter_selectivity": 0.1 }
+  },
+  "search": { "max_states": 1000, "algorithm": "hash", "cost": {} }
+}
