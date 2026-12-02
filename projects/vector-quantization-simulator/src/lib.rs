@@ -70,8 +70,8 @@ impl Dataset {
 #[derive(Clone)]
 enum Encoded {
     Scalar {
-        min: Vec<f32>,
-        step: Vec<f32>,
+        min: Vec<f64>,
+        step: Vec<f64>,
         levels: u32,
         codes: Vec<u32>,
     },
@@ -94,10 +94,12 @@ impl Encoded {
                 }
                 let levels = (1u32 << bits) - 1;
                 let (min, max) = extrema(data, d);
-                let step: Vec<f32> = min
+                let min: Vec<f64> = min.into_iter().map(f64::from).collect();
+                let max: Vec<f64> = max.into_iter().map(f64::from).collect();
+                let step: Vec<f64> = min
                     .iter()
                     .zip(&max)
-                    .map(|(a, b)| (b - a) / levels as f32)
+                    .map(|(a, b)| (b - a) / levels as f64)
                     .collect();
                 let mut codes = Vec::with_capacity(data.len() * d);
                 for v in data {
@@ -105,7 +107,7 @@ impl Encoded {
                         codes.push(if step[j] == 0.0 {
                             0
                         } else {
-                            (((v[j] - min[j]) / step[j]).round() as u32).min(levels)
+                            (((f64::from(v[j]) - min[j]) / step[j]).round() as u32).min(levels)
                         });
                     }
                 }
@@ -183,7 +185,7 @@ impl Encoded {
                 levels,
                 codes,
             } => (0..min.len())
-                .map(|j| min[j] + step[j] * codes[row * min.len() + j].min(*levels) as f32)
+                .map(|j| (min[j] + step[j] * codes[row * min.len() + j].min(*levels) as f64) as f32)
                 .collect(),
             Self::Product {
                 d,
@@ -391,6 +393,16 @@ mod tests {
         )
         .unwrap();
         assert!(pq.recall_at_k >= 0.0 && pq.recall_at_k <= 1.0);
+    }
+    #[test]
+    fn scalar_range_handles_finite_f32_extremes() {
+        let data = Dataset {
+            vectors: vec![vec![f32::MIN], vec![f32::MAX]],
+            queries: vec![vec![0.0]],
+        };
+        let metrics = evaluate(&data, Quantizer::Scalar { bits: 8 }, 1).unwrap();
+        assert!(metrics.mean_squared_error.is_finite());
+        assert!(metrics.recall_at_k.is_finite());
     }
     #[test]
     fn rejects_bad_dimensions_and_pq_layout() {
