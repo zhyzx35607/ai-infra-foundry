@@ -1,0 +1,1 @@
+{"instructions":[{"op":"mov_imm","dst":0,"imm":0},{"op":"add_imm","dst":0,"imm":1},{"op":"jump","off":-2}],"step_limit":2}

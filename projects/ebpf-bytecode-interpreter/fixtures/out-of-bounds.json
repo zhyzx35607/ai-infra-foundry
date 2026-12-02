@@ -1,0 +1,1 @@
+{"instructions":[{"op":"load","dst":0,"src":10,"off":-520,"imm":8},{"op":"exit"}]}
