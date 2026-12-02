@@ -1,0 +1,12 @@
+[package]
+name = "pcapng-flow-indexer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pcapng_flow_indexer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pcapng-flow-indexer"
+path = "src/main.rs"
