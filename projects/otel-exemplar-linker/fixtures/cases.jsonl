@@ -1,0 +1,8 @@
+{"type":"span","trace_id":"11111111111111111111111111111111","span_id":"0000000000000001","start_time_unix_nano":100,"end_time_unix_nano":200,"name":"request"}
+{"type":"span","trace_id":"11111111111111111111111111111111","span_id":"0000000000000002","start_time_unix_nano":100,"end_time_unix_nano":200,"name":"duplicate-a"}
+{"type":"span","trace_id":"11111111111111111111111111111111","span_id":"0000000000000002","start_time_unix_nano":100,"end_time_unix_nano":200,"name":"duplicate-b"}
+{"type":"exemplar","timestamp_unix_nano":90,"value":2.5,"trace_id":"11111111111111111111111111111111","span_id":"0000000000000001","metric":"http.server.duration","window_ns":10}
+{"type":"exemplar","timestamp_unix_nano":211,"value":3.5,"trace_id":"11111111111111111111111111111111","span_id":"0000000000000001","metric":"http.server.duration","window_ns":10}
+{"type":"exemplar","timestamp_unix_nano":150,"value":4.5,"trace_id":"11111111111111111111111111111111","span_id":"0000000000000009","metric":"http.server.duration"}
+{"type":"exemplar","timestamp_unix_nano":150,"value":5.5,"trace_id":"malformed","span_id":"0000000000000001","metric":"http.server.duration"}
+{"type":"exemplar","timestamp_unix_nano":150,"value":6.5,"trace_id":"11111111111111111111111111111111","span_id":"0000000000000002","metric":"http.server.duration"}
