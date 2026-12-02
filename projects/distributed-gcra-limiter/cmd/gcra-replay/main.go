@@ -142,6 +142,9 @@ func parsePolicies(defs []string) ([]namedPolicy, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid burst in policy %q", def)
 		}
+		if rate <= 0 || rate > int64(time.Second) || burst <= 0 {
+			return nil, fmt.Errorf("policy %q requires a rate from 1 to 1000000000 and a positive burst", parts[0])
+		}
 		if seen[parts[0]] {
 			return nil, fmt.Errorf("duplicate policy name %q", parts[0])
 		}

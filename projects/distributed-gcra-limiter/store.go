@@ -51,13 +51,11 @@ func NewMemoryStore(capacity int, ttl time.Duration) *MemoryStore {
 func (s *MemoryStore) Get(key string, now time.Time) (State, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Reap all expired entries on every operation so stale keys do not consume
+	// capacity or make Stats report entries that are already expired at `now`.
+	s.expire(now)
 	e, ok := s.entries[key]
 	if !ok {
-		return State{}, false
-	}
-	if !e.expiresAt.After(now) {
-		delete(s.entries, key)
-		s.expired++
 		return State{}, false
 	}
 	e.access = s.nextSequence()
