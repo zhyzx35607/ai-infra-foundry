@@ -1,0 +1,4 @@
+{"trace_id":"t1","span_id":"s1","at_ns":0,"duration_ns":100000000,"attributes":{"service":"api"},"exemplars":["metric-a"]}
+{"trace_id":"t2","span_id":"s2","at_ns":10000000,"duration_ns":900000000,"error":true,"attributes":{"service":"worker"},"links":["s3"],"exemplars":["metric-b"]}
+{"trace_id":"t1","span_id":"s3","at_ns":20000000,"duration_ns":120000000,"attributes":{"service":"api"}}
+{"trace_id":"t3","span_id":"s4","at_ns":30000000,"duration_ns":800000000,"attributes":{"service":"db"},"exemplars":["metric-c"]}
