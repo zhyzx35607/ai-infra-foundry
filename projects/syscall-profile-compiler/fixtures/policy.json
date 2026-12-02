@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "default": "deny",
+  "rules": [
+    {"syscall":"read","action":"allow","predicates":[],"provenance":["trace:fixture"]},
+    {"syscall":"openat","action":"allow","predicates":[{"op":"masked_eq","arg":2,"mask":3,"value":1}],"provenance":["rule:openat-readonly"]},
+    {"syscall":"openat","action":"allow","predicates":[{"op":"eq","arg":2,"value":5}],"provenance":["trace:openat-readonly"]},
+    {"syscall":"openat","action":"deny","predicates":[{"op":"range","arg":2,"min":0,"max":18446744073709551615}],"provenance":["rule:openat-explicit-deny"]}
+  ]
+}

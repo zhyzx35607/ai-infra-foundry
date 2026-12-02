@@ -1,0 +1,5 @@
+{"syscall":"read","args":[3,4096,128]}
+{"syscall":"openat","args":[4294967196,0,1]}
+{"syscall":"openat","args":[4294967196,0,5]}
+{"syscall":"openat","args":[4294967196,0,2]}
+{"syscall":"write","args":[1,4096,64]}
