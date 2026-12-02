@@ -2,289 +2,359 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-pub const MAX_BROKERS: usize = 10_000;
+pub const MAX_CONSUMERS: usize = 10_000;
 pub const MAX_PARTITIONS: usize = 100_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Replica {
+pub struct Partition {
     pub topic: String,
     pub partition: u32,
-    pub replicas: u16,
-}
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Broker {
-    pub id: String,
-    pub capacity: usize,
-    pub rack: String,
-}
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ReplicaAssignment {
-    pub topic: String,
-    pub partition: u32,
-    pub broker: String,
-}
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Objective {
-    Balanced,
-    #[default]
-    MinimizeMovement,
-    RackDiversity,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Request {
-    pub brokers: Vec<Broker>,
-    pub partitions: Vec<Replica>,
-    #[serde(default)]
-    pub previous: Vec<ReplicaAssignment>,
-    #[serde(default)]
-    pub objective: Objective,
-    #[serde(default = "default_rack_diversity")]
-    pub require_rack_diversity: bool,
-}
-fn default_rack_diversity() -> bool {
-    true
-}
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct Violation {
-    pub code: String,
-    pub message: String,
-}
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct BrokerLoad {
-    pub broker: String,
-    pub replicas: usize,
-    pub capacity: usize,
-}
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct Plan {
-    pub assignment: Vec<ReplicaAssignment>,
-    pub moved_replicas: usize,
-    pub broker_loads: Vec<BrokerLoad>,
-    pub violations: Vec<Violation>,
 }
 
-pub fn plan(req: &Request) -> Result<Plan, Box<dyn Error>> {
-    if req.brokers.len() > MAX_BROKERS || req.partitions.len() > MAX_PARTITIONS {
-        return Err("cluster exceeds configured bounds".into());
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Consumer {
+    pub id: String,
+    #[serde(default = "default_capacity")]
+    pub capacity: usize,
+    #[serde(default)]
+    pub available: bool,
+}
+
+fn default_capacity() -> usize {
+    1
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    Range,
+    RoundRobin,
+    #[default]
+    Sticky,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Request {
+    pub consumers: Vec<Consumer>,
+    pub partitions: Vec<Partition>,
+    #[serde(default)]
+    pub previous: Vec<Assignment>,
+    #[serde(default)]
+    pub joins: Vec<Consumer>,
+    #[serde(default)]
+    pub leaves: Vec<String>,
+    #[serde(default)]
+    pub unavailable: Vec<String>,
+    #[serde(default)]
+    pub strategies: Vec<Strategy>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Assignment {
+    pub topic: String,
+    pub partition: u32,
+    pub consumer: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ConsumerLoad {
+    pub consumer: String,
+    pub partitions: usize,
+    pub target: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Metrics {
+    pub moved_partitions: usize,
+    pub movement_rate: f64,
+    pub imbalance: usize,
+    pub assignment_gaps: usize,
+    pub disruption: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Plan {
+    pub strategy: Strategy,
+    pub assignment: Vec<Assignment>,
+    pub loads: Vec<ConsumerLoad>,
+    pub metrics: Metrics,
+}
+
+pub fn plan(request: &Request) -> Result<Vec<Plan>, Box<dyn Error>> {
+    if request.consumers.len() + request.joins.len() > MAX_CONSUMERS
+        || request.partitions.len() > MAX_PARTITIONS
+    {
+        return Err("scenario exceeds configured bounds".into());
     }
-    let mut brokers = BTreeMap::new();
-    for b in &req.brokers {
-        if b.id.is_empty()
-            || b.rack.is_empty()
-            || b.capacity == 0
-            || brokers.insert(b.id.clone(), b.clone()).is_some()
-        {
-            return Err(
-                "broker ids and racks must be nonempty, ids unique, and capacity positive".into(),
-            );
-        }
-    }
-    let mut parts = BTreeSet::new();
-    for p in &req.partitions {
-        if p.topic.is_empty() || p.replicas == 0 || !parts.insert((p.topic.clone(), p.partition)) {
-            return Err(
-                "partitions must have unique nonempty topic ids and positive replica counts".into(),
-            );
-        }
-    }
-    let mut previous = BTreeMap::new();
-    for a in &req.previous {
-        if !parts.contains(&(a.topic.clone(), a.partition))
-            || !brokers.contains_key(&a.broker)
-            || previous
-                .insert((a.topic.clone(), a.partition, a.broker.clone()), ())
+    let mut consumers = BTreeMap::new();
+    for consumer in request.consumers.iter().chain(&request.joins) {
+        if consumer.id.is_empty()
+            || consumer.capacity == 0
+            || consumers
+                .insert(consumer.id.clone(), consumer.clone())
                 .is_some()
         {
-            return Err("previous assignment contains unknown or duplicate replica".into());
+            return Err("consumer ids must be unique and capacity must be positive".into());
         }
     }
-    let old: BTreeSet<_> = req
-        .previous
-        .iter()
-        .map(|a| ((a.topic.clone(), a.partition), a.broker.clone()))
+    for id in &request.leaves {
+        if consumers.remove(id).is_none() {
+            return Err(format!("unknown leaving consumer {id}").into());
+        }
+    }
+    for id in &request.unavailable {
+        if !consumers.contains_key(id) {
+            return Err(format!("unknown unavailable consumer {id}").into());
+        }
+    }
+    let unavailable: BTreeSet<_> = request.unavailable.iter().cloned().collect();
+    let active: Vec<_> = consumers
+        .values()
+        .filter(|c| c.available && !unavailable.contains(&c.id))
+        .cloned()
         .collect();
-    let mut assignments = Vec::new();
-    let mut loads: BTreeMap<String, usize> = brokers.keys().map(|k| (k.clone(), 0)).collect();
-    let total_replicas: usize = req.partitions.iter().map(|p| p.replicas as usize).sum();
-    for p in &req.partitions {
-        let mut chosen = BTreeSet::new();
-        let mut used_racks = BTreeSet::new();
-        for _ in 0..p.replicas {
-            let candidate = brokers
-                .values()
-                .filter(|b| !chosen.contains(&b.id))
-                .min_by_key(|b| {
-                    let diversity_penalty = usize::from(used_racks.contains(&b.rack));
-                    let movement_penalty =
-                        usize::from(!old.contains(&((p.topic.clone(), p.partition), b.id.clone())));
-                    let projected = loads[&b.id] + 1;
-                    let balance = projected.saturating_mul(total_replicas.max(1));
-                    let target = b.capacity.saturating_mul(total_replicas.max(1));
-                    let primary = match req.objective {
-                        Objective::MinimizeMovement => {
-                            movement_penalty * 1_000_000_000
-                                + diversity_penalty * 1_000_000
-                                + projected.saturating_mul(1_000_000) / b.capacity
-                        }
-                        Objective::RackDiversity => {
-                            diversity_penalty * 1_000_000_000
-                                + movement_penalty * 1_000_000
-                                + projected.saturating_mul(1_000_000) / b.capacity
-                        }
-                        Objective::Balanced => balance.saturating_sub(target),
-                    };
-                    (
-                        primary,
-                        diversity_penalty,
-                        movement_penalty,
-                        projected.saturating_mul(1_000_000) / b.capacity,
-                        b.id.clone(),
-                    )
-                });
-            if let Some(b) = candidate {
-                chosen.insert(b.id.clone());
-                used_racks.insert(b.rack.clone());
-                *loads.get_mut(&b.id).unwrap() += 1;
-                assignments.push(ReplicaAssignment {
-                    topic: p.topic.clone(),
-                    partition: p.partition,
-                    broker: b.id.clone(),
-                });
+    let mut partitions = request.partitions.clone();
+    partitions.sort();
+    if partitions.len() > MAX_PARTITIONS
+        || partitions.iter().any(|p| p.topic.is_empty())
+        || partitions.windows(2).any(|w| w[0] == w[1])
+    {
+        return Err("partitions must have unique identities and nonempty topics".into());
+    }
+    let known: BTreeSet<_> = partitions.iter().cloned().collect();
+    let mut old = BTreeMap::new();
+    for assignment in &request.previous {
+        let key = Partition {
+            topic: assignment.topic.clone(),
+            partition: assignment.partition,
+        };
+        if !known.contains(&key) || old.insert(key, assignment.consumer.clone()).is_some() {
+            return Err("previous assignments must refer to unique known partitions".into());
+        }
+    }
+    let strategies = if request.strategies.is_empty() {
+        vec![Strategy::Range, Strategy::RoundRobin, Strategy::Sticky]
+    } else {
+        request.strategies.clone()
+    };
+    let mut plans = Vec::new();
+    for strategy in strategies {
+        let assignment = assign(&partitions, &active, &old, strategy);
+        let counts: BTreeMap<_, usize> = active
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    assignment.iter().filter(|a| a.consumer == c.id).count(),
+                )
+            })
+            .collect();
+        let targets = weighted_targets(&active, partitions.len());
+        let loads = active
+            .iter()
+            .map(|c| ConsumerLoad {
+                consumer: c.id.clone(),
+                partitions: counts[&c.id],
+                target: targets[&c.id],
+            })
+            .collect();
+        let moved = assignment
+            .iter()
+            .filter(|a| {
+                old.get(&Partition {
+                    topic: a.topic.clone(),
+                    partition: a.partition,
+                })
+                .is_some_and(|previous| previous != &a.consumer)
+            })
+            .count();
+        let gaps = partitions.len().saturating_sub(assignment.len());
+        let imbalance = if active.is_empty() {
+            0
+        } else {
+            counts.values().max().unwrap() - counts.values().min().unwrap()
+        };
+        plans.push(Plan {
+            strategy,
+            assignment,
+            loads,
+            metrics: Metrics {
+                moved_partitions: moved,
+                movement_rate: moved as f64 / partitions.len().max(1) as f64,
+                imbalance,
+                assignment_gaps: gaps,
+                disruption: moved + gaps,
+            },
+        });
+    }
+    Ok(plans)
+}
+
+fn weighted_targets(consumers: &[Consumer], partitions: usize) -> BTreeMap<String, usize> {
+    if consumers.is_empty() {
+        return BTreeMap::new();
+    }
+    let total: usize = consumers.iter().map(|c| c.capacity).sum();
+    let mut result = BTreeMap::new();
+    let mut fractions = Vec::new();
+    let mut assigned = 0;
+    for c in consumers {
+        let product = partitions.saturating_mul(c.capacity);
+        let base = product / total;
+        assigned += base;
+        result.insert(c.id.clone(), base);
+        fractions.push((product % total, c.id.clone()));
+    }
+    fractions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, id) in fractions.into_iter().take(partitions - assigned) {
+        *result.get_mut(&id).unwrap() += 1;
+    }
+    result
+}
+
+fn assign(
+    partitions: &[Partition],
+    consumers: &[Consumer],
+    old: &BTreeMap<Partition, String>,
+    strategy: Strategy,
+) -> Vec<Assignment> {
+    if consumers.is_empty() {
+        return Vec::new();
+    }
+    let targets = weighted_targets(consumers, partitions.len());
+    let mut result = Vec::new();
+    match strategy {
+        Strategy::Range => {
+            let mut offset = 0;
+            for consumer in consumers {
+                for partition in partitions.iter().skip(offset).take(targets[&consumer.id]) {
+                    result.push(to_assignment(partition, &consumer.id));
+                }
+                offset += targets[&consumer.id];
+            }
+        }
+        Strategy::RoundRobin => {
+            for (index, partition) in partitions.iter().enumerate() {
+                let mut slot = index;
+                for consumer in consumers {
+                    if slot < targets[&consumer.id] {
+                        result.push(to_assignment(partition, &consumer.id));
+                        break;
+                    }
+                    slot -= targets[&consumer.id];
+                }
+            }
+        }
+        Strategy::Sticky => {
+            let mut remaining = targets.clone();
+            for partition in partitions {
+                if let Some(owner) = old
+                    .get(partition)
+                    .filter(|id| remaining.get(*id).is_some_and(|count| *count > 0))
+                {
+                    *remaining.get_mut(owner).unwrap() -= 1;
+                    result.push(to_assignment(partition, owner));
+                }
+            }
+            let assigned: BTreeSet<_> = result
+                .iter()
+                .map(|a| (a.topic.clone(), a.partition))
+                .collect();
+            let mut free = partitions
+                .iter()
+                .filter(|p| !assigned.contains(&(p.topic.clone(), p.partition)));
+            for consumer in consumers {
+                for _ in 0..remaining[&consumer.id] {
+                    if let Some(partition) = free.next() {
+                        result.push(to_assignment(partition, &consumer.id));
+                    }
+                }
             }
         }
     }
-    assignments.sort();
-    let mut violations = Vec::new();
-    for (id, b) in &brokers {
-        if loads[id] > b.capacity {
-            violations.push(Violation {
-                code: "capacity_exceeded".into(),
-                message: format!(
-                    "broker {id} has {} replicas over capacity {}",
-                    loads[id], b.capacity
-                ),
-            });
-        }
+    result.sort();
+    result
+}
+
+fn to_assignment(partition: &Partition, consumer: &str) -> Assignment {
+    Assignment {
+        topic: partition.topic.clone(),
+        partition: partition.partition,
+        consumer: consumer.to_owned(),
     }
-    for p in &req.partitions {
-        let assigned: Vec<_> = assignments
-            .iter()
-            .filter(|a| a.topic == p.topic && a.partition == p.partition)
-            .collect();
-        if assigned.len() < p.replicas as usize {
-            violations.push(Violation {
-                code: "insufficient_brokers".into(),
-                message: format!(
-                    "{}-{} needs {} distinct brokers, only {} available",
-                    p.topic,
-                    p.partition,
-                    p.replicas,
-                    assigned.len()
-                ),
-            });
-        }
-        let racks: BTreeSet<_> = assigned.iter().map(|a| &brokers[&a.broker].rack).collect();
-        if req.require_rack_diversity && racks.len() < assigned.len() {
-            violations.push(Violation {
-                code: "rack_diversity".into(),
-                message: format!("{}-{} has replicas sharing a rack", p.topic, p.partition),
-            });
-        }
-    }
-    let moved_replicas = assignments
-        .iter()
-        .filter(|a| old.contains(&((a.topic.clone(), a.partition), a.broker.clone())))
-        .count();
-    let moved_replicas = req
-        .previous
-        .len()
-        .min(total_replicas)
-        .saturating_sub(moved_replicas);
-    let broker_loads = brokers
-        .values()
-        .map(|b| BrokerLoad {
-            broker: b.id.clone(),
-            replicas: loads[&b.id],
-            capacity: b.capacity,
-        })
-        .collect();
-    Ok(Plan {
-        assignment: assignments,
-        moved_replicas,
-        broker_loads,
-        violations,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn setup(objective: Objective) -> Request {
+    fn scenario() -> Request {
         Request {
-            brokers: vec![
-                Broker {
+            consumers: vec![
+                Consumer {
                     id: "a".into(),
-                    rack: "r1".into(),
-                    capacity: 2,
+                    capacity: 1,
+                    available: true,
                 },
-                Broker {
+                Consumer {
                     id: "b".into(),
-                    rack: "r2".into(),
-                    capacity: 2,
-                },
-                Broker {
-                    id: "c".into(),
-                    rack: "r3".into(),
-                    capacity: 2,
+                    capacity: 1,
+                    available: true,
                 },
             ],
-            partitions: vec![
-                Replica {
-                    topic: "t".into(),
-                    partition: 0,
-                    replicas: 2,
-                },
-                Replica {
-                    topic: "t".into(),
-                    partition: 1,
-                    replicas: 2,
-                },
-                Replica {
-                    topic: "t".into(),
-                    partition: 2,
-                    replicas: 2,
-                },
-            ],
+            partitions: (0..6)
+                .map(|partition| Partition {
+                    topic: "orders".into(),
+                    partition,
+                })
+                .collect(),
             previous: vec![],
-            objective,
-            require_rack_diversity: true,
+            joins: vec![],
+            leaves: vec![],
+            unavailable: vec![],
+            strategies: vec![],
         }
     }
     #[test]
-    fn deterministic_and_rack_diverse() {
-        let r = setup(Objective::Balanced);
-        let a = plan(&r).unwrap();
-        assert_eq!(a, plan(&r).unwrap());
-        assert!(a.violations.is_empty());
-        assert_eq!(
-            a.broker_loads
-                .iter()
-                .map(|b| b.replicas)
-                .collect::<Vec<_>>(),
-            vec![2, 2, 2]
-        );
+    fn strategies_are_deterministic_and_cover_partitions() {
+        let r = scenario();
+        let first = plan(&r).unwrap();
+        assert_eq!(first, plan(&r).unwrap());
+        assert!(first
+            .iter()
+            .all(|p| p.assignment.len() == 6 && p.metrics.assignment_gaps == 0));
     }
     #[test]
-    fn capacity_and_rack_constraints_are_actionable() {
-        let mut r = setup(Objective::RackDiversity);
-        r.brokers.truncate(1);
-        r.partitions[0].replicas = 2;
-        let p = plan(&r).unwrap();
-        assert!(p.violations.iter().any(|v| v.code == "capacity_exceeded"));
-        assert!(p
-            .violations
-            .iter()
-            .any(|v| v.code == "insufficient_brokers"));
+    fn sticky_retains_survivors_and_reports_leave_and_join_movement() {
+        let mut r = scenario();
+        r.previous = (0..6)
+            .map(|partition| Assignment {
+                topic: "orders".into(),
+                partition,
+                consumer: if partition < 3 {
+                    "a".into()
+                } else {
+                    "b".into()
+                },
+            })
+            .collect();
+        r.leaves.push("b".into());
+        r.joins.push(Consumer {
+            id: "c".into(),
+            capacity: 1,
+            available: true,
+        });
+        r.strategies = vec![Strategy::Sticky];
+        let p = &plan(&r).unwrap()[0];
+        assert_eq!(p.metrics.moved_partitions, 3);
+        assert_eq!(p.metrics.assignment_gaps, 0);
+        assert_eq!(p.assignment.iter().filter(|a| a.consumer == "a").count(), 3);
+    }
+    #[test]
+    fn unavailable_members_are_excluded_and_empty_active_set_reports_gaps() {
+        let mut r = scenario();
+        r.unavailable = vec!["a".into(), "b".into()];
+        let p = &plan(&r).unwrap()[0];
+        assert!(p.assignment.is_empty());
+        assert_eq!(p.metrics.assignment_gaps, 6);
     }
 }

@@ -8,8 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let request: kafka_rebalance_planner::Request = serde_json::from_str(&line)?;
-        let plan = kafka_rebalance_planner::plan(&request)?;
-        writeln!(out, "{}", serde_json::to_string(&plan)?)?;
+        let plans = kafka_rebalance_planner::plan(&request)?;
+        writeln!(out, "{}", serde_json::to_string(&plans)?)?;
     }
     Ok(())
 }

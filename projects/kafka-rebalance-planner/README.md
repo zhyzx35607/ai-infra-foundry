@@ -1,11 +1,15 @@
-# Kafka Rebalance Planner
+# Kafka Consumer-Group Rebalance Planner
 
-An offline, deterministic Kafka replica placement planner. It accepts one JSON request per line and emits one plan per line. It never connects to a Kafka cluster.
+An offline deterministic planner for Kafka topic partitions and consumer groups. The JSON-lines CLI reads one scenario per line and outputs comparison plans for `range`, `round_robin`, and `sticky` strategies. It never connects to Kafka.
+
+Each scenario has `consumers` with `id`, positive integer `capacity`, and `available` (defaults to false), `partitions` with `topic` and `partition`, optional `previous` ownership records, optional `joins`, `leaves`, `unavailable` consumer IDs, and optional `strategies`. If strategies are omitted, all three are evaluated. Consumer IDs and partitions are sorted for deterministic tie-breaking. Capacity determines proportional target ownership. Joins are added before leaves are applied, and unavailable members receive no assignments.
+
+Each plan includes current assignments, per-consumer counts and target counts, moved partition count and rate, assignment gaps, count imbalance, and disruption (movement plus gaps). Movement counts current partitions whose owner changes. Missing previous ownership does not count as movement.
+
+Example:
 
 ```json
-{"brokers":[{"id":"broker-a","rack":"rack-1","capacity":4},{"id":"broker-b","rack":"rack-2","capacity":4}],"partitions":[{"topic":"orders","partition":0,"replicas":2}],"previous":[],"objective":"minimize_movement","require_rack_diversity":true}
+{"consumers":[{"id":"a","capacity":1,"available":true},{"id":"b","capacity":1,"available":true}],"partitions":[{"topic":"orders","partition":0},{"topic":"orders","partition":1}],"previous":[],"strategies":["range","round_robin","sticky"]}
 ```
 
-The planner validates bounded inputs, unique broker and partition identities, positive capacity, known prior replicas, and rack labels. Objectives are `minimize_movement`, `balanced`, and `rack_diversity`. Capacity overloads, insufficient distinct brokers, and rack sharing are reported as violations. The result includes assigned replicas, the number of changed placements, and projected broker loads.
-
-Run with `cargo run --offline --manifest-path projects/kafka-rebalance-planner/Cargo.toml < projects/kafka-rebalance-planner/fixtures/rebalance.jsonl`.
+Run `cargo test --manifest-path projects/kafka-rebalance-planner/Cargo.toml` and `cargo run --quiet --manifest-path projects/kafka-rebalance-planner/Cargo.toml < projects/kafka-rebalance-planner/fixtures/rebalance.jsonl` from the repository root.
