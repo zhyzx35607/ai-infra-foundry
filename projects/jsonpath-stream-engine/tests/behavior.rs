@@ -76,3 +76,25 @@ fn compiled_ir_and_streaming_reader_match_reference_with_byte_cap() {
         Err(QueryError::Limit(_))
     ));
 }
+
+#[test]
+fn preserves_object_source_order_and_python_negative_slices() {
+    let (ordered, _) = evaluate(
+        br#"{"z":1,"a":2,"m":3}"#.as_slice(),
+        &compile("$.*").unwrap(),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(ordered, vec![json!(1), json!(2), json!(3)]);
+
+    let (reversed, _) = evaluate(
+        br#"[0,1,2,3,4]"#.as_slice(),
+        &compile("$[::-1]").unwrap(),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        reversed,
+        vec![json!(4), json!(3), json!(2), json!(1), json!(0)]
+    );
+}

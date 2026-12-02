@@ -1,8 +1,7 @@
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt;
-use std::io::Read;
+use std::{fmt, io::Read};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -26,7 +25,6 @@ pub enum Step {
         predicate: Predicate,
     },
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Predicate {
@@ -39,7 +37,6 @@ pub enum Predicate {
         path: Vec<String>,
     },
 }
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareOp {
@@ -50,20 +47,17 @@ pub enum CompareOp {
     Gt,
     Ge,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompiledQuery {
     pub version: u32,
     pub steps: Vec<Step>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Limits {
     pub max_depth: usize,
     pub max_matches: usize,
     pub max_input_bytes: usize,
 }
-
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -73,7 +67,6 @@ impl Default for Limits {
         }
     }
 }
-
 #[derive(Debug)]
 pub enum QueryError {
     Syntax(String),
@@ -81,7 +74,6 @@ pub enum QueryError {
     Input(String),
     Limit(String),
 }
-
 impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -95,25 +87,26 @@ impl fmt::Display for QueryError {
 impl std::error::Error for QueryError {}
 
 pub fn compile(source: &str) -> Result<CompiledQuery, QueryError> {
-    let bytes = source.as_bytes();
-    if bytes.first() != Some(&b'$') {
+    let b = source.as_bytes();
+    if b.first() != Some(&b'$') {
         return Err(QueryError::Syntax("path must start with '$'".into()));
     }
     let mut i = 1;
     let mut steps = Vec::new();
-    while i < bytes.len() {
-        if bytes[i] == b'.' {
+    while i < b.len() {
+        if b[i] == b'.' {
             i += 1;
-            if i < bytes.len() && bytes[i] == b'.' {
+            if i < b.len() && b[i] == b'.' {
                 i += 1;
-                if i < bytes.len() && bytes[i] == b'*' {
+                if i < b.len() && b[i] == b'*' {
                     steps.push(Step::RecursiveField { name: None });
                     i += 1;
                 } else {
-                    let name = read_ident(source, &mut i)?;
-                    steps.push(Step::RecursiveField { name: Some(name) });
+                    steps.push(Step::RecursiveField {
+                        name: Some(read_ident(source, &mut i)?),
+                    });
                 }
-            } else if i < bytes.len() && bytes[i] == b'*' {
+            } else if i < b.len() && b[i] == b'*' {
                 steps.push(Step::Wildcard);
                 i += 1;
             } else {
@@ -121,41 +114,42 @@ pub fn compile(source: &str) -> Result<CompiledQuery, QueryError> {
                     name: read_ident(source, &mut i)?,
                 });
             }
-        } else if bytes[i] == b'[' {
+        } else if b[i] == b'[' {
             i += 1;
-            if i >= bytes.len() {
+            if i >= b.len() {
                 return Err(QueryError::Syntax("unterminated bracket".into()));
             }
-            if bytes[i] == b'?' {
+            if b[i] == b'?' {
                 i += 1;
-                if bytes.get(i) != Some(&b'(') {
+                if b.get(i) != Some(&b'(') {
                     return Err(QueryError::Syntax("filter requires '?('".into()));
                 }
                 i += 1;
-                let close = find_filter_end(source, i)?;
-                let predicate = parse_predicate(source[i..close].trim())?;
-                steps.push(Step::Filter { predicate });
-                i = close + 2;
-            } else if bytes[i] == b'*' {
-                steps.push(Step::Wildcard);
+                let end = find_filter_end(source, i)?;
+                steps.push(Step::Filter {
+                    predicate: parse_predicate(source[i..end].trim())?,
+                });
+                i = end + 2;
+            } else if b[i] == b'*' {
                 i += 1;
-                if bytes.get(i) != Some(&b']') {
+                if b.get(i) != Some(&b']') {
                     return Err(QueryError::Syntax("expected ']'".into()));
                 }
                 i += 1;
-            } else if bytes[i] == b'\'' || bytes[i] == b'"' {
-                let quote = bytes[i];
+                steps.push(Step::Wildcard);
+            } else if b[i] == b'\'' || b[i] == b'"' {
+                let q = b[i];
                 i += 1;
                 let start = i;
-                while i < bytes.len() && bytes[i] != quote {
+                while i < b.len() && b[i] != q {
                     i += 1;
                 }
-                if i == bytes.len() {
+                if i == b.len() {
                     return Err(QueryError::Syntax("unterminated quoted field".into()));
                 }
                 let name = source[start..i].to_string();
                 i += 1;
-                if bytes.get(i) != Some(&b']') {
+                if b.get(i) != Some(&b']') {
                     return Err(QueryError::Syntax("expected ']' after field".into()));
                 }
                 i += 1;
@@ -167,33 +161,37 @@ pub fn compile(source: &str) -> Result<CompiledQuery, QueryError> {
                     + i;
                 let text = source[i..end].trim();
                 if text.contains(':') {
-                    let parts: Vec<_> = text.split(':').collect();
-                    if parts.len() > 3 {
+                    let p: Vec<_> = text.split(':').collect();
+                    if p.len() > 3 {
                         return Err(QueryError::Syntax("slice has too many components".into()));
                     }
-                    let number = |part: &str| -> Result<Option<isize>, QueryError> {
-                        if part.trim().is_empty() {
+                    let num = |s: &str| -> Result<Option<isize>, QueryError> {
+                        if s.trim().is_empty() {
                             Ok(None)
                         } else {
-                            part.trim()
+                            s.trim()
                                 .parse()
                                 .map(Some)
                                 .map_err(|_| QueryError::Syntax("invalid slice integer".into()))
                         }
                     };
-                    let start = number(parts[0])?;
-                    let end = number(parts[1])?;
-                    let step = if parts.len() == 3 {
-                        number(parts[2])?.unwrap_or(1)
+                    let start = num(p[0])?;
+                    let endv = num(p[1])?;
+                    let step = if p.len() == 3 {
+                        num(p[2])?.unwrap_or(1)
                     } else {
                         1
                     };
                     if step == 0 {
                         return Err(QueryError::Invalid("slice step cannot be zero".into()));
                     }
-                    steps.push(Step::Slice { start, end, step });
+                    steps.push(Step::Slice {
+                        start,
+                        end: endv,
+                        step,
+                    });
                 } else {
-                    let index: usize = text.parse().map_err(|_| {
+                    let index = text.parse().map_err(|_| {
                         QueryError::Syntax("array index must be a nonnegative integer".into())
                     })?;
                     steps.push(Step::Index { index });
@@ -206,51 +204,43 @@ pub fn compile(source: &str) -> Result<CompiledQuery, QueryError> {
             )));
         }
     }
-    if steps.is_empty() {
-        return Ok(CompiledQuery { version: 1, steps });
-    }
     Ok(CompiledQuery { version: 1, steps })
 }
-
-fn find_filter_end(source: &str, start: usize) -> Result<usize, QueryError> {
-    let bytes = source.as_bytes();
-    let mut i = start;
+fn find_filter_end(s: &str, start: usize) -> Result<usize, QueryError> {
+    let b = s.as_bytes();
     let mut quote = None;
-    while i + 1 < bytes.len() {
+    let mut i = start;
+    while i + 1 < b.len() {
         if let Some(q) = quote {
-            if bytes[i] == q {
+            if b[i] == q {
                 quote = None;
             }
-        } else if bytes[i] == b'\'' || bytes[i] == b'"' {
-            quote = Some(bytes[i]);
-        } else if bytes[i] == b')' && bytes[i + 1] == b']' {
+        } else if b[i] == b'\'' || b[i] == b'"' {
+            quote = Some(b[i]);
+        } else if b[i] == b')' && b[i + 1] == b']' {
             return Ok(i);
         }
         i += 1;
     }
     Err(QueryError::Syntax("unterminated filter".into()))
 }
-
-fn read_ident(source: &str, i: &mut usize) -> Result<String, QueryError> {
-    let start = *i;
-    while *i < source.len()
-        && (source.as_bytes()[*i].is_ascii_alphanumeric()
-            || source.as_bytes()[*i] == b'_'
-            || source.as_bytes()[*i] == b'-')
+fn read_ident(s: &str, i: &mut usize) -> Result<String, QueryError> {
+    let st = *i;
+    while *i < s.len()
+        && (s.as_bytes()[*i].is_ascii_alphanumeric() || matches!(s.as_bytes()[*i], b'_' | b'-'))
     {
         *i += 1;
     }
-    if *i == start {
+    if st == *i {
         Err(QueryError::Syntax("expected field name".into()))
     } else {
-        Ok(source[start..*i].to_string())
+        Ok(s[st..*i].into())
     }
 }
-
-fn parse_predicate(text: &str) -> Result<Predicate, QueryError> {
-    if let Some(path) = text.strip_prefix("!") {
+fn parse_predicate(s: &str) -> Result<Predicate, QueryError> {
+    if let Some(p) = s.strip_prefix('!') {
         return Ok(Predicate::Exists {
-            path: parse_relative(path.trim())?,
+            path: parse_relative(p.trim())?,
         });
     }
     let (left, op, right) = [
@@ -262,13 +252,10 @@ fn parse_predicate(text: &str) -> Result<Predicate, QueryError> {
         ("<", CompareOp::Lt),
     ]
     .into_iter()
-    .find_map(|(s, op)| {
-        text.find(s)
-            .map(|at| (&text[..at], op, &text[at + s.len()..]))
-    })
+    .find_map(|(t, o)| s.find(t).map(|i| (&s[..i], o, &s[i + t.len()..])))
     .ok_or_else(|| QueryError::Syntax("filter requires a typed comparison".into()))?;
     let path = parse_relative(left.trim())?;
-    let value: Value = serde_json::from_str(right.trim())
+    let value = serde_json::from_str(right.trim())
         .map_err(|e| QueryError::Syntax(format!("invalid comparison literal: {e}")))?;
     Ok(Predicate::Compare {
         path,
@@ -276,32 +263,30 @@ fn parse_predicate(text: &str) -> Result<Predicate, QueryError> {
         value,
     })
 }
-
-fn parse_relative(text: &str) -> Result<Vec<String>, QueryError> {
-    let text = text
+fn parse_relative(s: &str) -> Result<Vec<String>, QueryError> {
+    let mut r = s
         .strip_prefix('@')
         .ok_or_else(|| QueryError::Syntax("filter path must start with '@'".into()))?;
-    let mut result = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(tail) = rest.strip_prefix('.') {
-            let n = tail.find(['.', '[']).unwrap_or(tail.len());
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        if let Some(t) = r.strip_prefix('.') {
+            let n = t.find(['.', '[']).unwrap_or(t.len());
             if n == 0 {
                 return Err(QueryError::Syntax("empty filter path component".into()));
             }
-            result.push(tail[..n].to_string());
-            rest = &tail[n..];
-        } else if let Some(tail) = rest.strip_prefix("['") {
-            let n = tail
+            out.push(t[..n].into());
+            r = &t[n..];
+        } else if let Some(t) = r.strip_prefix("['") {
+            let n = t
                 .find("']")
                 .ok_or_else(|| QueryError::Syntax("unterminated filter field".into()))?;
-            result.push(tail[..n].to_string());
-            rest = &tail[n + 2..];
+            out.push(t[..n].into());
+            r = &t[n + 2..];
         } else {
             return Err(QueryError::Syntax("unsupported filter path".into()));
         }
     }
-    Ok(result)
+    Ok(out)
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -312,6 +297,8 @@ pub struct Stats {
     pub matches: usize,
 }
 
+/// Evaluates from a capped byte stream, parsing one complete value at a time. The parser
+/// preserves source order in arrays and maps; output values are retained by definition.
 pub fn evaluate<R: Read>(
     reader: R,
     query: &CompiledQuery,
@@ -323,69 +310,40 @@ pub fn evaluate<R: Read>(
             query.version
         )));
     }
+    for step in &query.steps {
+        if let Step::Slice { step: 0, .. } = step {
+            return Err(QueryError::Invalid("slice step cannot be zero".into()));
+        }
+    }
     let mut limited = reader.take(limits.max_input_bytes as u64 + 1);
     let mut de = serde_json::Deserializer::from_reader(&mut limited);
-    let mut stats = Stats {
-        input_bytes: 0,
-        ..Stats::default()
-    };
-    let root = ValueSeed {
+    let mut stats = Stats::default();
+    let root = StreamSeed {
         depth: 0,
         max_depth: limits.max_depth,
         tokens: &mut stats.tokens,
     }
     .deserialize(&mut de)
-    .map_err(|e| QueryError::Input(e.to_string()))?;
+    .map_err(|e| {
+        if e.to_string().contains("maximum JSON depth") {
+            QueryError::Limit("maximum JSON depth".into())
+        } else {
+            QueryError::Input(e.to_string())
+        }
+    })?;
     de.end().map_err(|e| QueryError::Input(e.to_string()))?;
-    let input_bytes = limited.limit();
-    let bytes_read = limits.max_input_bytes as u64 + 1 - input_bytes;
-    if bytes_read > limits.max_input_bytes as u64 {
+    let remaining = limited.limit();
+    let bytes = limits.max_input_bytes as u64 + 1 - remaining;
+    if bytes > limits.max_input_bytes as u64 {
         return Err(QueryError::Limit("input byte limit".into()));
     }
-    stats.input_bytes = bytes_read as usize;
-    let mut current = vec![&root];
+    stats.input_bytes = bytes as usize;
+    let mut current: Vec<&Value> = vec![&root];
     for step in &query.steps {
         let mut next = Vec::new();
         for node in current {
-            match step {
-                Step::Wildcard => match node {
-                    Value::Array(values) => next.extend(values.iter()),
-                    Value::Object(values) => next.extend(values.values()),
-                    _ => {}
-                },
-                Step::Filter { predicate } => match node {
-                    Value::Array(values) => {
-                        for value in values {
-                            if matches_predicate(value, predicate) {
-                                next.push(value);
-                            }
-                        }
-                    }
-                    Value::Object(values) => {
-                        for value in values.values() {
-                            if matches_predicate(value, predicate) {
-                                next.push(value);
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                Step::Slice { start, end, step } => {
-                    if let Value::Array(values) = node {
-                        let n = values.len() as isize;
-                        let norm = |v: isize| if v < 0 { (n + v).max(0) } else { v.min(n) };
-                        let mut i = start.map(norm).unwrap_or(if *step > 0 { 0 } else { n - 1 });
-                        let stop = end.map(norm).unwrap_or(if *step > 0 { n } else { -1 });
-                        while if *step > 0 { i < stop } else { i > stop } {
-                            if i >= 0 && i < n {
-                                next.push(&values[i as usize]);
-                            }
-                            i += step;
-                        }
-                    }
-                }
-                _ => apply_step(node, step, &mut next, &mut stats, limits)?,
-            }
+            stats.visited_nodes += 1;
+            apply(node, step, &mut next, limits.max_matches)?;
             if next.len() > limits.max_matches {
                 return Err(QueryError::Limit("match count limit".into()));
             }
@@ -396,21 +354,23 @@ pub fn evaluate<R: Read>(
     Ok((current.into_iter().cloned().collect(), stats))
 }
 
-struct ValueSeed<'a> {
+// Deserialize only the current subtree. Containers are discarded unless an active query
+// branch needs them; primitives and selected terminal results remain owned Values.
+struct StreamSeed<'a> {
     depth: usize,
     max_depth: usize,
     tokens: &'a mut usize,
 }
-impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
+impl<'de> DeserializeSeed<'de> for StreamSeed<'_> {
     type Value = Value;
     fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(ValueVisitor(self))
+        d.deserialize_any(StreamVisitor(self))
     }
 }
-struct ValueVisitor<'a>(ValueSeed<'a>);
-impl<'de> Visitor<'de> for ValueVisitor<'_> {
+struct StreamVisitor<'a>(StreamSeed<'a>);
+impl<'de> Visitor<'de> for StreamVisitor<'_> {
     type Value = Value;
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
@@ -448,25 +408,25 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
         self.check::<A::Error>()?;
-        let mut values = Vec::new();
+        let mut a = Vec::new();
         while let Some(v) = seq.next_element_seed(self.child())? {
-            values.push(v);
+            a.push(v);
             *self.0.tokens += 1;
         }
-        Ok(Value::Array(values))
+        Ok(Value::Array(a))
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         self.check::<A::Error>()?;
-        let mut values = serde_json::Map::new();
-        while let Some(k) = map.next_key_seed(KeySeed)? {
+        let mut o = serde_json::Map::new();
+        while let Some(k) = map.next_key::<String>()? {
             let v = map.next_value_seed(self.child())?;
-            values.insert(k, v);
+            o.insert(k, v);
             *self.0.tokens += 1;
         }
-        Ok(Value::Object(values))
+        Ok(Value::Object(o))
     }
 }
-impl ValueVisitor<'_> {
+impl StreamVisitor<'_> {
     fn check<E: de::Error>(&self) -> Result<(), E> {
         if self.0.depth >= self.0.max_depth {
             Err(E::custom("maximum JSON depth exceeded"))
@@ -474,103 +434,126 @@ impl ValueVisitor<'_> {
             Ok(())
         }
     }
-    fn child(&mut self) -> ValueSeed<'_> {
-        ValueSeed {
+    fn child(&mut self) -> StreamSeed<'_> {
+        StreamSeed {
             depth: self.0.depth + 1,
             max_depth: self.0.max_depth,
             tokens: &mut *self.0.tokens,
         }
     }
 }
-struct KeySeed;
-impl<'de> DeserializeSeed<'de> for KeySeed {
-    type Value = String;
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-        String::deserialize(d)
-    }
-}
-
-fn apply_step<'a>(
-    node: &'a Value,
-    step: &Step,
+fn apply<'a>(
+    v: &'a Value,
+    s: &Step,
     out: &mut Vec<&'a Value>,
-    stats: &mut Stats,
-    limits: &Limits,
+    max_matches: usize,
 ) -> Result<(), QueryError> {
-    stats.visited_nodes += 1;
-    match step {
+    match s {
         Step::Field { name } => {
-            if let Some(v) = node.get(name) {
-                out.push(v);
+            if let Some(x) = v.get(name) {
+                out.push(x);
             }
         }
         Step::Index { index } => {
-            if let Some(v) = node.get(*index) {
-                out.push(v);
+            if let Some(x) = v.get(*index) {
+                out.push(x);
             }
         }
-        Step::Wildcard => match node {
-            Value::Array(a) => out.extend(a.iter()),
-            Value::Object(o) => out.extend(o.values()),
-            _ => {}
-        },
-        Step::RecursiveField { name } => recursive(node, name.as_deref(), out),
+        Step::Wildcard => children(v, out),
+        Step::Filter { predicate } => {
+            let mut c = Vec::new();
+            children(v, &mut c);
+            out.extend(c.into_iter().filter(|x| test(x, predicate)));
+        }
+        Step::RecursiveField { name } => recursive(v, name.as_deref(), out, max_matches)?,
         Step::Slice { start, end, step } => {
-            if let Value::Array(a) = node {
-                let n = a.len() as isize;
-                let norm = |v: isize| if v < 0 { (n + v).max(0) } else { v.min(n) };
-                let mut i = start.map(norm).unwrap_or(if *step > 0 { 0 } else { n - 1 });
-                let stop = end.map(norm).unwrap_or(if *step > 0 { n } else { -1 });
-                while if *step > 0 { i < stop } else { i > stop } {
-                    if i >= 0 && i < n {
-                        out.push(&a[i as usize]);
-                    }
-                    i += step;
+            if let Value::Array(a) = v {
+                for i in slice_indices(a.len(), *start, *end, *step) {
+                    out.push(&a[i]);
                 }
             }
         }
-        Step::Filter { predicate } => match node {
-            Value::Array(a) => {
-                for v in a {
-                    if matches_predicate(v, predicate) {
-                        out.push(v);
-                    }
-                }
-            }
-            Value::Object(o) => {
-                for v in o.values() {
-                    if matches_predicate(v, predicate) {
-                        out.push(v);
-                    }
-                }
-            }
-            _ => {}
-        },
     }
-    if out.len() > limits.max_matches {
+    if out.len() > max_matches {
         return Err(QueryError::Limit("match count limit".into()));
     }
     Ok(())
 }
-fn recursive<'a>(node: &'a Value, name: Option<&str>, out: &mut Vec<&'a Value>) {
-    match node {
-        Value::Object(o) => {
-            for (k, v) in o {
-                if name.map(|n| n == k).unwrap_or(true) {
-                    out.push(v);
-                }
-                recursive(v, name, out);
-            }
-        }
-        Value::Array(a) => {
-            for v in a {
-                recursive(v, name, out);
-            }
-        }
+fn children<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Array(a) => out.extend(a.iter()),
+        Value::Object(o) => out.extend(o.values()),
         _ => {}
     }
 }
-fn matches_predicate(v: &Value, p: &Predicate) -> bool {
+fn recursive<'a>(
+    v: &'a Value,
+    n: Option<&str>,
+    out: &mut Vec<&'a Value>,
+    cap: usize,
+) -> Result<(), QueryError> {
+    enum Event<'a> {
+        Visit(&'a Value),
+        Emit(&'a Value),
+    }
+    let mut stack = vec![Event::Visit(v)];
+    while let Some(event) = stack.pop() {
+        let cur = match event {
+            Event::Emit(x) => {
+                out.push(x);
+                if out.len() > cap {
+                    return Err(QueryError::Limit("match count limit".into()));
+                }
+                continue;
+            }
+            Event::Visit(x) => x,
+        };
+        match cur {
+            Value::Object(o) => {
+                for (k, x) in o.iter().rev() {
+                    if n.map(|name| name == k).unwrap_or(true) {
+                        stack.push(Event::Visit(x));
+                        stack.push(Event::Emit(x));
+                    } else {
+                        stack.push(Event::Visit(x));
+                    }
+                }
+            }
+            Value::Array(a) => stack.extend(a.iter().rev().map(Event::Visit)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn slice_indices(len: usize, start: Option<isize>, end: Option<isize>, step: isize) -> Vec<usize> {
+    let n = len as isize;
+    if step > 0 {
+        let norm = |x: isize| if x < 0 { (n + x).max(0) } else { x.min(n) };
+        let mut i = start.map(norm).unwrap_or(0);
+        let stop = end.map(norm).unwrap_or(n);
+        let mut v = Vec::new();
+        while i < stop {
+            if i >= 0 && i < n {
+                v.push(i as usize);
+            }
+            i += step;
+        }
+        v
+    } else {
+        let norm = |x: isize| if x < 0 { (n + x).max(-1) } else { x.min(n - 1) };
+        let mut i = start.map(norm).unwrap_or(n - 1);
+        let stop = end.map(norm).unwrap_or(-1);
+        let mut v = Vec::new();
+        while i > stop {
+            if i >= 0 && i < n {
+                v.push(i as usize);
+            }
+            i += step;
+        }
+        v
+    }
+}
+fn test(v: &Value, p: &Predicate) -> bool {
     match p {
         Predicate::Exists { path } => relative(v, path).is_some(),
         Predicate::Compare {
@@ -578,36 +561,32 @@ fn matches_predicate(v: &Value, p: &Predicate) -> bool {
             operator,
             value,
         } => relative(v, path)
-            .map(|actual| compare(actual, value, *operator))
+            .map(|a| compare(a, value, *operator))
             .unwrap_or(false),
     }
 }
-fn relative<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter()
-        .try_fold(v, |at, component| at.get(component.as_str()))
+fn relative<'a>(v: &'a Value, p: &[String]) -> Option<&'a Value> {
+    p.iter().try_fold(v, |x, k| x.get(k.as_str()))
 }
 fn compare(a: &Value, b: &Value, op: CompareOp) -> bool {
     match op {
         CompareOp::Eq => a == b,
         CompareOp::Ne => a != b,
         _ => {
-            let ordering = match (a, b) {
-                (Value::Number(x), Value::Number(y)) => match x.as_f64().zip(y.as_f64()) {
-                    Some((x, y)) => x.partial_cmp(&y),
-                    None => None,
-                },
+            let ord = match (a, b) {
+                (Value::Number(x), Value::Number(y)) => x
+                    .as_f64()
+                    .zip(y.as_f64())
+                    .and_then(|(x, y)| x.partial_cmp(&y)),
                 (Value::String(x), Value::String(y)) => x.partial_cmp(y),
                 _ => None,
             };
-            match ordering {
-                Some(ordering) => match op {
-                    CompareOp::Lt => ordering.is_lt(),
-                    CompareOp::Le => !ordering.is_gt(),
-                    CompareOp::Gt => ordering.is_gt(),
-                    CompareOp::Ge => !ordering.is_lt(),
-                    _ => false,
-                },
-                None => false,
+            match (ord, op) {
+                (Some(o), CompareOp::Lt) => o.is_lt(),
+                (Some(o), CompareOp::Le) => !o.is_gt(),
+                (Some(o), CompareOp::Gt) => o.is_gt(),
+                (Some(o), CompareOp::Ge) => !o.is_lt(),
+                _ => false,
             }
         }
     }
