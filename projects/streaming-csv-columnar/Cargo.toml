@@ -1,0 +1,12 @@
+[package]
+name = "streaming-csv-columnar"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded streaming CSV scanner into typed columnar batches"
+license = "MIT"
+
+[dependencies]
+
+[[bin]]
+name = "csv-columnar"
+path = "src/main.rs"
