@@ -31,3 +31,18 @@ fn parser_is_bounded_and_normalization_is_stable() {
     assert_eq!(parse_export(&b"{\"data\":[]}"[..], 32).unwrap()["data"].as_array().unwrap().len(), 0);
     assert_eq!(parse_export(&b"{\"data\":[]}"[..], 4).unwrap_err().code, "input_limit");
 }
+
+#[test]
+fn rejects_malformed_regions_without_counting_unmapped_lines() {
+    let export = json!({"data":[{"files":[
+        {"filename":"src/lib.rs","regions":[["bad",1,1,2,1,false],[1,1,1,2,1,false]]},
+        {"filename":"src/absent.rs","regions":[[1,1,1,2,1,false]]}
+    ]}]});
+    let sources = BTreeMap::from([("src/lib.rs".into(), "fn present() {}\n".into())]);
+    let report = map_export(&export, &sources);
+    assert_eq!(report.regions.len(), 2);
+    assert_eq!(report.regions[0].status, "unmapped");
+    assert_eq!(report.files[0].covered_lines, 1);
+    assert_eq!(report.files[0].unmapped_lines, 0);
+    assert!(report.diagnostics.iter().any(|diagnostic| diagnostic.code == "invalid_region"));
+}

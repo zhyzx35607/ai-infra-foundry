@@ -141,8 +141,12 @@ pub fn map_export(export: &Value, sources: &BTreeMap<String, String>) -> Report 
                     diagnostics.push(Diagnostic { code: "invalid_region".into(), message: "region must be an array".into(), path: Some(path.clone()), line: None });
                     continue;
                 };
-                if tuple.len() < 5 {
-                    diagnostics.push(Diagnostic { code: "invalid_region".into(), message: "region requires five numeric fields".into(), path: Some(path.clone()), line: None });
+                // llvm-cov regions are [start line, start column, end line,
+                // end column, execution count, file id, expanded file id,
+                // region kind]. The final fields vary by export version; the
+                // first five are required and must be unsigned integers.
+                if tuple.len() < 5 || tuple[..5].iter().any(|field| field.as_u64().is_none()) {
+                    diagnostics.push(Diagnostic { code: "invalid_region".into(), message: "region requires five unsigned numeric fields".into(), path: Some(path.clone()), line: None });
                     continue;
                 }
                 let start_line = number(&tuple[0]);
@@ -170,14 +174,13 @@ pub fn map_export(export: &Value, sources: &BTreeMap<String, String>) -> Report 
         for region in regions.iter().filter(|region| region.file == path) {
             summary.regions += 1;
             match region.status.as_str() { "covered" => summary.covered_regions += 1, "uncovered" => summary.uncovered_regions += 1, "skipped" => summary.skipped_regions += 1, _ => summary.unmapped_regions += 1 }
-            if region.start_line > 0 && region.start_line <= summary.lines {
+            if region.status != "unmapped" && region.start_line > 0 && region.start_line <= summary.lines {
                 let state = line_states.entry(region.start_line).or_insert(&region.status);
                 if region.status == "covered" || (*state != "covered" && (region.status == "uncovered" || region.status == "skipped")) { *state = &region.status; }
             }
         }
-        for (line, state) in line_states {
+        for (_line, state) in line_states {
             match state { "covered" => summary.covered_lines += 1, "uncovered" => summary.uncovered_lines += 1, "skipped" => summary.skipped_lines += 1, _ => summary.unmapped_lines += 1 }
-            let _ = line;
         }
         summaries.push(summary);
     }
