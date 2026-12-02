@@ -65,3 +65,53 @@ fn checks_shard_index_bidirectionally() {
         .iter()
         .any(|item| item.code == "unindexed_shard_tensor"));
 }
+
+#[test]
+fn rejects_truncation_overflow_metadata_and_tensor_limits() {
+    let truncated = 20u64
+        .to_le_bytes()
+        .into_iter()
+        .chain(b"{}".iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inspect(&truncated, None, Limits::default()).diagnostics[0].code,
+        "truncated_header"
+    );
+
+    let overflow = file(
+        r#"{"x":{"dtype":"F64","shape":[18446744073709551615,2],"data_offsets":[0,0]}}"#,
+        &[],
+    );
+    assert!(inspect(&overflow, None, Limits::default())
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "shape_overflow"));
+
+    let metadata = file(r#"{"__metadata__":{"note":"long"}}"#, &[]);
+    let report = inspect(
+        &metadata,
+        None,
+        Limits {
+            max_metadata_bytes: 2,
+            ..Limits::default()
+        },
+    );
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "metadata_too_large"));
+
+    let two = file(
+        r#"{"a":{"dtype":"U8","shape":[0],"data_offsets":[0,0]},"b":{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#,
+        &[],
+    );
+    let limited = inspect(
+        &two,
+        None,
+        Limits {
+            max_tensors: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(limited.diagnostics.iter().any(|d| d.code == "tensor_limit"));
+}

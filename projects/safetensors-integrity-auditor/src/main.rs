@@ -1,12 +1,12 @@
-use safetensors_integrity_auditor::{inspect, inspect_shard_index, Limits};
+use safetensors_integrity_auditor::{inspect_shard_index, inspect_sized, Limits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::process;
 
 fn usage() -> ! {
-    eprintln!("usage: safetensors-audit <file> [--max-header-bytes N] [--max-tensors N] [--max-nesting N] [--shard-index FILE] [--pretty]");
+    eprintln!("usage: safetensors-audit <file> [--max-header-bytes N] [--max-tensors N] [--max-metadata-bytes N] [--max-nesting N] [--shard-index FILE] [--pretty]");
     process::exit(2)
 }
 
@@ -27,38 +27,47 @@ fn main() {
             "--pretty" => pretty = true,
             "--max-header-bytes" => limits.max_header_bytes = number(args.next()),
             "--max-tensors" => limits.max_tensors = number(args.next()),
+            "--max-metadata-bytes" => limits.max_metadata_bytes = number(args.next()),
             "--max-nesting" => limits.max_nesting = number(args.next()),
             "--shard-index" => shard_index = args.next(),
             _ => usage(),
         }
     }
-    let file = File::open(&path).unwrap_or_else(|error| {
+    let mut file = File::open(&path).unwrap_or_else(|error| {
         eprintln!("cannot read input: {error}");
         process::exit(2)
     });
-    let max_file = limits.max_header_bytes.saturating_add(8);
-    let mut bytes = Vec::new();
-    if let Err(error) = file
-        .take(max_file.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
-    {
+    let file_size = file
+        .metadata()
+        .unwrap_or_else(|error| {
+            eprintln!("cannot inspect input: {error}");
+            process::exit(2)
+        })
+        .len();
+    let mut prefix = [0u8; 8];
+    let prefix_len = file.read(&mut prefix).unwrap_or_else(|error| {
         eprintln!("cannot read input: {error}");
         process::exit(2);
+    });
+    let mut bytes = prefix[..prefix_len].to_vec();
+    if prefix_len == 8 {
+        let declared = u64::from_le_bytes(prefix);
+        if declared <= limits.max_header_bytes as u64 {
+            bytes.resize(8 + declared as usize, 0);
+            if let Err(error) = file.seek(SeekFrom::Start(8)) {
+                eprintln!("cannot read header: {error}");
+                process::exit(2);
+            }
+            let mut actual = Vec::with_capacity(declared as usize);
+            if let Err(error) = file.take(declared).read_to_end(&mut actual) {
+                eprintln!("cannot read header: {error}");
+                process::exit(2);
+            }
+            bytes.truncate(8);
+            bytes.extend_from_slice(&actual);
+        }
     }
-    let too_large = bytes.len() > max_file;
-    let mut report = inspect(&bytes, Some(&path), limits);
-    if too_large && report.diagnostics.is_empty() {
-        report.valid = false;
-        report
-            .diagnostics
-            .push(safetensors_integrity_auditor::Diagnostic {
-                code: "file_too_large",
-                message: "file exceeds bounded read size".into(),
-                file: Some(path.clone()),
-                tensor: None,
-                byte_offset: None,
-            });
-    }
+    let report = inspect_sized(&bytes, file_size, Some(&path), limits);
     let mut output = serde_json::json!({ "report": report });
     if let Some(index_path) = shard_index {
         let index_file = File::open(&index_path).unwrap_or_else(|error| {

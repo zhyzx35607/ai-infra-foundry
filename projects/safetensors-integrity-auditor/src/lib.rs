@@ -40,6 +40,7 @@ impl<'de> serde::Deserialize<'de> for Header {
 pub struct Limits {
     pub max_header_bytes: usize,
     pub max_tensors: usize,
+    pub max_metadata_bytes: usize,
     pub max_nesting: usize,
 }
 
@@ -48,6 +49,7 @@ impl Default for Limits {
         Self {
             max_header_bytes: 100 * 1024 * 1024,
             max_tensors: 1_000_000,
+            max_metadata_bytes: 1024 * 1024,
             max_nesting: 64,
         }
     }
@@ -135,7 +137,53 @@ fn nesting_depth(bytes: &[u8]) -> usize {
     maximum
 }
 
+fn object_key_offsets(bytes: &[u8]) -> BTreeMap<String, usize> {
+    let mut offsets = BTreeMap::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let end = i;
+        i += 1;
+        let mut colon = i;
+        while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+            colon += 1;
+        }
+        if colon < bytes.len() && bytes[colon] == b':' {
+            if let Ok(key) = serde_json::from_slice::<String>(&bytes[start..=end]) {
+                offsets.entry(key).or_insert(start);
+            }
+        }
+    }
+    offsets
+}
+
 pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
+    inspect_sized(data, data.len() as u64, file, limits)
+}
+
+/// Inspect a file when `data` contains only its 8-byte prefix and full header.
+/// `file_size` is obtained from the input's metadata, so tensor payloads need
+/// not be read into memory.
+pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Limits) -> Report {
     let mut diagnostics = Vec::new();
     let mut tensors = Vec::new();
     let file_name = file.map(str::to_owned);
@@ -148,7 +196,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(data.len() as u64),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: None,
             data_size: None,
             tensors,
@@ -167,7 +215,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(0),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: Some(length),
             data_size: None,
             tensors,
@@ -187,7 +235,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(0),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: Some(length),
             data_size: None,
             tensors,
@@ -204,7 +252,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(0),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: Some(length),
             data_size: None,
             tensors,
@@ -221,7 +269,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(data.len() as u64),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: Some(length),
             data_size: None,
             tensors,
@@ -238,9 +286,9 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
             Some(8),
         ));
         return Report {
-            file_size: data.len() as u64,
+            file_size,
             header_size: Some(length),
-            data_size: Some((data.len() - header_end) as u64),
+            data_size: file_size.checked_sub(header_end as u64),
             tensors,
             diagnostics,
             valid: false,
@@ -257,23 +305,54 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 Some(8 + error.column().saturating_sub(1) as u64),
             ));
             return Report {
-                file_size: data.len() as u64,
+                file_size,
                 header_size: Some(length),
-                data_size: Some((data.len() - header_end) as u64),
+                data_size: file_size.checked_sub(header_end as u64),
                 tensors,
                 diagnostics,
                 valid: false,
             };
         }
     };
-    let data_size = (data.len() - header_end) as u64;
+    let Some(data_size) = file_size.checked_sub(header_end as u64) else {
+        diagnostics.push(diagnostic(
+            "truncated_header",
+            "header extends beyond file size",
+            file_name,
+            None,
+            Some(file_size),
+        ));
+        return Report {
+            file_size,
+            header_size: Some(length),
+            data_size: None,
+            tensors,
+            diagnostics,
+            valid: false,
+        };
+    };
+    let key_offsets = object_key_offsets(header);
     let mut ranges: Vec<(u64, u64, String)> = Vec::new();
     let mut names = BTreeSet::new();
     let mut count = 0usize;
     for (name, value) in parsed.0 {
         if name == "__metadata__" {
+            let metadata_bytes = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
+            if metadata_bytes > limits.max_metadata_bytes {
+                diagnostics.push(diagnostic(
+                    "metadata_too_large",
+                    format!(
+                        "metadata is {metadata_bytes} bytes; limit is {}",
+                        limits.max_metadata_bytes
+                    ),
+                    file_name.clone(),
+                    None,
+                    Some(8 + key_offsets.get(&name).copied().unwrap_or(0) as u64),
+                ));
+            }
             continue;
         }
+        let provenance = Some(8 + key_offsets.get(&name).copied().unwrap_or(0) as u64);
         count += 1;
         if count > limits.max_tensors {
             diagnostics.push(diagnostic(
@@ -281,7 +360,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 format!("tensor count exceeds limit {}", limits.max_tensors),
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             break;
         }
@@ -291,7 +370,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "duplicate tensor name",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
         }
         let Some(desc) = value.as_object() else {
@@ -300,7 +379,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "tensor descriptor must be an object",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             continue;
         };
@@ -313,7 +392,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "tensor requires dtype, shape array, and two data_offsets",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             continue;
         }
@@ -324,7 +403,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "shape dimensions must be nonnegative integers",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             continue;
         };
@@ -334,7 +413,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 format!("unsupported dtype {dtype:?}"),
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             continue;
         };
@@ -351,7 +430,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "shape element count overflows u64",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
         }
         let start = offsets.unwrap()[0].as_u64();
@@ -362,7 +441,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 "offsets must be nonnegative integers",
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
             continue;
         };
@@ -372,7 +451,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 format!("range [{start}, {end}) exceeds data region of {data_size} bytes"),
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
         }
         if start % size != 0 {
@@ -381,7 +460,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                 format!("start offset {start} is not aligned to dtype size {size}"),
                 file_name.clone(),
                 Some(name.clone()),
-                Some(8),
+                provenance,
             ));
         }
         if let Some(expected) = expected {
@@ -394,7 +473,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
                     ),
                     file_name.clone(),
                     Some(name.clone()),
-                    Some(8),
+                    provenance,
                 ));
             }
         }
@@ -441,7 +520,7 @@ pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
     }
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     Report {
-        file_size: data.len() as u64,
+        file_size,
         header_size: Some(length),
         data_size: Some(data_size),
         valid: diagnostics.is_empty(),
