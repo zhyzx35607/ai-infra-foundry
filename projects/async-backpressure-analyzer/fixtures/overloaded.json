@@ -1,0 +1,1 @@
+{"name":"overloaded","duration":60,"seed":42,"max_events":200000,"arrival":{"rate":4,"burst_rate":30,"burst_period":10,"burst_duration":4},"stages":[{"name":"decode","capacity":16,"service_rate":12,"policy":"block","next":"persist"},{"name":"persist","capacity":4,"service_rate":2,"policy":"drop_newest"}]}

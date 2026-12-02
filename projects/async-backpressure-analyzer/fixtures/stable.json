@@ -1,0 +1,1 @@
+{"name":"stable","duration":60,"seed":42,"max_events":200000,"arrival":{"rate":4,"burst_rate":8,"burst_period":10,"burst_duration":1},"stages":[{"name":"decode","capacity":16,"service_rate":12,"policy":"block","next":"persist"},{"name":"persist","capacity":12,"service_rate":9,"policy":"block"}]}

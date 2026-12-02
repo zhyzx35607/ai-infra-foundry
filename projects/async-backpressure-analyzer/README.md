@@ -1,7 +1,13 @@
-# Rust Async Backpressure Analyzer
+# Async Pipeline Backpressure Analyzer
 
-This crate statically scans Rust source for likely queue growth and detached async work. It recognizes common Tokio channel construction and sends, stream buffering calls, and spawned tasks, then reports source locations with confidence and flow evidence. It is a heuristic review aid: it does not type-check source or prove runtime rates.
+This crate simulates bounded asynchronous pipelines before deployment. Each stage has a finite queue, exponential service-time distribution, and an overload policy (`block`, `drop_newest`, or `shed`). Sources use seeded Poisson arrivals with an optional periodic high-rate burst envelope. Stage links form a directed acyclic graph; cycles and invalid rates/capacities are rejected. A hard event limit bounds simulation work.
 
-Run `cargo run --manifest-path projects/async-backpressure-analyzer/Cargo.toml -- <path>` to scan a file or workspace. Use `--format json` for machine-readable findings; configurable queue limits and deterministic source suppressions are available through the CLI. The fixtures in `fixtures/` are standalone source snippets for risky unbounded sending and bounded, awaited consumption.
+Run the JSONL CLI with `cargo run --offline --manifest-path projects/async-backpressure-analyzer/Cargo.toml -- < scenarios.jsonl`. Each non-empty input line is a self-contained scenario and yields one deterministic JSON report. Add `--compare` to emit one object containing all reports and a bottleneck frequency map.
 
-The analyzer uses a bounded parser input size and reports malformed Rust as a parse diagnostic rather than aborting a workspace scan. Findings should be reviewed alongside the cited producer-to-buffer-to-consumer evidence.
+Example scenario:
+
+```json
+{"name":"overload","duration":30,"seed":7,"max_events":200000,"arrival":{"rate":8,"burst_rate":20,"burst_period":5,"burst_duration":1},"stages":[{"name":"decode","capacity":16,"service_rate":12,"policy":"block","next":"store"},{"name":"store","capacity":4,"service_rate":3,"policy":"drop_newest"}]}
+```
+
+Reports include per-stage offered/completed events, losses, blocked count, maximum and mean queue depth, utilization, loss rate, and the attributed bottleneck. Utilization and queue summaries cover processed event time; when `event_limit_reached` is true, the run is intentionally truncated and should be repeated with a larger cap for deployment estimates.
