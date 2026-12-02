@@ -1,0 +1,10 @@
+[package]
+name = "rust-abi-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded native ABI compatibility auditor for Rust libraries"
+license = "Apache-2.0"
+
+[[bin]]
+name = "rust-abi-auditor"
+path = "src/main.rs"
