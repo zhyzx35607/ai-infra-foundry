@@ -12,3 +12,5 @@ cargo run --offline --manifest-path projects/rust-abi-auditor/Cargo.toml -- comp
 Capture writes a normalized JSON inventory. Compare emits JSON with added, removed, and changed symbols, severity, and evidence. Exit status is 0 for compatible changes, 1 for breaking changes, and 2 for input or command errors.
 
 The portable JSON inventory format is an object with `format`, optional `architecture`, and `exports`. Each export has `name`, `visibility`, and optional `binding`, `symbol_type`, `calling_convention`, `version`, and `size` fields.
+
+Run the library and CLI tests with `cargo test --offline --manifest-path projects/rust-abi-auditor/Cargo.toml`.
