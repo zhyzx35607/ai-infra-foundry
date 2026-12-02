@@ -1,405 +1,59 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScheduleError {
-    Invalid(String),
-    DuplicateId(String),
-    Overflow,
-}
-impl fmt::Display for ScheduleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(s) => write!(f, "invalid input: {s}"),
-            Self::DuplicateId(s) => write!(f, "duplicate request id: {s}"),
-            Self::Overflow => write!(f, "service-time arithmetic overflow"),
-        }
-    }
-}
+pub enum ScheduleError { Invalid(String), DuplicateId(String), Overflow }
+impl fmt::Display for ScheduleError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Invalid(s)=>write!(f,"invalid input: {s}"), Self::DuplicateId(s)=>write!(f,"duplicate request id: {s}"), Self::Overflow=>write!(f,"simulation time overflow") } } }
 impl std::error::Error for ScheduleError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Request {
-    pub id: String,
-    pub arrival_ms: u64,
-    pub deadline_ms: u64,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-    pub priority: u8,
-    pub model: String,
-    pub adapter: Option<String>,
-}
-impl Request {
-    pub fn validate(&self, p: &ServiceProfile) -> Result<(), ScheduleError> {
-        if self.id.is_empty() || self.model.is_empty() {
-            return Err(ScheduleError::Invalid(
-                "id and model must be nonempty".into(),
-            ));
-        }
-        if self.input_tokens == 0
-            || self.output_tokens == 0
-            || self.tokens() > p.max_request_tokens as u64
-            || self.tokens() > p.max_batch_tokens
-        {
-            return Err(ScheduleError::Invalid(format!(
-                "request {} token bounds",
-                self.id
-            )));
-        }
-        if self.deadline_ms < self.arrival_ms {
-            return Err(ScheduleError::Invalid(format!(
-                "request {} deadline precedes arrival",
-                self.id
-            )));
-        }
-        if self.priority > 9 {
-            return Err(ScheduleError::Invalid(format!(
-                "request {} priority must be 0..=9",
-                self.id
-            )));
-        }
-        Ok(())
-    }
-    pub fn tokens(&self) -> u64 {
-        self.input_tokens as u64 + self.output_tokens as u64
-    }
-}
+pub struct Request { pub id:String, pub arrival_ms:u64, pub deadline_ms:u64, pub input_tokens:u32, pub output_tokens:u32, pub priority:u8, pub model:String, pub adapter:Option<String> }
+impl Request { pub fn tokens(&self)->u64 { self.input_tokens as u64 + self.output_tokens as u64 } }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ServiceProfile {
-    pub max_batch_tokens: u64,
-    pub max_sequences: usize,
-    pub max_request_tokens: u32,
-    pub prefill_tokens_per_ms: u64,
-    pub decode_tokens_per_ms: u64,
-    pub launch_overhead_ms: u64,
-}
-impl ServiceProfile {
-    pub fn validate(&self) -> Result<(), ScheduleError> {
-        if self.max_batch_tokens == 0
-            || self.max_sequences == 0
-            || self.max_request_tokens < 2
-            || self.prefill_tokens_per_ms == 0
-            || self.decode_tokens_per_ms == 0
-        {
-            return Err(ScheduleError::Invalid("profile capacities and rates must be positive and request token limit at least two".into()));
-        }
-        Ok(())
-    }
-    fn service_ms(&self, rs: &[Request]) -> Result<u64, ScheduleError> {
-        let prompt = rs.iter().map(|r| r.input_tokens as u64).max().unwrap_or(0);
-        let decode = rs.iter().map(|r| r.output_tokens as u64).max().unwrap_or(0);
-        self.launch_overhead_ms
-            .checked_add(prompt.div_ceil(self.prefill_tokens_per_ms))
-            .and_then(|v| v.checked_add(decode.div_ceil(self.decode_tokens_per_ms)))
-            .ok_or(ScheduleError::Overflow)
-    }
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Policy {
-    EarliestDeadline,
-    Priority,
-    BestFit,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Scheduled,
-    Rejected,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Decision {
-    pub id: String,
-    pub outcome: Outcome,
-    pub reason: String,
-    pub batch_id: Option<usize>,
-    pub start_ms: Option<u64>,
-    pub finish_ms: Option<u64>,
-    pub queue_latency_ms: Option<u64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Batch {
-    pub id: usize,
-    pub request_ids: Vec<String>,
-    pub start_ms: u64,
-    pub finish_ms: u64,
-    pub tokens: u64,
-    pub padded_tokens: u64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Schedule {
-    pub policy: Policy,
-    pub decisions: Vec<Decision>,
-    pub batches: Vec<Batch>,
+pub struct ServiceProfile { pub max_batch_tokens:u64, pub max_sequences:usize, pub max_request_tokens:u32, pub prefill_tokens_per_ms:u64, pub decode_tokens_per_ms:u64, pub launch_overhead_ms:u64, pub kv_tokens:u64 }
+impl ServiceProfile { pub fn validate(&self)->Result<(),ScheduleError>{ if self.max_batch_tokens==0||self.max_sequences==0||self.max_request_tokens<2||self.prefill_tokens_per_ms==0||self.decode_tokens_per_ms==0||self.kv_tokens==0 { return Err(ScheduleError::Invalid("capacities and token rates must be positive".into())); } Ok(()) } }
+#[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum Policy { Fifo, ShortestRemainingWork, DeadlineAware }
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct RequestResult { pub id:String, pub admitted:bool, pub completion_ms:Option<u64>, pub queue_delay_ms:u64, pub deadline_missed:bool }
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Metrics { pub seed:u64, pub policy:Policy, pub requests:u64, pub completed:u64, pub rejected:u64, pub throughput_per_second:u64, pub queue_delay_p50_ms:u64, pub queue_delay_p95_ms:u64, pub deadline_misses:u64, pub preemptions:u64, pub token_utilization_per_mille:u64, pub kv_utilization_per_mille:u64, pub results:Vec<RequestResult> }
+#[derive(Clone)] struct State { request:Request, remaining:u32, ready:u64, started:bool }
+
+pub fn simulate_requests(seed:u64, requests:&[Request], profile:&ServiceProfile, policy:Policy)->Result<Metrics,ScheduleError>{
+ profile.validate()?; let mut ids=BTreeSet::new();
+ for r in requests { if r.id.is_empty()||r.model.is_empty()||r.input_tokens==0||r.output_tokens==0||r.priority>9||r.deadline_ms<r.arrival_ms||r.tokens()>profile.max_request_tokens as u64||r.tokens()>profile.kv_tokens||r.tokens()>profile.max_batch_tokens { return Err(ScheduleError::Invalid(format!("request {} violates bounds",r.id))); } if !ids.insert(r.id.clone()){return Err(ScheduleError::DuplicateId(r.id.clone()));} }
+ let mut order:Vec<usize>=(0..requests.len()).collect(); order.sort_by_key(|&i|(requests[i].arrival_ms,requests[i].id.clone()));
+ let mut states:Vec<State>=requests.iter().cloned().map(|request|State{remaining:request.output_tokens,ready:request.arrival_ms,started:false,request}).collect();
+ let mut pending:Vec<usize>=Vec::new();let mut running:Vec<usize>=Vec::new();let mut next=0;let mut now=0u64;let mut done=BTreeMap::<usize,u64>::new();let mut preemptions=0u64;let mut token_steps=0u64;let mut kv_steps=0u64;let mut busy_steps=0u64;
+ while done.len()<requests.len(){
+  while next<order.len()&&states[order[next]].request.arrival_ms<=now {pending.push(order[next]);states[order[next]].ready=now;next+=1;}
+  if running.is_empty()&&pending.is_empty(){ if next==order.len(){break} now=now.max(states[order[next]].request.arrival_ms);continue; }
+  let sort_key=|i:usize, ss:&[State]| match policy {Policy::Fifo=>(ss[i].request.arrival_ms,0u64,0u64,ss[i].request.id.clone()),Policy::ShortestRemainingWork=>(0,ss[i].remaining as u64,0,ss[i].request.id.clone()),Policy::DeadlineAware=>(ss[i].request.deadline_ms,0,std::cmp::Reverse(ss[i].request.priority).0 as u64,ss[i].request.id.clone())};
+  pending.sort_by_key(|&i|sort_key(i,&states));
+  // Admission uses current KV residency (prompt plus generated tokens). A newly arrived higher-ranked
+  // request may evict the least urgent resident; its accumulated decode work is retained.
+  loop { if pending.is_empty(){break} let i=pending[0]; let used:u64=running.iter().map(|&j|states[j].request.input_tokens as u64 + (states[j].request.output_tokens-states[j].remaining) as u64).sum(); let need=states[i].request.input_tokens as u64;
+   if running.len()<profile.max_sequences&&used+need<=profile.kv_tokens {pending.remove(0);states[i].started=true;running.push(i);continue}
+   if policy!=Policy::Fifo && !running.is_empty(){let worst=*running.iter().max_by_key(|&&j|sort_key(j,&states)).unwrap(); if sort_key(i,&states)<sort_key(worst,&states){running.retain(|&j|j!=worst);states[worst].ready=now;pending.push(worst);preemptions+=1;continue}}
+   break;
+  }
+  if running.is_empty(){ // A request whose prompt fits alone is always admissible; progress to next arrival if blocked by ordering.
+   if next<order.len(){now=now.max(states[order[next]].request.arrival_ms);continue}
+   break
+  }
+  let active=running.clone(); let batch_tokens:u64=active.iter().map(|&i|states[i].request.input_tokens as u64+(states[i].request.output_tokens-states[i].remaining) as u64).sum();
+  let decode=active.len() as u64; let duration=1; let until_arrival=if next<order.len(){states[order[next]].request.arrival_ms.saturating_sub(now)}else{u64::MAX}; let dt=duration.min(until_arrival.max(1));
+  now=now.checked_add(dt).ok_or(ScheduleError::Overflow)?;busy_steps+=dt;token_steps=token_steps.saturating_add(decode.min(profile.decode_tokens_per_ms).saturating_mul(dt));kv_steps=kv_steps.saturating_add(batch_tokens.saturating_mul(dt));
+  for i in active {let served=(profile.decode_tokens_per_ms.saturating_mul(dt)).max(1) as u32;states[i].remaining=states[i].remaining.saturating_sub(served);if states[i].remaining==0{done.insert(i,now);running.retain(|&j|j!=i);}}
+ }
+ let mut results=Vec::new();let mut delays=Vec::new();let mut misses=0u64;
+ for (i,r) in states.iter().enumerate(){let completion=done.get(&i).copied();let admitted=completion.is_some();let delay=if admitted {r.ready.saturating_sub(r.request.arrival_ms)} else {0};if admitted{delays.push(delay)}let missed=completion.is_some_and(|t|t>r.request.deadline_ms);misses+=u64::from(missed);results.push(RequestResult{id:r.request.id.clone(),admitted,completion_ms:completion,queue_delay_ms:delay,deadline_missed:missed});}
+ results.sort_by_key(|r|r.id.clone());delays.sort_unstable();let pct=|p:usize|if delays.is_empty(){0}else{delays[((delays.len()-1)*p).div_ceil(100)]};let completed=done.len() as u64;let span=done.values().copied().max().unwrap_or(1).max(1);
+ Ok(Metrics{seed,policy,requests:requests.len() as u64,completed,rejected:requests.len() as u64-completed,throughput_per_second:completed.saturating_mul(1000)/span,queue_delay_p50_ms:pct(50),queue_delay_p95_ms:pct(95),deadline_misses:misses,preemptions,token_utilization_per_mille:token_steps.saturating_mul(1000).checked_div(profile.max_batch_tokens.saturating_mul(busy_steps).max(1)).unwrap_or(0).min(1000),kv_utilization_per_mille:kv_steps.saturating_mul(1000).checked_div(profile.kv_tokens.saturating_mul(busy_steps).max(1)).unwrap_or(0).min(1000),results})
 }
 
-pub fn schedule(
-    requests: &[Request],
-    profile: &ServiceProfile,
-    policy: Policy,
-) -> Result<Schedule, ScheduleError> {
-    profile.validate()?;
-    let mut ids = BTreeSet::new();
-    for r in requests {
-        r.validate(profile)?;
-        if !ids.insert(r.id.clone()) {
-            return Err(ScheduleError::DuplicateId(r.id.clone()));
-        }
-    }
-    let mut queue = requests.to_vec();
-    queue.sort_by_key(|r| (r.arrival_ms, r.id.clone()));
-    let mut decisions = Vec::new();
-    let mut batches = Vec::new();
-    let mut now = 0u64;
-    let mut bid = 0usize;
-    while !queue.is_empty() {
-        now = now.max(queue.iter().map(|r| r.arrival_ms).min().unwrap());
-        let ready: Vec<Request> = queue
-            .iter()
-            .filter(|r| r.arrival_ms <= now)
-            .cloned()
-            .collect();
-        let mut order = ready;
-        match policy {
-            Policy::EarliestDeadline => order.sort_by_key(|r| {
-                (
-                    r.deadline_ms,
-                    std::cmp::Reverse(r.priority),
-                    r.arrival_ms,
-                    r.id.clone(),
-                )
-            }),
-            Policy::Priority => order.sort_by_key(|r| {
-                (
-                    std::cmp::Reverse(r.priority),
-                    r.deadline_ms,
-                    r.arrival_ms,
-                    r.id.clone(),
-                )
-            }),
-            Policy::BestFit => {
-                order.sort_by_key(|r| (std::cmp::Reverse(r.tokens()), r.deadline_ms, r.id.clone()))
-            }
-        }
-        let first = order.remove(0);
-        let mut selected = vec![first.clone()];
-        let mut token_sum = first.tokens();
-        for candidate in order {
-            if selected.len() >= profile.max_sequences {
-                continue;
-            }
-            if !compatible(&selected[0], &candidate) {
-                continue;
-            }
-            if token_sum + candidate.tokens() <= profile.max_batch_tokens {
-                token_sum += candidate.tokens();
-                selected.push(candidate);
-            }
-        }
-        // Reject a request that cannot finish by its own deadline even when run alone; this is an explicit admission decision.
-        let singles = selected
-            .iter()
-            .filter(|r| {
-                let finish = now.saturating_add(
-                    profile
-                        .service_ms(std::slice::from_ref(*r))
-                        .unwrap_or(u64::MAX),
-                );
-                finish > r.deadline_ms
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if !singles.is_empty() {
-            for r in &singles {
-                decisions.push(Decision {
-                    id: r.id.clone(),
-                    outcome: Outcome::Rejected,
-                    reason: "infeasible_deadline_even_as_singleton".into(),
-                    batch_id: None,
-                    start_ms: None,
-                    finish_ms: None,
-                    queue_latency_ms: None,
-                });
-                queue.retain(|x| x.id != r.id);
-            }
-            selected.retain(|r| !singles.iter().any(|x| x.id == r.id));
-            if selected.is_empty() {
-                continue;
-            }
-            token_sum = selected.iter().map(Request::tokens).sum();
-        }
-        // If batching caused a miss, deterministically keep the most urgent feasible singleton and return the rest to the queue.
-        let mut feasible = selected.clone();
-        feasible.sort_by_key(|r| (r.deadline_ms, std::cmp::Reverse(r.priority), r.id.clone()));
-        while feasible.len() > 1
-            && profile
-                .service_ms(&feasible)?
-                .checked_add(now)
-                .ok_or(ScheduleError::Overflow)?
-                > feasible.iter().map(|r| r.deadline_ms).min().unwrap()
-        {
-            let r = feasible.pop().unwrap();
-            selected.retain(|x| x.id != r.id);
-            token_sum -= r.tokens();
-        }
-        let finish = now
-            .checked_add(profile.service_ms(&selected)?)
-            .ok_or(ScheduleError::Overflow)?;
-        let padded = selected
-            .iter()
-            .map(|r| r.output_tokens as u64)
-            .max()
-            .unwrap_or(0)
-            * selected.len() as u64;
-        let batch = Batch {
-            id: bid,
-            request_ids: selected.iter().map(|r| r.id.clone()).collect(),
-            start_ms: now,
-            finish_ms: finish,
-            tokens: token_sum,
-            padded_tokens: padded,
-        };
-        for r in &selected {
-            decisions.push(Decision {
-                id: r.id.clone(),
-                outcome: Outcome::Scheduled,
-                reason: if now > r.arrival_ms {
-                    "waited_for_previous_batch_completion".into()
-                } else {
-                    "admitted_to_compatible_batch".into()
-                },
-                batch_id: Some(bid),
-                start_ms: Some(now),
-                finish_ms: Some(finish),
-                queue_latency_ms: Some(now.saturating_sub(r.arrival_ms)),
-            });
-        }
-        batches.push(batch);
-        queue.retain(|r| !selected.iter().any(|x| x.id == r.id));
-        now = finish;
-        bid += 1;
-    }
-    decisions.sort_by_key(|d| d.id.clone());
-    Ok(Schedule {
-        policy,
-        decisions,
-        batches,
-    })
-}
-fn compatible(a: &Request, b: &Request) -> bool {
-    a.model == b.model && a.adapter == b.adapter
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Metrics {
-    pub seed: u64,
-    pub policy: Policy,
-    pub requests: u64,
-    pub admitted: u64,
-    pub rejected: u64,
-    pub throughput_per_second: u64,
-    pub deadline_misses: u64,
-    pub padding_waste_tokens: u64,
-    pub queue_latency_p50_ms: u64,
-    pub queue_latency_p95_ms: u64,
-    pub batches: u64,
-}
-pub fn simulate(
-    seed: u64,
-    count: usize,
-    profile: &ServiceProfile,
-    policy: Policy,
-) -> Result<Metrics, ScheduleError> {
-    let mut rng = seed;
-    let mut next = || {
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        rng
-    };
-    let mut rs = Vec::with_capacity(count);
-    for i in 0..count {
-        let a = next();
-        let arrival = (i as u64 / 3) * 2 + (a % 3);
-        let input = (1 + (a % 240) as u32).min(profile.max_request_tokens - 1);
-        let output = (1 + ((a >> 9) % 120) as u32).min(profile.max_request_tokens - input);
-        let p = ((a >> 20) % 10) as u8;
-        let slack = 20 + ((a >> 32) % 500);
-        rs.push(Request {
-            id: format!("r{i:06}"),
-            arrival_ms: arrival,
-            deadline_ms: arrival + slack,
-            input_tokens: input,
-            output_tokens: output,
-            priority: p,
-            model: format!("model-{}", (a >> 40) % 2),
-            adapter: if a & 8 == 0 {
-                None
-            } else {
-                Some(format!("adapter-{}", (a >> 44) % 2))
-            },
-        })
-    }
-    let result = schedule(&rs, profile, policy)?;
-    let admitted = result
-        .decisions
-        .iter()
-        .filter(|d| d.outcome == Outcome::Scheduled)
-        .count() as u64;
-    let rejected = result.decisions.len() as u64 - admitted;
-    let mut lat: Vec<u64> = result
-        .decisions
-        .iter()
-        .filter_map(|d| d.queue_latency_ms)
-        .collect();
-    lat.sort_unstable();
-    let percentile = |p: usize| {
-        if lat.is_empty() {
-            0
-        } else {
-            lat[((lat.len() - 1) * p).div_ceil(100)]
-        }
-    };
-    let span = result
-        .batches
-        .iter()
-        .map(|b| b.finish_ms)
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let misses = result
-        .batches
-        .iter()
-        .flat_map(|b| b.request_ids.iter().map(move |id| (id, b.finish_ms)))
-        .filter(|(id, f)| {
-            rs.iter()
-                .find(|r| &r.id == *id)
-                .is_some_and(|r| *f > r.deadline_ms)
-        })
-        .count() as u64;
-    Ok(Metrics {
-        seed,
-        policy,
-        requests: count as u64,
-        admitted,
-        rejected,
-        throughput_per_second: admitted.saturating_mul(1000) / span,
-        deadline_misses: misses,
-        padding_waste_tokens: result
-            .batches
-            .iter()
-            .map(|b| {
-                b.padded_tokens.saturating_sub(
-                    b.request_ids
-                        .iter()
-                        .map(|id| rs.iter().find(|r| r.id == *id).unwrap().output_tokens as u64)
-                        .sum::<u64>(),
-                )
-            })
-            .sum(),
-        queue_latency_p50_ms: percentile(50),
-        queue_latency_p95_ms: percentile(95),
-        batches: result.batches.len() as u64,
-    })
-}
+pub fn generate(seed:u64,count:usize,p:&ServiceProfile)->Vec<Request>{let mut x=seed;let mut n=||{x=x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);x};(0..count).map(|i|{let v=n();let input=(1+v%64) as u32;let output=(1+(v>>8)%48) as u32;let arrival=(i as u64/4)*2+(v>>16)%3;Request{id:format!("r{i:06}"),arrival_ms:arrival,deadline_ms:arrival+20+(v>>32)%250,input_tokens:input.min(p.max_request_tokens-1),output_tokens:output.min(p.max_request_tokens-input.min(p.max_request_tokens-1)),priority:((v>>24)%10) as u8,model:"default".into(),adapter:None}}).collect()}
+pub fn simulate(seed:u64,count:usize,p:&ServiceProfile,policy:Policy)->Result<Metrics,ScheduleError>{let r=generate(seed,count,p);simulate_requests(seed,&r,p,policy)}
