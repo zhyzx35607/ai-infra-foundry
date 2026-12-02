@@ -1,0 +1,1 @@
+{"tensors":[{"name":"x","storage":{"id":"s0","bytes":24},"view":{"offset":0,"shape":[2,3],"strides":[12,4],"element_bits":32,"writable":true}}]}

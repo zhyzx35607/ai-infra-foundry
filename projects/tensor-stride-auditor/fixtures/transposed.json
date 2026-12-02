@@ -1,0 +1,1 @@
+{"tensors":[{"name":"matrix_t","storage":{"id":"s0","bytes":24},"view":{"offset":0,"shape":[3,2],"strides":[4,12],"element_bits":32,"writable":false}}]}
