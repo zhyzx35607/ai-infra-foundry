@@ -1,0 +1,4 @@
+{"version":1,"run_id":"sample","seq":1,"type":"message","role":"user","content":"Find the current status."}
+{"version":1,"run_id":"sample","seq":2,"parents":[1],"type":"tool_request","tool":"status","input":{"service":"api"}}
+{"version":1,"run_id":"sample","seq":3,"parents":[2],"type":"tool_result","request_seq":2,"output":{"healthy":true}}
+{"version":1,"run_id":"sample","seq":4,"parents":[3],"type":"message","role":"assistant","content":"The service is healthy."}
