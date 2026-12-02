@@ -1,0 +1,5 @@
+{"id":"send","clock":{"a":1}}
+{"id":"receive","clock":{"a":2,"b":1}}
+{"id":"other","clock":{"b":1}}
+{"id":"bad-json","clock":{"a":}}
+{"id":"regression","clock":{"a":1}}
