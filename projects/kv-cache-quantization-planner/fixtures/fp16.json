@@ -1,0 +1,1 @@
+{"workload":{"layers":32,"batch":4,"sequence":1025,"kv_heads":8,"head_dim":128,"precision":"fp16","block_tokens":16,"quant_group_size":64},"hardware":{"capacity_bytes":17179869184,"reserved_bytes":1073741824}}
