@@ -1,0 +1,1 @@
+{"id":"hybrid-eval","strategy":{"type":"reciprocal_rank","k":1.0},"sources":[{"name":"lexical","candidates":[{"id":"alpha","rank":1},{"id":"beta","rank":2},{"id":"alpha","rank":4}]},{"name":"vector","candidates":[{"id":"beta","rank":1},{"id":"gamma","rank":2}]}],"limit":3,"judgments":[{"candidate":"alpha","relevance":1},{"candidate":"beta","relevance":1}]}
