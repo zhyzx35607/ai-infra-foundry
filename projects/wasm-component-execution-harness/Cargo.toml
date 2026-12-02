@@ -1,0 +1,24 @@
+[package]
+name = "wasm-component-execution-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Fuel, memory, and deadline bounded WebAssembly Component Model execution harness"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wasmtime = { version = "30", features = ["component-model"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "wasm-component-execution-harness"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
