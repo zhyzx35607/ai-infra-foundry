@@ -1,0 +1,1 @@
+{"mode":"plan","profile":{"min_part_size_bytes":5,"max_part_size_bytes":10,"max_parts":4,"max_object_size_bytes":100,"min_final_part_size_bytes":1},"object_size_bytes":11,"concurrency":2}

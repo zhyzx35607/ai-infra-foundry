@@ -1,1 +1,0 @@
-{"object_size_bytes":53687091200,"min_part_size_bytes":5242880,"max_part_size_bytes":5368709120,"max_parts":10000,"max_concurrency":8,"memory_budget_bytes":42949672960,"retry_probability":0.02,"max_retries":3,"search_candidates":128}
