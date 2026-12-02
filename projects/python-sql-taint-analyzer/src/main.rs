@@ -128,6 +128,34 @@ fn query_is_dynamic(expr: &str) -> bool {
         || lower.contains("format(") || expr.contains('+') || expr.contains("{")
 }
 
+fn split_call_arguments(call: &str) -> Vec<&str> {
+    let mut arguments = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (index, character) in call.char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped { escaped = false; }
+            else if character == '\\' { escaped = true; }
+            else if character == delimiter { quote = None; }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if "([{ ".contains(character) && character != ' ' {
+            depth += 1;
+        } else if ")] }".contains(character) && character != ' ' {
+            depth = depth.saturating_sub(1);
+        } else if character == ',' && depth == 0 {
+            arguments.push(call[start..index].trim());
+            start = index + character.len_utf8();
+        }
+    }
+    if start < call.len() || !call.trim().is_empty() {
+        arguments.push(call[start..].trim());
+    }
+    arguments
+}
+
 fn parse_functions(lines: &[&str]) -> BTreeMap<String, Function> {
     let mut functions = BTreeMap::new();
     let mut i = 0;
@@ -234,14 +262,19 @@ fn analyze_text(file: &str, source: &str, limits: &Limits, configured_sinks: &[S
                 else if configured_sinks.iter().any(|s| trimmed.contains(&format!("{}(", s))) { "configured" }
                 else { "execute" };
             let call_open = trimmed.find('(').unwrap_or(trimmed.len());
-            let args = trimmed[call_open.saturating_add(1)..].trim_end_matches(')').trim();
-            let first_arg = args.split(',').next().unwrap_or("");
-            let bound = args.split_once(',').is_some_and(|(_, rest)| {
-                let value = rest.trim();
+            let args = trimmed[call_open.saturating_add(1)..].trim().strip_suffix(')').unwrap_or("").trim();
+            let arguments = split_call_arguments(args);
+            let first_arg = arguments.first().copied().unwrap_or("");
+            let bound = arguments.get(1).is_some_and(|rest| {
+                let value = rest.trim_start_matches("params=").trim();
                 value.starts_with('(') || value.starts_with('[') || value.starts_with('{')
             });
-            let dynamic_query = query_is_dynamic(first_arg) || env.get(first_arg.trim()).is_some_and(|taint| taint.dynamic);
             let mut sink_value = expression_taint(first_arg, &env, line_no);
+            if sink_value.is_none() && !bound {
+                if let Some(parameter) = arguments.get(1) {
+                    sink_value = expression_taint(parameter, &env, line_no);
+                }
+            }
             if sink_value.is_none() {
                 for (name, function) in &functions {
                     if first_arg.contains(&format!("{}(", name)) {
@@ -435,5 +468,14 @@ mod tests {
         let findings = analyze_text("binding.py", src, &Limits { file_bytes: 10000, ast_depth: 32, steps: 100 }, &[]).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].line, 3);
+    }
+
+    #[test]
+    fn traces_taint_after_nested_execute_argument_commas() {
+        let src = "raw = input()\ncursor.execute(\"SELECT * FROM {} WHERE name='{}'\".format('users', raw))\n";
+        let findings = analyze_text("nested.py", src, &Limits { file_bytes: 10000, ast_depth: 32, steps: 100 }, &[]).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, 2);
+        assert!(findings[0].taint_path.iter().any(|part| part.starts_with("source@1")));
     }
 }
