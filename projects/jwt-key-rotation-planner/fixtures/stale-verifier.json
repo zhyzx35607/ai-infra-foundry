@@ -1,0 +1,1 @@
+{"token_lifetime_seconds":600,"verifier_refresh_seconds":1800,"clock_skew_seconds":30,"keys":[{"id":"key-a","activates_at":0,"retires_at":10000},{"id":"key-b","activates_at":9000,"retires_at":20000}]}
