@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "fields": [
+    { "name": "tenant", "dimension": "tenant" },
+    { "name": "model", "dimension": "model" }
+  ],
+  "key": { "encoding": "delimited", "components": ["tenant", "model"] }
+}

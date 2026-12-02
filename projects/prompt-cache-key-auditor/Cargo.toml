@@ -1,0 +1,18 @@
+[package]
+name = "prompt-cache-key-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Static analyzer for prompt cache key policies"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "prompt_cache_key_auditor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "prompt-cache-key-auditor"
+path = "src/main.rs"

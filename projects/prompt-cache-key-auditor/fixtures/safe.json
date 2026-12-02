@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "fields": [
+    { "name": "tenant", "dimension": "tenant" },
+    { "name": "model", "dimension": "model" },
+    { "name": "prompt", "dimension": "prompt" },
+    { "name": "temperature", "dimension": "generation" }
+  ],
+  "key": { "encoding": "json", "components": ["tenant", "model", "prompt", "temperature"] }
+}
