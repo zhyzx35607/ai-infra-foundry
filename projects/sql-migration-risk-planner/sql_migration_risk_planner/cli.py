@@ -4,20 +4,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from pathlib import Path
 
-from .planner import analyze
+from .planner import analyze, parse_ddl
 
 
-def _schema(sql: str) -> dict[str, set[str]]:
-    plan = analyze(sql)
-    schema: dict[str, set[str]] = {}
-    for operation in plan["operations"]:
-        table = operation["table"]
-        schema.setdefault(table, set())
-        if operation["kind"] == "column_add":
-            schema[table].add(operation["detail"].split()[0])
+def _schema(sql: str) -> dict:
+    """Build the supported subset's normalized schema from parsed operations."""
+    operations, _ = parse_ddl(sql)
+    schema: dict[str, dict] = {}
+    def table(name: str) -> dict:
+        return schema.setdefault(name, {"columns": {}, "indexes": set(), "constraints": set()})
+    for op in operations:
+        target = table(op.table)
+        if op.kind == "column_add":
+            match = re.match(r'("(?:[^\"]|"")+"|[\w]+)\s+(.+)', op.detail)
+            if match:
+                target["columns"][match.group(1)] = " ".join(match.group(2).split())
+        elif op.kind == "column_drop":
+            target["columns"].pop(op.detail.split()[0], None)
+        elif op.kind == "column_type":
+            col, typ = op.detail.split(None, 1)
+            if col in target["columns"]:
+                target["columns"][col] = re.sub(r"\s+USING\s+.*$", "", typ, flags=re.I)
+        elif op.kind in ("index_create", "index_create_concurrently"):
+            target["indexes"].add(op.detail)
+        elif op.kind == "constraint_add":
+            target["constraints"].add(op.detail)
+        elif op.kind == "constraint_drop":
+            target["constraints"] = {item for item in target["constraints"] if not item.startswith(op.detail)}
     return schema
 
 
@@ -26,12 +43,24 @@ def compare(before: str, after: str) -> dict:
     new = _schema(after)
     changes = []
     for table in sorted(old.keys() | new.keys()):
-        for column in sorted(new.get(table, set()) - old.get(table, set())):
+        a, b = old.get(table, {"columns": {}, "indexes": set(), "constraints": set()}), new.get(table, {"columns": {}, "indexes": set(), "constraints": set()})
+        for column in sorted(b["columns"].keys() - a["columns"].keys()):
             changes.append({"kind": "column_added", "table": table, "column": column})
-        for column in sorted(old.get(table, set()) - new.get(table, set())):
+        for column in sorted(a["columns"].keys() - b["columns"].keys()):
             changes.append({"kind": "column_removed", "table": table, "column": column})
-    return {"before_schema": {key: sorted(value) for key, value in sorted(old.items())},
-            "after_schema": {key: sorted(value) for key, value in sorted(new.items())}, "schema_diff": changes}
+        for column in sorted(a["columns"].keys() & b["columns"].keys()):
+            if a["columns"][column] != b["columns"][column]:
+                changes.append({"kind": "column_type_changed", "table": table, "column": column, "before": a["columns"][column], "after": b["columns"][column]})
+        for category in ("indexes", "constraints"):
+            for item in sorted(b[category] - a[category]): changes.append({"kind": ("index" if category == "indexes" else "constraint") + "_added", "table": table, "detail": item})
+            for item in sorted(a[category] - b[category]): changes.append({"kind": ("index" if category == "indexes" else "constraint") + "_removed", "table": table, "detail": item})
+    ordered = sorted(changes, key=lambda item: (item["table"], item["kind"], item.get("column", item.get("detail", ""))))
+    phase_for = {"column_added": "expand", "index_added": "index_build", "constraint_added": "validate", "column_type_changed": "backfill_or_rewrite", "constraint_removed": "contract", "index_removed": "contract", "column_removed": "contract"}
+    phases = [{"order": i, "name": phase_for[item["kind"]], "change": item} for i, item in enumerate(ordered, 1)]
+    findings = [{"code": "SCHEMA_" + item["kind"].upper(), "severity": "high" if item["kind"] in ("column_removed", "column_type_changed", "constraint_removed", "index_removed") else "info", **item} for item in ordered]
+    def serial(schema):
+        return {name: {"columns": dict(sorted(value["columns"].items())), "indexes": sorted(value["indexes"]), "constraints": sorted(value["constraints"])} for name, value in sorted(schema.items())}
+    return {"before_schema": serial(old), "after_schema": serial(new), "schema_diff": ordered, "phases": phases, "findings": findings}
 
 
 def main(argv: list[str] | None = None) -> int:

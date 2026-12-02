@@ -31,3 +31,14 @@ def test_schema_diff_and_json_output_are_deterministic():
     plan = analyze("ALTER TABLE t ADD COLUMN x text")
     assert json.dumps(plan, sort_keys=True) == json.dumps(analyze("ALTER TABLE t ADD COLUMN x text"), sort_keys=True)
     assert parse_ddl("ALTER TABLE t ADD COLUMN x text")[1] == []
+
+
+def test_schema_comparison_covers_supported_objects_and_ordered_phases():
+    before = "CREATE TABLE t (id bigint, label text, CONSTRAINT uq UNIQUE (label)); CREATE INDEX ix_old ON t (id)"
+    after = "CREATE TABLE t (id integer, extra text, CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id)); CREATE INDEX CONCURRENTLY ix_new ON t (id)"
+    result = compare(before, after)
+    kinds = {item["kind"] for item in result["schema_diff"]}
+    assert kinds == {"column_added", "column_removed", "column_type_changed", "index_added", "index_removed", "constraint_added", "constraint_removed"}
+    assert [phase["order"] for phase in result["phases"]] == list(range(1, len(kinds) + 1))
+    assert [phase["name"] for phase in result["phases"]] == ["expand", "contract", "backfill_or_rewrite", "validate", "contract", "index_build", "contract"]
+    assert all(finding["code"].startswith("SCHEMA_") for finding in result["findings"])
