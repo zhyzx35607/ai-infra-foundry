@@ -1,12 +1,16 @@
 # Streaming embedding drift monitor
 
-A small offline Rust JSONL tool that retains only per-coordinate Welford moments and a fixed norm histogram. Input rows are validated as finite, fixed-dimension numeric vectors (either bare arrays or `{"embedding": [...]}`). The sample limit and line-byte limit bound ingestion work; retained summary size depends on dimension and histogram bins, never row count.
+Offline Rust monitor for JSONL embedding batches. It retains Welford moments, fixed per-coordinate histograms, and optional seeded Rademacher projection moments. No raw rows are retained. Histograms have fixed `dimension × bins` memory; dimensions, bins, projections, line size, and sample counts are bounded by configuration and hard limits.
 
-Build a reference and evaluate a batch:
+Rows are bare arrays or `{"embedding": [...]}` objects. Fit a reference, summarize an incoming batch, and compare:
 
 ```sh
-cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- reference 3 reference.jsonl reference.summary.json 100000
-cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- evaluate reference.summary.json current.jsonl 30
+cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- fit 3 reference.jsonl reference.json 64 100000 16
+cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- update reference.json incoming.jsonl current.json 100000
+cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- compare reference.json current.json 30
+# Or compare a reference directly with JSONL:
+cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- compare reference.json incoming.jsonl 30
+cargo run --manifest-path projects/embedding-drift-monitor/Cargo.toml -- benchmark 100000
 ```
 
-The JSON report distinguishes `insufficient_evidence`, `stable`, and `drift_detected`. It reports the maximum per-dimension standardized mean shift (scaled by reference standard deviation) and the binned empirical CDF distance of vector norms. The default safeguards require 30 observations per summary; thresholds can be tuned through the library `Policy`. Histogram distance is deterministic but its resolution is limited by fixed bins and support. These are descriptive screening metrics, not inferential confidence intervals. CLI exits 0 for stable/insufficient evidence, 1 for detected drift, and 2 for invalid input/configuration.
+`fit` accepts dimension, input, output, optional histogram bins (default 64), maximum rows (default 1,000,000), and projection count (default 16). The hard limits are 2,000,000 histogram cells and 1,024 projections. Comparison reports standardized mean shift against reference standard deviation, symmetric variance ratio, per-dimension empirical CDF distance, projection mean shift, and sorted affected dimension indices. Status is `insufficient_evidence`, `stable`, or `drift_detected`; schema and projection configuration must match. Alerts use fixed thresholds from the library `Policy`. Summary statistics are descriptive screening signals, not inferential confidence intervals.
