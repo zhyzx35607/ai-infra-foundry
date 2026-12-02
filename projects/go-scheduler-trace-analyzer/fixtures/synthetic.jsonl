@@ -1,0 +1,11 @@
+{"format":"go-scheduler-trace","version":"1"}
+{"time_ns":0,"goroutine":1,"type":"create"}
+{"time_ns":2,"goroutine":1,"type":"run","processor":0}
+{"time_ns":5,"goroutine":1,"type":"block"}
+{"time_ns":9,"goroutine":1,"type":"wake"}
+{"time_ns":11,"goroutine":1,"type":"run","processor":0}
+{"time_ns":15,"goroutine":1,"type":"end"}
+{"time_ns":1,"goroutine":2,"type":"create"}
+{"time_ns":7,"goroutine":2,"type":"run","processor":1}
+{"time_ns":10,"goroutine":2,"type":"end"}
+{"time_ns":12,"goroutine":3,"type":"wake"}
