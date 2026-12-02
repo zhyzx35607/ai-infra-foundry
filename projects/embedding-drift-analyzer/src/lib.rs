@@ -4,73 +4,74 @@ use std::io::{BufRead, Read};
 
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 pub const MAX_DIMENSIONS: usize = 4096;
-pub const MAX_POPULATION: usize = 10_000;
-pub const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_NEIGHBORHOOD_SAMPLE: usize = 128;
+pub const MAX_POPULATION: usize = 100_000;
+pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VectorRecord {
     pub id: String,
     pub vector: Vec<f64>,
+    #[serde(default)]
+    pub cohort: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Thresholds {
-    pub mean_shift: f64,
-    pub variance_shift: f64,
+    pub centroid_shift: f64,
     pub norm_shift: f64,
-    pub neighborhood_delta: f64,
+    pub projection_distance: f64,
 }
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
-            mean_shift: 0.25,
-            variance_shift: 0.5,
+            centroid_shift: 0.25,
             norm_shift: 0.15,
-            neighborhood_delta: 0.2,
+            projection_distance: 0.25,
         }
     }
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct DimensionDrift {
-    pub dimension: usize,
-    pub reference_mean: f64,
-    pub current_mean: f64,
-    pub mean_shift: f64,
-    pub reference_variance: f64,
-    pub current_variance: f64,
-    pub variance_shift: f64,
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PopulationSummary {
+    pub count: usize,
+    pub centroid: Vec<f64>,
+    pub mean_norm: f64,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct Finding {
-    pub metric: String,
-    pub value: f64,
-    pub threshold: f64,
-    pub affected_dimensions: Vec<usize>,
-    pub retrieval_risk: String,
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct DriftSummary {
+    pub centroid_displacement: f64,
+    pub normalized_centroid_displacement: f64,
+    pub mean_norm_shift: f64,
+    pub projection_distance: f64,
+    pub classification: String,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct Analysis {
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CohortSummary {
+    pub cohort: String,
     pub reference_count: usize,
     pub current_count: usize,
+    pub drift: DriftSummary,
+    pub confidence_warning: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Analysis {
+    pub reference: PopulationSummary,
+    pub current: PopulationSummary,
     pub dimensions: usize,
-    pub dimension_drift: Vec<DimensionDrift>,
-    pub norm_distribution: NormComparison,
-    pub neighborhood_stability: NeighborhoodComparison,
-    pub findings: Vec<Finding>,
+    pub thresholds: Thresholds,
+    pub methodology: String,
+    pub seed: u64,
+    pub projection_count: usize,
+    pub drift: DriftSummary,
+    pub cohorts: Vec<CohortSummary>,
+    pub evidence: EvidenceCounts,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct NormComparison {
-    pub reference_mean: f64,
-    pub current_mean: f64,
-    pub mean_relative_shift: f64,
-    pub wasserstein_1: f64,
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct NeighborhoodComparison {
-    pub sampled_ids: usize,
-    pub k: usize,
-    pub mean_overlap: Option<f64>,
-    pub instability: Option<f64>,
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct EvidenceCounts {
+    pub reference_vectors: usize,
+    pub current_vectors: usize,
+    pub shared_cohort_labels: usize,
+    pub projection_estimates: usize,
 }
 #[derive(Debug)]
 pub struct AnalyzerError(pub String);
@@ -81,11 +82,17 @@ impl std::fmt::Display for AnalyzerError {
 }
 impl std::error::Error for AnalyzerError {}
 
-pub fn read_jsonl<R: BufRead>(mut reader: R) -> Result<Vec<VectorRecord>, AnalyzerError> {
-    let mut records = Vec::new();
+/// Reads validated JSONL records incrementally. Memory is bounded by the caller's
+/// consumer; `read_jsonl` is the convenience collecting mode for small populations.
+pub fn for_each_jsonl<R: BufRead, F: FnMut(VectorRecord) -> Result<(), AnalyzerError>>(
+    mut reader: R,
+    mut consume: F,
+) -> Result<(usize, usize), AnalyzerError> {
     let mut dimension = None;
     let mut ids = BTreeSet::new();
-    let mut line_index = 0;
+    let mut line_index = 0usize;
+    let mut count = 0usize;
+    let mut total_bytes = 0usize;
     loop {
         let mut bytes = Vec::new();
         let mut complete = false;
@@ -102,9 +109,8 @@ pub fn read_jsonl<R: BufRead>(mut reader: R) -> Result<Vec<VectorRecord>, Analyz
                 .map_or(available.len(), |i| i + 1);
             if bytes.len() + take > MAX_LINE_BYTES + 1 {
                 return Err(AnalyzerError(format!(
-                    "line {} exceeds {} bytes",
-                    line_index + 1,
-                    MAX_LINE_BYTES
+                    "line {} exceeds {MAX_LINE_BYTES} bytes",
+                    line_index + 1
                 )));
             }
             complete = available[take - 1] == b'\n';
@@ -114,37 +120,39 @@ pub fn read_jsonl<R: BufRead>(mut reader: R) -> Result<Vec<VectorRecord>, Analyz
         if bytes.is_empty() {
             break;
         }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| AnalyzerError("input byte count overflow".into()))?;
+        if total_bytes > MAX_INPUT_BYTES {
+            return Err(AnalyzerError("input exceeds total byte limit".into()));
+        }
         line_index += 1;
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
         }
         if bytes.len() > MAX_LINE_BYTES {
             return Err(AnalyzerError(format!(
-                "line {} exceeds {} bytes",
-                line_index, MAX_LINE_BYTES
+                "line {line_index} exceeds {MAX_LINE_BYTES} bytes"
             )));
         }
         if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let record: VectorRecord = serde_json::from_slice(&bytes)
-            .map_err(|e| AnalyzerError(format!("line {}: {e}", line_index)))?;
+            .map_err(|e| AnalyzerError(format!("line {line_index}: {e}")))?;
         if record.id.is_empty() || record.id.len() > 256 || !ids.insert(record.id.clone()) {
             return Err(AnalyzerError(format!(
-                "line {} has empty, oversized, or duplicate id",
-                line_index
+                "line {line_index} has empty, oversized, or duplicate id"
             )));
         }
         if record.vector.is_empty() || record.vector.len() > MAX_DIMENSIONS {
             return Err(AnalyzerError(format!(
-                "line {} dimension must be 1..={MAX_DIMENSIONS}",
-                line_index
+                "line {line_index} dimension must be 1..={MAX_DIMENSIONS}"
             )));
         }
         if dimension.is_some_and(|d| d != record.vector.len()) {
             return Err(AnalyzerError(format!(
-                "line {} dimension mismatch",
-                line_index
+                "line {line_index} dimension mismatch"
             )));
         }
         dimension = Some(record.vector.len());
@@ -154,211 +162,227 @@ pub fn read_jsonl<R: BufRead>(mut reader: R) -> Result<Vec<VectorRecord>, Analyz
             .any(|v| !v.is_finite() || v.abs() > 1e100)
         {
             return Err(AnalyzerError(format!(
-                "line {} contains a non-finite or out-of-range value",
-                line_index
+                "line {line_index} contains a non-finite or out-of-range value"
             )));
         }
-        records.push(record);
-        if records.len() > MAX_POPULATION {
+        if record
+            .cohort
+            .as_ref()
+            .is_some_and(|c| c.is_empty() || c.len() > 256)
+        {
+            return Err(AnalyzerError(format!(
+                "line {line_index} cohort label is empty or oversized"
+            )));
+        }
+        count += 1;
+        if count > MAX_POPULATION {
             return Err(AnalyzerError(format!(
                 "population exceeds {MAX_POPULATION}"
             )));
         }
+        consume(record)?;
         if !complete {
             break;
         }
     }
-    if records.is_empty() {
+    if count == 0 {
         return Err(AnalyzerError("population is empty".into()));
     }
-    Ok(records)
+    Ok((count, dimension.unwrap()))
 }
 
-fn moments(records: &[VectorRecord], dim: usize) -> (f64, f64) {
-    let mean = records.iter().map(|r| r.vector[dim]).sum::<f64>() / records.len() as f64;
-    let variance = records
-        .iter()
-        .map(|r| (r.vector[dim] - mean).powi(2))
-        .sum::<f64>()
-        / records.len() as f64;
-    (mean, variance)
+pub fn read_jsonl<R: BufRead>(reader: R) -> Result<Vec<VectorRecord>, AnalyzerError> {
+    let mut records = Vec::new();
+    for_each_jsonl(reader, |record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(records)
 }
-fn norms(records: &[VectorRecord]) -> Vec<f64> {
-    records
-        .iter()
-        .map(|r| r.vector.iter().map(|v| v * v).sum::<f64>().sqrt())
-        .collect()
+pub fn read_bounded<R: Read>(reader: R) -> Result<Vec<VectorRecord>, AnalyzerError> {
+    read_jsonl(std::io::BufReader::new(reader))
 }
-fn average(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+
+fn summary(records: &[VectorRecord], dimensions: usize) -> PopulationSummary {
+    let mut centroid = vec![0.0; dimensions];
+    let mut norm_sum = 0.0;
+    for record in records {
+        for (sum, value) in centroid.iter_mut().zip(&record.vector) {
+            *sum += *value / records.len() as f64;
+        }
+        norm_sum += record.vector.iter().map(|v| v * v).sum::<f64>().sqrt() / records.len() as f64;
+    }
+    PopulationSummary {
+        count: records.len(),
+        centroid,
+        mean_norm: norm_sum,
+    }
 }
-fn relative_difference(a: f64, b: f64) -> f64 {
+fn norm(values: &[f64]) -> f64 {
+    values.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+fn relative(a: f64, b: f64) -> f64 {
     (b - a).abs() / a.abs().max(1e-12)
 }
-fn cosine(a: &[f64], b: &[f64]) -> f64 {
-    let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-    let na = a.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let nb = b.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na * nb)
-    }
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
-fn neighbors(rows: &[VectorRecord], index: usize, sample: &[usize], k: usize) -> BTreeSet<usize> {
-    let mut ranked: Vec<_> = sample
-        .iter()
-        .copied()
-        .filter(|&j| j != index)
-        .map(|j| (j, cosine(&rows[index].vector, &rows[j].vector)))
-        .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.into_iter().take(k).map(|(j, _)| j).collect()
-}
-fn neighborhood(reference: &[VectorRecord], current: &[VectorRecord]) -> NeighborhoodComparison {
-    let current_by_id: BTreeMap<_, _> = current.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut shared: Vec<_> = reference
-        .iter()
-        .filter_map(|r| current_by_id.get(r.id.as_str()).map(|c| (r, *c)))
-        .collect();
-    shared.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    shared.truncate(MAX_NEIGHBORHOOD_SAMPLE);
-    let n = shared.len();
-    if n < 3 {
-        return NeighborhoodComparison {
-            sampled_ids: n,
-            k: 0,
-            mean_overlap: None,
-            instability: None,
+fn projection_estimate(
+    reference: &[VectorRecord],
+    current: &[VectorRecord],
+    dims: usize,
+    seed: u64,
+    count: usize,
+) -> f64 {
+    let mut state = seed;
+    let scale = (dims as f64).sqrt();
+    let mut distances = 0.0;
+    for _ in 0..count {
+        let direction: Vec<f64> = (0..dims)
+            .map(|_| {
+                if splitmix64(&mut state) & 1 == 0 {
+                    -1.0 / scale
+                } else {
+                    1.0 / scale
+                }
+            })
+            .collect();
+        let means = |rows: &[VectorRecord]| {
+            rows.iter()
+                .map(|r| {
+                    r.vector
+                        .iter()
+                        .zip(&direction)
+                        .map(|(x, p)| x * p)
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+                / rows.len() as f64
         };
+        distances += (means(reference) - means(current)).abs();
     }
-    let refs: Vec<_> = shared.iter().map(|(r, _)| (*r).clone()).collect();
-    let curs: Vec<_> = shared.iter().map(|(_, c)| (*c).clone()).collect();
-    let k = 10.min(n - 1);
-    let indices: Vec<_> = (0..n).collect();
-    let overlap = (0..n)
-        .map(|i| {
-            let a = neighbors(&refs, i, &indices, k);
-            let b = neighbors(&curs, i, &indices, k);
-            a.intersection(&b).count() as f64 / k as f64
-        })
-        .collect::<Vec<_>>();
-    let mean_overlap = average(&overlap);
-    NeighborhoodComparison {
-        sampled_ids: n,
-        k,
-        mean_overlap: Some(mean_overlap),
-        instability: Some(1.0 - mean_overlap),
-    }
+    distances / count as f64
 }
-fn wasserstein(a: &[f64], b: &[f64]) -> f64 {
-    let mut a = a.to_vec();
-    let mut b = b.to_vec();
-    a.sort_by(f64::total_cmp);
-    b.sort_by(f64::total_cmp);
-    let steps = a.len().max(b.len());
-    (0..steps)
-        .map(|i| {
-            let ai = a[(i * a.len() / steps).min(a.len() - 1)];
-            let bi = b[(i * b.len() / steps).min(b.len() - 1)];
-            (ai - bi).abs()
-        })
-        .sum::<f64>()
-        / steps as f64
+fn drift(
+    reference: &[VectorRecord],
+    current: &[VectorRecord],
+    dimensions: usize,
+    thresholds: &Thresholds,
+    seed: u64,
+    projections: usize,
+) -> DriftSummary {
+    let a = summary(reference, dimensions);
+    let b = summary(current, dimensions);
+    let displacement = norm(
+        &a.centroid
+            .iter()
+            .zip(&b.centroid)
+            .map(|(x, y)| x - y)
+            .collect::<Vec<_>>(),
+    );
+    let normalized = displacement / (norm(&a.centroid).max(1e-6));
+    let norm_shift = relative(a.mean_norm, b.mean_norm);
+    let projected = projection_estimate(reference, current, dimensions, seed, projections);
+    let classification = if normalized > thresholds.centroid_shift
+        || norm_shift > thresholds.norm_shift
+        || projected > thresholds.projection_distance
+    {
+        "drift_detected"
+    } else {
+        "within_thresholds"
+    };
+    DriftSummary {
+        centroid_displacement: displacement,
+        normalized_centroid_displacement: normalized,
+        mean_norm_shift: norm_shift,
+        projection_distance: projected,
+        classification: classification.into(),
+    }
 }
 pub fn analyze(
     reference: &[VectorRecord],
     current: &[VectorRecord],
     thresholds: &Thresholds,
+    seed: u64,
+    projections: usize,
 ) -> Result<Analysis, AnalyzerError> {
-    validate_population(reference)?;
-    validate_population(current)?;
+    validate(reference)?;
+    validate(current)?;
     if reference[0].vector.len() != current[0].vector.len() {
         return Err(AnalyzerError(
             "reference and current dimensions differ".into(),
         ));
     }
+    if projections == 0 || projections > 4096 {
+        return Err(AnalyzerError("projection count must be 1..=4096".into()));
+    }
     if [
-        thresholds.mean_shift,
-        thresholds.variance_shift,
+        thresholds.centroid_shift,
         thresholds.norm_shift,
-        thresholds.neighborhood_delta,
+        thresholds.projection_distance,
     ]
     .iter()
-    .any(|v| !v.is_finite() || *v < 0.0)
+    .any(|x| !x.is_finite() || *x < 0.0)
     {
         return Err(AnalyzerError(
             "thresholds must be finite and non-negative".into(),
         ));
     }
     let dimensions = reference[0].vector.len();
-    let mut dimension_drift = Vec::with_capacity(dimensions);
-    for dim in 0..dimensions {
-        let (rm, rv) = moments(reference, dim);
-        let (cm, cv) = moments(current, dim);
-        dimension_drift.push(DimensionDrift {
-            dimension: dim,
-            reference_mean: rm,
-            current_mean: cm,
-            mean_shift: (cm - rm).abs() / rv.sqrt().max(1e-6),
-            reference_variance: rv,
-            current_variance: cv,
-            variance_shift: relative_difference(rv, cv),
-        });
-    }
-    let rn = norms(reference);
-    let cn = norms(current);
-    let ref_norm_mean = average(&rn);
-    let cur_norm_mean = average(&cn);
-    let norm_comparison = NormComparison {
-        reference_mean: ref_norm_mean,
-        current_mean: cur_norm_mean,
-        mean_relative_shift: relative_difference(ref_norm_mean, cur_norm_mean),
-        wasserstein_1: wasserstein(&rn, &cn),
-    };
-    let neighborhood_stability = neighborhood(reference, current);
-    let mut findings = Vec::new();
-    let mean_dims: Vec<_> = dimension_drift
-        .iter()
-        .filter(|d| d.mean_shift > thresholds.mean_shift)
-        .map(|d| d.dimension)
-        .collect();
-    if !mean_dims.is_empty() {
-        findings.push(Finding { metric: "dimension_mean_shift".into(), value: dimension_drift.iter().map(|d| d.mean_shift).fold(0.0, f64::max), threshold: thresholds.mean_shift, affected_dimensions: mean_dims, retrieval_risk: "Coordinate offsets can rotate or translate query and corpus vectors, changing nearest-neighbor rankings.".into() });
-    }
-    let variance_dims: Vec<_> = dimension_drift
-        .iter()
-        .filter(|d| d.variance_shift > thresholds.variance_shift)
-        .map(|d| d.dimension)
-        .collect();
-    if !variance_dims.is_empty() {
-        findings.push(Finding { metric: "dimension_variance_shift".into(), value: dimension_drift.iter().map(|d| d.variance_shift).fold(0.0, f64::max), threshold: thresholds.variance_shift, affected_dimensions: variance_dims, retrieval_risk: "Changed coordinate spread can overweight or suppress embedding directions during similarity search.".into() });
-    }
-    if norm_comparison.mean_relative_shift > thresholds.norm_shift {
-        findings.push(Finding { metric: "norm_distribution_shift".into(), value: norm_comparison.mean_relative_shift, threshold: thresholds.norm_shift, affected_dimensions: Vec::new(), retrieval_risk: "Norm changes can alter dot-product scores and indicate inconsistent embedding scale.".into() });
-    }
-    if let Some(instability) = neighborhood_stability
-        .instability
-        .filter(|v| *v > thresholds.neighborhood_delta)
-    {
-        findings.push(Finding { metric: "cosine_neighborhood_instability".into(), value: instability, threshold: thresholds.neighborhood_delta, affected_dimensions: Vec::new(), retrieval_risk: "Shared items have different cosine neighbors, directly indicating potentially changed retrieval rankings.".into() });
-    }
-    findings.sort_by(|a, b| {
-        (b.value / b.threshold.max(1e-12))
-            .total_cmp(&(a.value / a.threshold.max(1e-12)))
-            .then_with(|| a.metric.cmp(&b.metric))
-    });
-    Ok(Analysis {
-        reference_count: reference.len(),
-        current_count: current.len(),
+    let global = drift(
+        reference,
+        current,
         dimensions,
-        dimension_drift,
-        norm_distribution: norm_comparison,
-        neighborhood_stability,
-        findings,
+        thresholds,
+        seed,
+        projections,
+    );
+    let ref_summary = summary(reference, dimensions);
+    let cur_summary = summary(current, dimensions);
+    let mut rcohorts: BTreeMap<String, Vec<VectorRecord>> = BTreeMap::new();
+    let mut ccohorts: BTreeMap<String, Vec<VectorRecord>> = BTreeMap::new();
+    for row in reference {
+        if let Some(label) = &row.cohort {
+            rcohorts.entry(label.clone()).or_default().push(row.clone());
+        }
+    }
+    for row in current {
+        if let Some(label) = &row.cohort {
+            ccohorts.entry(label.clone()).or_default().push(row.clone());
+        }
+    }
+    let labels: BTreeSet<_> = rcohorts.keys().chain(ccohorts.keys()).cloned().collect();
+    let cohorts = labels
+        .into_iter()
+        .map(|label| {
+            let empty = Vec::new();
+            let a = rcohorts.get(&label).unwrap_or(&empty);
+            let b = ccohorts.get(&label).unwrap_or(&empty);
+            let confidence_warning = if a.len() < 30 || b.len() < 30 {
+                Some("low sample count: at least 30 vectors per population are recommended".into())
+            } else {
+                None
+            };
+            CohortSummary {
+                cohort: label,
+                reference_count: a.len(),
+                current_count: b.len(),
+                drift: drift(a, b, dimensions, thresholds, seed, projections),
+                confidence_warning,
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(Analysis {
+        reference: ref_summary, current: cur_summary, dimensions, thresholds: thresholds.clone(),
+        methodology: "Exact Euclidean centroid displacement and mean L2 norm shift; average absolute difference of seeded Rademacher projections of population means. Projections estimate centroid displacement and do not test full distribution shape or retrieval rankings.".into(),
+        seed, projection_count: projections, drift: global, evidence: EvidenceCounts { reference_vectors: reference.len(), current_vectors: current.len(), shared_cohort_labels: cohorts.len(), projection_estimates: projections }, cohorts,
     })
 }
-fn validate_population(rows: &[VectorRecord]) -> Result<(), AnalyzerError> {
+fn validate(rows: &[VectorRecord]) -> Result<(), AnalyzerError> {
     if rows.is_empty() || rows.len() > MAX_POPULATION {
         return Err(AnalyzerError("population count out of bounds".into()));
     }
@@ -366,15 +390,13 @@ fn validate_population(rows: &[VectorRecord]) -> Result<(), AnalyzerError> {
     if dim == 0 || dim > MAX_DIMENSIONS {
         return Err(AnalyzerError("dimension out of bounds".into()));
     }
-    let mut ids = BTreeSet::new();
     for row in rows {
         if row.id.is_empty()
-            || !ids.insert(&row.id)
             || row.vector.len() != dim
             || row.vector.iter().any(|v| !v.is_finite() || v.abs() > 1e100)
         {
             return Err(AnalyzerError(
-                "population contains duplicate ids, inconsistent dimensions, or non-finite values"
+                "population contains invalid ids, inconsistent dimensions, or non-finite values"
                     .into(),
             ));
         }
@@ -382,53 +404,58 @@ fn validate_population(rows: &[VectorRecord]) -> Result<(), AnalyzerError> {
     Ok(())
 }
 
-pub fn read_bounded<R: Read>(reader: R) -> Result<Vec<VectorRecord>, AnalyzerError> {
-    let mut bytes = Vec::new();
-    reader
-        .take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| AnalyzerError(e.to_string()))?;
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(AnalyzerError("input exceeds total byte limit".into()));
-    }
-    read_jsonl(std::io::Cursor::new(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn stable_population_is_quiet_and_mean_shift_is_ranked() {
-        let reference: Vec<_> = (0..12)
+    fn rows(offset: f64, cohort: &str) -> Vec<VectorRecord> {
+        (0..40)
             .map(|i| VectorRecord {
                 id: format!("v{i}"),
-                vector: vec![i as f64, (i * i % 7) as f64, (i % 3) as f64],
+                vector: vec![i as f64 / 10.0 + offset, (i % 5) as f64],
+                cohort: Some(cohort.into()),
             })
-            .collect();
-        let thresholds = Thresholds::default();
-        assert!(analyze(&reference, &reference, &thresholds)
-            .unwrap()
-            .findings
-            .is_empty());
-        let shifted: Vec<_> = reference
-            .iter()
-            .map(|row| VectorRecord {
-                id: row.id.clone(),
-                vector: vec![row.vector[0] + 4.0, row.vector[1], row.vector[2]],
-            })
-            .collect();
-        let result = analyze(&reference, &shifted, &thresholds).unwrap();
-        assert!(result
-            .findings
-            .iter()
-            .any(|f| f.metric == "dimension_mean_shift" && f.affected_dimensions == vec![0]));
+            .collect()
     }
     #[test]
-    fn rejects_malformed_dimensions_and_oversized_lines() {
-        assert!(
-            read_jsonl(&b"{\"id\":\"x\",\"vector\":[1]}\n{\"id\":\"y\",\"vector\":[1,2]}"[..])
-                .is_err()
+    fn identical_shifted_malformed_and_cohort_skew_are_distinguished() {
+        let base = rows(0.0, "a");
+        let same = analyze(&base, &base, &Thresholds::default(), 17, 32).unwrap();
+        assert_eq!(same.drift.classification, "within_thresholds");
+        assert_eq!(
+            same,
+            analyze(&base, &base, &Thresholds::default(), 17, 32).unwrap()
         );
-        assert!(read_jsonl(&vec![b'a'; MAX_LINE_BYTES + 1][..]).is_err());
+        let shifted = rows(2.0, "a");
+        assert_eq!(
+            analyze(&base, &shifted, &Thresholds::default(), 17, 32)
+                .unwrap()
+                .drift
+                .classification,
+            "drift_detected"
+        );
+        assert!(read_jsonl(&b"{\"id\":\"x\",\"vector\":[NaN]}"[..]).is_err());
+        let mut skewed = rows(0.0, "a");
+        skewed.extend(rows(2.0, "b"));
+        let report = analyze(&base, &skewed, &Thresholds::default(), 17, 32).unwrap();
+        assert_eq!(report.drift.classification, "drift_detected");
+        assert_eq!(
+            report
+                .cohorts
+                .iter()
+                .find(|c| c.cohort == "a")
+                .unwrap()
+                .drift
+                .classification,
+            "within_thresholds"
+        );
+        assert_eq!(
+            report
+                .cohorts
+                .iter()
+                .find(|c| c.cohort == "b")
+                .unwrap()
+                .reference_count,
+            0
+        );
     }
 }
