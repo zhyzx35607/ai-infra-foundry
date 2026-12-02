@@ -17,6 +17,9 @@ struct Cli {
     human: bool,
 }
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("generate") {
+        return generate();
+    }
     let cli = match args() {
         Ok(v) => v,
         Err(e) => {
@@ -109,6 +112,41 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
+        }
+    }
+}
+fn generate() -> ExitCode {
+    let mut args = env::args().skip(2);
+    let instructions = args.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+    if instructions as usize > 1_000_000 {
+        eprintln!("instruction count exceeds generator bound");
+        return ExitCode::FAILURE;
+    }
+    let mut body = vec![0x00];
+    body.extend(std::iter::repeat_n(0x01, instructions as usize));
+    body.push(0x0b);
+    let mut code = vec![0x01];
+    put_leb(body.len() as u32, &mut code);
+    code.extend(body);
+    let mut module = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a".to_vec();
+    put_leb(code.len() as u32, &mut module);
+    module.extend(code);
+    println!(
+        "{}",
+        serde_json::json!({"format":"wasm-fuel-meter/synthetic-v1","instruction_count":instructions,"module_hex":module.iter().map(|byte| format!("{byte:02x}")).collect::<String>()})
+    );
+    ExitCode::SUCCESS
+}
+fn put_leb(mut value: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
         }
     }
 }

@@ -62,6 +62,9 @@ pub struct FunctionCost {
     pub host_call_cost: u64,
     pub total_cost: u64,
     pub reachable_cost: Option<u64>,
+    pub instruction_count: u64,
+    pub loop_count: u64,
+    pub loop_cost_bound: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Analysis {
@@ -99,6 +102,9 @@ impl std::error::Error for Malformed {}
 #[derive(Default)]
 struct Function {
     base: u64,
+    instruction_count: u64,
+    loop_cost: u64,
+    loop_count: u64,
     direct: Vec<u32>,
     indirect: bool,
 }
@@ -422,6 +428,10 @@ pub fn analyze(bytes: &[u8], limits: &Limits, costs: &CostModel) -> Result<Analy
             host_call_cost: total.saturating_sub(func.base),
             total_cost: total,
             reachable_cost: None,
+            instruction_count: func.instruction_count,
+            loop_count: func.loop_count,
+            loop_cost_bound: (func.loop_count > 0)
+                .then(|| func.loop_cost.saturating_mul(limits.loop_multiplier)),
         });
     }
     for (i, func) in functions.iter().enumerate() {
@@ -569,9 +579,16 @@ fn scan_body(
         body.value_type()?;
     }
     let mut depth = 1_u32;
+    let mut loop_depths = Vec::new();
     while !body.is_empty() {
         let at = body.position();
         let op = body.byte()?;
+        func.instruction_count = func.instruction_count.saturating_add(1);
+        if !loop_depths.is_empty() {
+            func.loop_cost = func
+                .loop_cost
+                .saturating_add(*costs.opcode_costs.get(&op).unwrap_or(&costs.default));
+        }
         func.base = func
             .base
             .saturating_add(*costs.opcode_costs.get(&op).unwrap_or(&costs.default));
@@ -579,9 +596,16 @@ fn scan_body(
             0x02..=0x04 => {
                 body.block_type()?;
                 depth += 1;
+                if op == 0x03 {
+                    func.loop_count = func.loop_count.saturating_add(1);
+                    loop_depths.push(depth);
+                }
             }
             0x05 => {}
             0x0b => {
+                if loop_depths.last() == Some(&depth) {
+                    loop_depths.pop();
+                }
                 depth -= 1;
                 if depth == 0 {
                     if !body.is_empty() {
