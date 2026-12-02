@@ -1,0 +1,15 @@
+services:
+  worker:
+    depends_on:
+      - db
+  cache:
+    image: redis:7
+  db:
+    image: postgres:16
+  api:
+    depends_on:
+      - db
+  web:
+    depends_on:
+      - api
+      - cache

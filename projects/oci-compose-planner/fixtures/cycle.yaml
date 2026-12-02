@@ -1,0 +1,13 @@
+services:
+  alpha:
+    depends_on:
+      beta:
+        condition: service_started
+  beta:
+    depends_on:
+      gamma:
+        condition: service_started
+  gamma:
+    depends_on:
+      alpha:
+        condition: service_started

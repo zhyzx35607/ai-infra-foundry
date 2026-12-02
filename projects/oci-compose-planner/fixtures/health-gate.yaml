@@ -1,0 +1,17 @@
+services:
+  database:
+    image: postgres:16
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  api:
+    image: example/api
+    depends_on:
+      database:
+        condition: service_healthy
+  frontend:
+    image: example/web
+    depends_on:
+      - api
