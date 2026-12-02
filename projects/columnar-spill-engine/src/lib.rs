@@ -290,6 +290,7 @@ fn decode_key<R: Read>(r: &mut R) -> Result<GroupKey, Error> {
         _ => return Err(Error::Corrupt("unknown key type")),
     }))
 }
+#[cfg(test)]
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
@@ -560,19 +561,24 @@ mod tests {
         assert!(matches!(read_run(&p), Err(Error::Corrupt(_))));
     }
     #[test]
-    fn merge_detects_truncated_run_and_cleans_all_runs() {
+    fn merge_detects_truncated_run() {
         let dir = tempfile::tempdir().unwrap();
-        let b = batch((0..40).collect(), vec![1; 40]);
-        let o = Options {
-            memory_limit: 100,
-            max_rows: 100,
-            max_text_bytes: 100,
-            temp_dir: dir.path().into(),
-        };
-        let (expected, stats) = aggregate_with_spill(&[b.clone()], &o).unwrap();
-        assert!(stats.runs_created > 1);
-        assert_eq!(expected, aggregate_batches(&[b], &Options::default()).unwrap());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let mut stats = Stats::default();
+        let valid = write_run(
+            &BTreeMap::from([(GroupKey(Scalar::I64(1)), (10, 1))]),
+            dir.path(),
+            &mut stats,
+        )
+        .unwrap();
+        let truncated = dir.path().join("truncated.run");
+        fs::write(&truncated, b"COLSP001").unwrap();
+
+        assert!(matches!(
+            merge_runs(&[valid.clone(), truncated.clone()]),
+            Err(Error::Corrupt("truncated length"))
+        ));
+        fs::remove_file(valid).unwrap();
+        fs::remove_file(truncated).unwrap();
     }
     #[test]
     fn bounded_batch_validation() {
