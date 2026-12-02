@@ -75,6 +75,8 @@ type span struct {
 	resourcePrefix, scopePrefix []byte
 	resourceRaw, scopeRaw       []byte
 	traceID                     [16]byte
+	spanID                      [8]byte
+	parentID                    [8]byte
 	start, end                  uint64
 	status                      uint64
 	attrs                       map[string]string
@@ -90,6 +92,16 @@ func parseSpan(b []byte) (span, error) {
 				return errWire
 			}
 			copy(s.traceID[:], f.b)
+		case 2:
+			if f.typ != 2 || len(f.b) != 8 {
+				return errWire
+			}
+			copy(s.spanID[:], f.b)
+		case 4:
+			if f.typ != 2 || len(f.b) != 8 {
+				return errWire
+			}
+			copy(s.parentID[:], f.b)
 		case 7:
 			if f.typ != 1 || len(f.b) != 8 {
 				return errWire

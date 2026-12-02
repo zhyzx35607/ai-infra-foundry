@@ -22,6 +22,9 @@ type Config struct {
 	KeepErrors                                 bool
 	KeepStatusCodes                            []uint64
 	Attributes                                 map[string]string
+	RootAttributes                             map[string]string
+	SampleRate                                 float64
+	Seed                                       uint64
 	Overflow                                   string
 }
 type traceState struct {
@@ -32,6 +35,7 @@ type traceState struct {
 	status      map[uint64]bool
 	attrs       map[string]string
 	latency     time.Duration
+	rootAttrs   map[string]string
 }
 type bufferedSpan struct{ raw, resourceFields, scopeFields []byte }
 type shard struct {
@@ -43,6 +47,22 @@ type Metrics struct {
 	ExportErrors, BufferedTraces, BufferedBytes                               atomic.Int64
 }
 type Snapshot struct{ Received, Kept, Dropped, Timeouts, Overflows, ExportErrors, ShutdownFlush, ShutdownDrop, BufferedTraces, BufferedBytes int64 }
+type DecisionReason string
+
+const (
+	ReasonPolicyKeep DecisionReason = "policy_keep"
+	ReasonPolicyDrop DecisionReason = "policy_drop"
+	ReasonOverflow   DecisionReason = "overflow"
+	ReasonIncomplete DecisionReason = "incomplete_timeout"
+	ReasonShutdown   DecisionReason = "shutdown"
+)
+
+type Decision struct {
+	TraceID [16]byte
+	Keep    bool
+	Reason  DecisionReason
+	Spans   int
+}
 
 func (m *Metrics) Snapshot() Snapshot {
 	return Snapshot{m.Received.Load(), m.Kept.Load(), m.Dropped.Load(), m.Timeouts.Load(), m.Overflows.Load(), m.ExportErrors.Load(), m.ShutdownFlush.Load(), m.ShutdownDrop.Load(), m.BufferedTraces.Load(), m.BufferedBytes.Load()}
@@ -53,6 +73,8 @@ type Sampler struct {
 	shards     []shard
 	metrics    Metrics
 	out        func([]byte) error
+	decision   func(Decision)
+	seed       uint64
 	stop, done chan struct{}
 	mu         sync.Mutex
 	closed     bool
@@ -60,6 +82,9 @@ type Sampler struct {
 }
 
 func New(cfg Config, output func([]byte) error) (*Sampler, error) {
+	if cfg.SampleRate < 0 || cfg.SampleRate > 1 {
+		return nil, errors.New("sample-rate must be between 0 and 1")
+	}
 	if cfg.Shards <= 0 {
 		cfg.Shards = 16
 	}
@@ -78,7 +103,7 @@ func New(cfg Config, output func([]byte) error) (*Sampler, error) {
 	if cfg.Overflow != "oldest" && cfg.Overflow != "drop-newest" {
 		return nil, errors.New("overflow must be oldest or drop-newest")
 	}
-	s := &Sampler{cfg: cfg, shards: make([]shard, cfg.Shards), out: output, stop: make(chan struct{}), done: make(chan struct{})}
+	s := &Sampler{cfg: cfg, shards: make([]shard, cfg.Shards), out: output, seed: cfg.Seed, stop: make(chan struct{}), done: make(chan struct{})}
 	for i := range s.shards {
 		s.shards[i].traces = map[[16]byte]*traceState{}
 	}
@@ -86,6 +111,14 @@ func New(cfg Config, output func([]byte) error) (*Sampler, error) {
 	return s, nil
 }
 func (s *Sampler) Metrics() *Metrics { return &s.metrics }
+func cloneAttrs(a map[string]string) map[string]string {
+	b := make(map[string]string, len(a))
+	for k, v := range a {
+		b[k] = v
+	}
+	return b
+}
+func (s *Sampler) SetDecisionHook(h func(Decision)) { s.decision = h }
 func (s *Sampler) index(id [16]byte) int {
 	h := fnv.New32a()
 	_, _ = h.Write(id[:])
@@ -140,24 +173,29 @@ func (s *Sampler) Ingest(b []byte) error {
 		if sz > s.cfg.MaxTraceBytes {
 			s.metrics.Overflows.Add(1)
 			s.metrics.Dropped.Add(int64(len(group)))
+			if s.decision != nil {
+				s.decision(Decision{TraceID: id, Keep: false, Reason: ReasonOverflow, Spans: len(group)})
+			}
 			continue
 		}
 		sh := &s.shards[s.index(id)]
 		sh.Lock()
 		t := sh.traces[id]
 		if t == nil {
-			t = &traceState{first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}}
+			t = &traceState{first: time.Now(), status: map[uint64]bool{}, attrs: map[string]string{}, rootAttrs: map[string]string{}}
 			sh.traces[id] = t
 			s.metrics.BufferedTraces.Add(1)
 		}
 		if t.size+sz > s.cfg.MaxTraceBytes {
-			if len(t.spans) == 0 {
-				delete(sh.traces, id)
-				s.metrics.BufferedTraces.Add(-1)
-			}
+			delete(sh.traces, id)
+			s.metrics.BufferedTraces.Add(-1)
+			s.metrics.BufferedBytes.Add(-int64(t.size))
 			sh.Unlock()
 			s.metrics.Overflows.Add(1)
-			s.metrics.Dropped.Add(int64(len(group)))
+			s.metrics.Dropped.Add(int64(len(t.spans) + len(group)))
+			if s.decision != nil {
+				s.decision(Decision{TraceID: id, Keep: false, Reason: ReasonOverflow, Spans: len(t.spans) + len(group)})
+			}
 			continue
 		}
 		t.last = time.Now()
@@ -167,6 +205,9 @@ func (s *Sampler) Ingest(b []byte) error {
 			t.status[sp.status] = true
 			if sp.status == 2 {
 				t.err = true
+			}
+			if sp.parentID == ([8]byte{}) {
+				t.rootAttrs = cloneAttrs(sp.attrs)
 			}
 			for k, v := range sp.attrs {
 				t.attrs[k] = v
@@ -224,6 +265,9 @@ func (s *Sampler) enforceBounds() {
 			s.metrics.BufferedTraces.Add(-1)
 			s.metrics.Overflows.Add(1)
 			s.metrics.Dropped.Add(int64(len(t.spans)))
+			if s.decision != nil {
+				s.decision(Decision{TraceID: victim, Keep: false, Reason: ReasonOverflow, Spans: len(t.spans)})
+			}
 		}
 		sh.Unlock()
 	}
@@ -242,6 +286,18 @@ func (s *Sampler) keep(t *traceState) bool {
 	}
 	for k, v := range s.cfg.Attributes {
 		if t.attrs[k] == v {
+			return true
+		}
+	}
+	for k, v := range s.cfg.RootAttributes {
+		if t.rootAttrs[k] == v {
+			return true
+		}
+	}
+	if s.cfg.SampleRate > 0 {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte{byte(s.seed >> 56), byte(s.seed >> 48), byte(s.seed >> 40), byte(s.seed >> 32), byte(s.seed >> 24), byte(s.seed >> 16), byte(s.seed >> 8), byte(s.seed)})
+		if float64(h.Sum64())/float64(^uint64(0)) < s.cfg.SampleRate {
 			return true
 		}
 	}
@@ -305,6 +361,19 @@ func (s *Sampler) flush(sh *shard, id [16]byte, timeout, shutdown bool) {
 	}
 	if timeout {
 		s.metrics.Timeouts.Add(1)
+	}
+	if s.decision != nil {
+		reason := ReasonPolicyDrop
+		if keep {
+			reason = ReasonPolicyKeep
+		}
+		if timeout && !keep {
+			reason = ReasonIncomplete
+		}
+		if shutdown {
+			reason = ReasonShutdown
+		}
+		s.decision(Decision{TraceID: id, Keep: keep, Reason: reason, Spans: len(t.spans)})
 	}
 	if shutdown {
 		if keep {

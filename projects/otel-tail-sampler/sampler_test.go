@@ -3,7 +3,9 @@ package sampler
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ func testSpan(id byte, status uint64, attr bool) []byte {
 	var b []byte
 	b = append(b, fT(1, tr)...)
 	b = append(b, fT(2, sp)...)
+	parent := make([]byte, 8)
+	b = append(b, fT(4, parent)...)
 	b = append(b, append([]byte{0x39}, uint64FieldT(1_000_000)...)...)
 	b = append(b, append([]byte{0x41}, uint64FieldT(5_000_000)...)...)
 	if attr {
@@ -31,6 +35,32 @@ func testSpan(id byte, status uint64, attr bool) []byte {
 	}
 	st := append(uvT(24), uvT(status)...)
 	b = append(b, fT(15, st)...)
+	return b
+}
+func rootTestSpan(trace, spanID byte, status uint64, attr bool) []byte {
+	b := testSpan(trace, status, attr)
+	for i := 0; i < len(b); {
+		key, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			break
+		}
+		i += n
+		ln, m := binary.Uvarint(b[i:])
+		if m <= 0 {
+			break
+		}
+		i += m
+		end := i + int(ln)
+		if key>>3 == 2 && end-i == 8 {
+			b[i+7] = spanID
+		}
+		i = end
+	}
+	if spanID != 1 {
+		parent := make([]byte, 8)
+		parent[7] = 1
+		b = append(b, fT(4, parent)...)
+	}
 	return b
 }
 func uint64FieldT(v uint64) []byte {
@@ -163,6 +193,100 @@ func TestIngestRejectsOversizedTraceWithoutLeakingBuffer(t *testing.T) {
 	m := s.Metrics().Snapshot()
 	if m.BufferedTraces != 1 || m.BufferedBytes == 0 || m.Overflows != 0 {
 		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+func TestLateArrivalStartsNewTraceAfterExpiry(t *testing.T) {
+	var reasons []DecisionReason
+	s, cap := newTest(t, Config{MaxTraces: 10, MaxBytes: 1 << 20, MaxTraceBytes: 1 << 16, TraceTimeout: 25 * time.Millisecond, KeepErrors: true})
+	s.SetDecisionHook(func(d Decision) { reasons = append(reasons, d.Reason) })
+	if err := s.Ingest(request(testSpan(11, 0, false))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return s.Metrics().Snapshot().Timeouts > 0 })
+	if err := s.Ingest(request(testSpan(11, 2, false))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(cap.out) != 1 {
+		t.Fatalf("late error trace output count=%d", len(cap.out))
+	}
+	if len(reasons) != 2 || reasons[0] != ReasonIncomplete || reasons[1] != ReasonShutdown {
+		t.Fatalf("reasons=%v", reasons)
+	}
+}
+
+func TestGrowingTraceOverflowDropsPriorSpansAtomically(t *testing.T) {
+	var got Decision
+	s, _ := newTest(t, Config{MaxTraces: 10, MaxBytes: 1 << 20, MaxTraceBytes: 119, TraceTimeout: time.Hour})
+	s.SetDecisionHook(func(d Decision) { got = d })
+	_ = s.Ingest(request(testSpan(12, 2, false)))
+	_ = s.Ingest(request(testSpan(12, 2, false)))
+	m := s.Metrics().Snapshot()
+	if m.BufferedTraces != 0 || m.BufferedBytes != 0 || m.Dropped != 2 || got.Reason != ReasonOverflow || got.Spans != 2 {
+		t.Fatalf("metrics=%+v decision=%+v", m, got)
+	}
+	_ = s.Shutdown(context.Background())
+}
+
+func TestRootAttributeAndSeededSampling(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cfg   Config
+		attrs bool
+	}{
+		{"root attribute", Config{RootAttributes: map[string]string{"tier": "gold"}}, true},
+		{"stable probability", Config{SampleRate: 1, Seed: 44}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.MaxTraces = 4
+			tc.cfg.MaxBytes = 1 << 20
+			tc.cfg.MaxTraceBytes = 1 << 16
+			tc.cfg.TraceTimeout = time.Hour
+			s, cap := newTest(t, tc.cfg)
+			root := rootTestSpan(13, 1, 0, tc.attrs)
+			child := rootTestSpan(13, 2, 0, false)
+			_ = s.Ingest(request(root, child))
+			_ = s.Shutdown(context.Background())
+			if len(cap.out) != 1 {
+				t.Fatalf("outputs=%d", len(cap.out))
+			}
+			_, spans, err := parseRequest(cap.out[0])
+			if err != nil || len(spans) != 2 {
+				t.Fatalf("spans=%d err=%v", len(spans), err)
+			}
+		})
+	}
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !condition() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !condition() {
+		t.Fatal("condition did not become true")
+	}
+}
+
+func TestJSONLReaderValidatesDocumentedSpanRecords(t *testing.T) {
+	line := JSONLSpan{TraceID: "00000000000000000000000000000001", SpanID: "0000000000000001", Start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Attributes: map[string]string{"tier": "gold"}}
+	b, _ := json.Marshal(line)
+	count := 0
+	if err := ReadJSONL(strings.NewReader(string(b)+"\n"), func(got JSONLSpan) error {
+		count++
+		if got.Attributes["tier"] != "gold" {
+			t.Fatal(got)
+		}
+		return nil
+	}); err != nil || count != 1 {
+		t.Fatalf("count=%d err=%v", count, err)
+	}
+	if err := ReadJSONL(strings.NewReader("{}\n"), nil); err == nil {
+		t.Fatal("invalid record accepted")
 	}
 }
 func TestLatencyAndStatusPolicies(t *testing.T) {

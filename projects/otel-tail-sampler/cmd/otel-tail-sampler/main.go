@@ -27,10 +27,13 @@ func main() {
 	errorsKeep := flag.Bool("keep-errors", true, "keep traces with ERROR spans")
 	statuses := flag.String("keep-status", "", "comma separated span status codes to keep")
 	attrs := flag.String("keep-attribute", "", "attribute predicate in key=value form")
+	rootAttrs := flag.String("keep-root-attribute", "", "root span attribute predicate in key=value form")
+	sampleRate := flag.Float64("sample-rate", 0, "deterministic trace-level probability from 0 to 1")
+	seed := flag.Uint64("seed", 1, "seed for deterministic probability sampling")
 	overflow := flag.String("overflow", "oldest", "overflow policy: oldest or drop-newest")
 	validate := flag.Bool("validate", false, "validate configuration and exit")
 	flag.Parse()
-	cfg := sampler.Config{Shards: 16, MaxTraces: *maxTraces, MaxBytes: *maxBytes, MaxTraceBytes: *maxTrace, TraceTimeout: *timeout, LatencyThreshold: *latency, KeepErrors: *errorsKeep, Overflow: *overflow, Attributes: map[string]string{}}
+	cfg := sampler.Config{Shards: 16, MaxTraces: *maxTraces, MaxBytes: *maxBytes, MaxTraceBytes: *maxTrace, TraceTimeout: *timeout, LatencyThreshold: *latency, KeepErrors: *errorsKeep, Overflow: *overflow, Attributes: map[string]string{}, RootAttributes: map[string]string{}, SampleRate: *sampleRate, Seed: *seed}
 	for _, part := range strings.Split(*statuses, ",") {
 		if part == "" {
 			continue
@@ -47,6 +50,13 @@ func main() {
 			log.Fatal("--keep-attribute must be key=value")
 		}
 		cfg.Attributes[p[0]] = p[1]
+	}
+	if *rootAttrs != "" {
+		p := strings.SplitN(*rootAttrs, "=", 2)
+		if len(p) != 2 {
+			log.Fatal("--keep-root-attribute must be key=value")
+		}
+		cfg.RootAttributes[p[0]] = p[1]
 	}
 	var output func([]byte) error
 	if *dest != "" {
