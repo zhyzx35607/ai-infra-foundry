@@ -1,0 +1,1 @@
+{"module":"wasi_snapshot_preview1","name":"random_get","args":[8],"result":"bytes","offset":91}

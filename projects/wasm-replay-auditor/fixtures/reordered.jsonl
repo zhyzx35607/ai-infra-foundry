@@ -1,0 +1,2 @@
+{"module":"env","name":"clock_now","args":[],"result":123,"offset":27}
+{"module":"env","name":"seeded_random","args":[7],"result":0.42,"offset":38}

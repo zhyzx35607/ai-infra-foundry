@@ -1,0 +1,1 @@
+[{"module":"env","name":"seeded_random","seeded":true},{"module":"env","name":"clock_now"},{"module":"wasi_snapshot_preview1","name":"random_get"}]
