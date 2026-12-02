@@ -15,14 +15,21 @@ def main() -> int:
     )
     parser.add_argument("--ambiguous", choices=("diagnose", "first"), default="diagnose")
     parser.add_argument("--no-namespace-packages", action="store_true")
+    parser.add_argument("--exclude", action="append", default=[], help="exclude relative path glob")
+    parser.add_argument("--max-files", type=int, default=10_000)
+    parser.add_argument("--max-file-bytes", type=int, default=1_000_000)
+    parser.add_argument("--impact", type=Path, help="report reverse dependency impact for this file")
     args = parser.parse_args()
     graph = ImportGraph(
-        ResolverConfig(tuple(args.roots), not args.no_namespace_packages, args.ambiguous)
+        ResolverConfig(tuple(args.roots), not args.no_namespace_packages, args.ambiguous,
+                       args.max_file_bytes, args.max_files, tuple(args.exclude))
     )
     graph.build()
     invalidated = graph.update(args.changed) if args.changed else set()
     output = graph.summary()
     output["invalidation"] = sorted(invalidated)
+    if args.impact:
+        output["impact"] = sorted(graph.reverse_closure({str(args.impact.resolve())}))
     print(json.dumps(output, indent=2, sort_keys=True))
     return 0
 

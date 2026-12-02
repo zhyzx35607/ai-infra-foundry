@@ -1,6 +1,7 @@
 """AST import extraction with stable source-span provenance."""
 
 import ast
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +19,8 @@ class ImportRef:
 
 
 def scan(path: Path, module_name: str) -> tuple[ImportRef, ...]:
-    source = path.read_text(encoding="utf-8")
+    with tokenize.open(path) as stream:
+        source = stream.read()
     tree = ast.parse(source, filename=str(path))
     found: list[ImportRef] = []
     for node in ast.walk(tree):
@@ -40,7 +42,8 @@ def scan(path: Path, module_name: str) -> tuple[ImportRef, ...]:
                 node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else ""
             )
             found.append(_ref(str(literal), 0, (), "dynamic", node))
-    return tuple(sorted(set(found)))
+    # AST traversal order is not source order for nested scopes.
+    return tuple(sorted(set(found), key=lambda ref: (ref.line, ref.column, ref.kind, ref.module)))
 
 
 def _dynamic_import(node: ast.Call) -> bool:

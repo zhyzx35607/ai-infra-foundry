@@ -16,6 +16,8 @@ class ResolverConfig:
     namespace_packages: bool = True
     ambiguous: str = "diagnose"
     max_file_bytes: int = 1_000_000
+    max_files: int = 10_000
+    excludes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -36,6 +38,8 @@ class ImportGraph:
             config.namespace_packages,
             config.ambiguous,
             config.max_file_bytes,
+            config.max_files,
+            config.excludes,
         )
         self.records: dict[str, ModuleRecord] = {}
         self.edges: dict[str, set[str]] = {}
@@ -43,14 +47,15 @@ class ImportGraph:
         self.scanned_paths: list[str] = []
 
     def build(self) -> None:
-        paths = sorted(
-            {
-                p.resolve()
-                for root in self.config.roots
-                for p in root.rglob("*.py")
-                if not any(part.startswith(".") for part in p.relative_to(root).parts)
-            }
-        )
+        paths = sorted({p.resolve() for root in self.config.roots for p in root.rglob("*.py")
+                        if not any(part.startswith(".") for part in p.relative_to(root).parts)
+                        and not self._excluded(p)})
+        if len(paths) > self.config.max_files:
+            self.diagnostics = [{"source": str(path), "line": 1, "column": 0,
+                                 "end_line": 1, "end_column": 0, "import": "",
+                                 "code": "file-limit", "message": f"input has {len(paths)} Python files; limit is {self.config.max_files}"}
+                                for path in paths[self.config.max_files:]]
+            paths = paths[: self.config.max_files]
         self.update(paths, prune=True)
 
     def update(self, changed: list[Path], prune: bool = False) -> set[str]:
@@ -63,11 +68,18 @@ class ImportGraph:
             if not path.exists():
                 self.records.pop(key, None)
                 continue
-            if path.suffix != ".py" or path.stat().st_size > self.config.max_file_bytes:
+            if path.suffix != ".py" or self._excluded(path):
                 continue
-            module = self._module_name(path)
-            imports = scan(path, module)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.stat().st_size > self.config.max_file_bytes:
+                self._safe_diagnostic(key, "input-too-large", f"file exceeds {self.config.max_file_bytes} bytes")
+                continue
+            try:
+                module = self._module_name(path)
+                imports = scan(path, module)
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except (OSError, UnicodeError, SyntaxError, ValueError) as error:
+                self._safe_diagnostic(key, "parse-error", str(error))
+                continue
             self.records[key] = ModuleRecord(
                 key, module, path.name == "__init__.py", digest, imports
             )
@@ -76,7 +88,9 @@ class ImportGraph:
             current = {str(p.resolve()) for root in self.config.roots for p in root.rglob("*.py")}
             for key in self.records.keys() - current:
                 self.records.pop(key, None)
+        limit_diagnostics = [d for d in self.diagnostics if d["code"] in {"input-too-large", "parse-error", "file-limit"}]
         self._resolve_all()
+        self.diagnostics.extend(limit_diagnostics)
         after = self.reverse_closure({str(p.resolve()) for p in changed})
         return before | after
 
@@ -106,6 +120,19 @@ class ImportGraph:
                 parts.pop()
             candidates.append((len(root.parts), ".".join(parts)))
         return max(candidates)[1]
+
+    def _excluded(self, path: Path) -> bool:
+        relative_paths = []
+        for root in self.config.roots:
+            try:
+                relative_paths.append(path.resolve().relative_to(root).as_posix())
+            except ValueError:
+                continue
+        return any(Path(value).match(pattern) for value in relative_paths for pattern in self.config.excludes)
+
+    def _safe_diagnostic(self, source: str, code: str, message: str) -> None:
+        self.diagnostics.append({"source": source, "line": 1, "column": 0, "end_line": 1,
+                                 "end_column": 0, "import": "", "code": code, "message": message})
 
     def _resolve_all(self) -> None:
         modules: dict[str, list[str]] = {}
@@ -215,4 +242,42 @@ class ImportGraph:
                 self.diagnostics, key=lambda d: (str(d["source"]), int(d["line"]))
             ),
             "scanned": self.scanned_paths,
+            "cycles": self.cycles(),
         }
+
+    def cycles(self) -> list[list[str]]:
+        """Return deterministic strongly connected components containing a cycle."""
+        index = 0
+        indexes: dict[str, int] = {}
+        lowlinks: dict[str, int] = {}
+        stack: list[str] = []
+        on_stack: set[str] = set()
+        components: list[list[str]] = []
+
+        def visit(node: str) -> None:
+            nonlocal index
+            indexes[node] = lowlinks[node] = index
+            index += 1
+            stack.append(node)
+            on_stack.add(node)
+            for target in sorted(self.edges.get(node, ())):
+                if target not in indexes:
+                    visit(target)
+                    lowlinks[node] = min(lowlinks[node], lowlinks[target])
+                elif target in on_stack:
+                    lowlinks[node] = min(lowlinks[node], indexes[target])
+            if lowlinks[node] == indexes[node]:
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.remove(member)
+                    component.append(member)
+                    if member == node:
+                        break
+                if len(component) > 1 or node in self.edges.get(node, set()):
+                    components.append(sorted(component))
+
+        for node in sorted(self.edges):
+            if node not in indexes:
+                visit(node)
+        return sorted(components)
