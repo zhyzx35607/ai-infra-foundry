@@ -115,7 +115,7 @@ fn dim(data: &[u8]) -> Result<Dim, String> {
 fn shape(data: &[u8]) -> Result<Shape, String> {
     let mut v = Vec::new();
     for f in fields(data, 1_000_000)? {
-        if f.n == 11 && f.wire == 2 {
+        if f.n == 2 && f.wire == 2 {
             v.push(dim(&f.bytes)?);
             if v.len() > 64 {
                 return Err("rank limit exceeded".into());
@@ -127,18 +127,17 @@ fn shape(data: &[u8]) -> Result<Shape, String> {
 fn value_info(data: &[u8]) -> Result<(String, Option<Shape>), String> {
     let mut name = String::new();
     let mut result = None;
-    for f in fields(data, 1_000_000)? {
-        if f.n == 1 && f.wire == 2 {
-            name = strf(&f)
-        }
-        if f.n == 2 && f.wire == 2 {
-            for t in fields(&f.bytes, 1_000_000)? {
-                if t.n == 1 && t.wire == 2 {
-                    for ty in fields(&t.bytes, 1_000_000)? {
-                        if ty.n == 2 && ty.wire == 2 {
-                            for sh in fields(&ty.bytes, 1_000_000)? {
-                                if sh.n == 2 && sh.wire == 2 {
-                                    result = Some(shape(&sh.bytes)?);
+    for field in fields(data, 1_000_000)? {
+        if field.n == 1 && field.wire == 2 {
+            name = strf(&field);
+        } else if field.n == 2 && field.wire == 2 {
+            for type_field in fields(&field.bytes, 1_000_000)? {
+                if type_field.n == 1 && type_field.wire == 2 {
+                    for tensor_type in fields(&type_field.bytes, 1_000_000)? {
+                        if tensor_type.n == 2 && tensor_type.wire == 2 {
+                            for shape_field in fields(&tensor_type.bytes, 1_000_000)? {
+                                if shape_field.n == 2 && shape_field.wire == 2 {
+                                    result = Some(shape(&shape_field.bytes)?);
                                 }
                             }
                         }
@@ -148,6 +147,27 @@ fn value_info(data: &[u8]) -> Result<(String, Option<Shape>), String> {
         }
     }
     Ok((name, result))
+}
+
+fn initializer(data: &[u8]) -> Result<(String, Shape), String> {
+    let mut name = String::new();
+    let mut dims = Vec::new();
+    for f in fields(data, 1_000_000)? {
+        if f.n == 1 && f.wire == 0 {
+            dims.push(Dim::Known(f.integer as i64));
+        } else if f.n == 1 && f.wire == 2 {
+            let mut p = 0;
+            while p < f.bytes.len() {
+                dims.push(Dim::Known(varint(&f.bytes, &mut p)? as i64));
+            }
+        } else if f.n == 8 && f.wire == 2 {
+            name = strf(&f);
+        }
+    }
+    if dims.len() > 64 {
+        return Err("rank limit exceeded".into());
+    }
+    Ok((name, dims))
 }
 #[derive(Default)]
 struct Node {
@@ -203,19 +223,20 @@ pub fn analyze(data: &[u8], max_bytes: usize) -> Result<Report, String> {
     }
     let g = graph.ok_or("model has no graph")?;
     for f in fields(&g, max_bytes)? {
-        if (f.n == 11 || f.n == 12 || f.n == 13 || f.n == 14) && f.wire == 2 {
+        if f.n == 5 && f.wire == 2 {
+            let (name, shape) = initializer(&f.bytes)?;
+            tensors.insert(name, shape);
+        }
+        if f.n == 11 || f.n == 12 || f.n == 13 {
+            if f.wire != 2 {
+                continue;
+            }
             let (n, s) = value_info(&f.bytes)?;
             if let Some(s) = s {
                 tensors.insert(n, s);
             }
         }
-        if f.n == 12 && f.wire == 2 {
-            let (n, s) = value_info(&f.bytes)?;
-            if let Some(s) = s {
-                tensors.insert(n, s);
-            }
-        }
-        if f.n == 3 && f.wire == 2 {
+        if f.n == 1 && f.wire == 2 {
             nodes.push(node(&f.bytes)?);
         }
     }
@@ -305,7 +326,7 @@ pub fn analyze(data: &[u8], max_bytes: usize) -> Result<Report, String> {
                 out = Some(dst)
             }
         } else if op == "MatMul" {
-            if let (Some(a), Some(b)) = (ins.get(0), ins.get(1)) {
+            if let (Some(a), Some(b)) = (ins.first(), ins.get(1)) {
                 if a.len() >= 2 && b.len() >= 2 {
                     let x = &a[a.len() - 1];
                     let y = &b[b.len() - 2];
@@ -365,7 +386,7 @@ pub fn analyze(data: &[u8], max_bytes: usize) -> Result<Report, String> {
         diagnostics,
     })
 }
-fn diag<'a>(severity: &'static str, code: &'static str, message: &str, n: &Node) -> Diagnostic {
+fn diag(severity: &'static str, code: &'static str, message: &str, n: &Node) -> Diagnostic {
     Diagnostic {
         severity,
         code,
