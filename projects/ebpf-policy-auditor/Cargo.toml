@@ -1,0 +1,12 @@
+[package]
+name = "ebpf-policy-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded offline ELF eBPF policy auditor"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
