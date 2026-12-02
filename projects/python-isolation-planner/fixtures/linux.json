@@ -1,0 +1,1 @@
+{"task":{"command":["python3","-c","print('safe')"],"working_directory":"/work","read_paths":["/work/input"],"write_paths":["/work/output"],"environment":{"LANG":"C.UTF-8","PATH":"/usr/bin"},"limits":{"timeout_seconds":5,"memory_bytes":268435456,"process_count":8}},"platform":{"os_name":"linux","supports_rlimit":true,"supports_namespaces":false,"supports_seccomp":false}}

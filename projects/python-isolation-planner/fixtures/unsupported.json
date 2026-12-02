@@ -1,0 +1,1 @@
+{"task":{"command":["python3","task.py"],"working_directory":"/tmp","limits":{"memory_bytes":1048576,"cpu_seconds":2}},"platform":{"os_name":"unknown"}}
