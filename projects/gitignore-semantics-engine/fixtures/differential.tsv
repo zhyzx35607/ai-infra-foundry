@@ -1,0 +1,6 @@
+# pattern|repository-relative-path|decision
+*.log|build/output.log|ignored
+!keep.log|keep.log|included
+/cache/|cache|ignored
+foo?bar|foo-bar|ignored
+[ab]eta.txt|beta.txt|ignored
