@@ -1,0 +1,3 @@
+time=0;thread=worker-a;app;parse 2
+time=0;thread=worker-a;app;render 1
+time=1;thread=worker-b;app;idle 4
