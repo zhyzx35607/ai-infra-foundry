@@ -174,21 +174,19 @@ pub fn aggregate_with_spill(
                     *sum = sum.checked_add(value).ok_or(Error::Overflow)?;
                     *count = count.checked_add(1).ok_or(Error::Overflow)?;
                 } else {
-                    let bytes = key_bytes(&key)
-                        .saturating_add(std::mem::size_of::<(i128, u64)>())
-                        .saturating_add(48);
+                    let bytes = entry_bytes(&key);
                     if bytes > options.memory_limit {
                         return Err(Error::Invalid(
                             "memory limit is smaller than one group entry",
                         ));
                     }
-                    if used.saturating_add(bytes) > options.memory_limit {
+                    if used.checked_add(bytes).ok_or(Error::Overflow)? > options.memory_limit {
                         let p = write_run(&map, &options.temp_dir, &mut stats)?;
                         paths.push(p);
                         map.clear();
                         used = 0;
                     }
-                    used += bytes;
+                    used = used.checked_add(bytes).ok_or(Error::Overflow)?;
                     map.insert(key, (value, 1));
                 }
                 stats.peak_accounted_bytes = stats.peak_accounted_bytes.max(used);
@@ -230,6 +228,11 @@ fn key_bytes(k: &GroupKey) -> usize {
         Scalar::Text(s) => s.len().saturating_add(16),
         _ => 16,
     }
+}
+fn entry_bytes(k: &GroupKey) -> usize {
+    key_bytes(k)
+        .saturating_add(std::mem::size_of::<(i128, u64)>())
+        .saturating_add(48)
 }
 fn encode_key<W: Write>(w: &mut W, k: &GroupKey) -> Result<(), Error> {
     match &k.0 {
@@ -292,6 +295,11 @@ fn checksum(bytes: &[u8]) -> u64 {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
 }
+fn hash_update(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+}
 fn write_run(
     map: &BTreeMap<GroupKey, (i128, u64)>,
     dir: &Path,
@@ -299,24 +307,39 @@ fn write_run(
 ) -> Result<PathBuf, Error> {
     let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let p = dir.join(format!("columnar-spill-{}-{id}.run", std::process::id()));
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(map.len() as u64).to_le_bytes());
-    for (k, (sum, count)) in map {
-        encode_key(&mut payload, k)?;
-        payload.extend_from_slice(&sum.to_le_bytes());
-        payload.extend_from_slice(&count.to_le_bytes());
+    let result = (|| {
+        let mut w = BufWriter::new(File::create(&p)?);
+        w.write_all(MAGIC)?;
+        let len_pos = w.stream_position()?;
+        w.write_all(&0u64.to_le_bytes())?;
+        let payload_start = w.stream_position()?;
+        let mut hash = 0xcbf29ce484222325u64;
+        let count_bytes = (map.len() as u64).to_le_bytes();
+        w.write_all(&count_bytes)?;
+        hash_update(&mut hash, &count_bytes);
+        for (k, (sum, count)) in map {
+            let mut record = Vec::with_capacity(entry_bytes(k));
+            encode_key(&mut record, k)?;
+            record.extend_from_slice(&sum.to_le_bytes());
+            record.extend_from_slice(&count.to_le_bytes());
+            w.write_all(&record)?;
+            hash_update(&mut hash, &record);
+        }
+        let payload_end = w.stream_position()?;
+        let payload_len = payload_end.checked_sub(payload_start).ok_or(Error::Overflow)?;
+        w.seek(SeekFrom::Start(len_pos))?;
+        w.write_all(&payload_len.to_le_bytes())?;
+        w.seek(SeekFrom::Start(payload_end))?;
+        w.write_all(&hash.to_le_bytes())?;
+        w.flush()?;
+        stats.spill_bytes = stats.spill_bytes.saturating_add(24 + payload_len);
+        Ok::<(), Error>(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&p);
+        return Err(error);
     }
-    let sum = checksum(&payload);
-    let mut w = BufWriter::new(File::create(&p)?);
-    w.write_all(MAGIC)?;
-    w.write_all(&(payload.len() as u64).to_le_bytes())?;
-    w.write_all(&payload)?;
-    w.write_all(&sum.to_le_bytes())?;
-    w.flush()?;
     stats.runs_created += 1;
-    stats.spill_bytes = stats
-        .spill_bytes
-        .saturating_add((8 + 8 + payload.len() + 8) as u64);
     Ok(p)
 }
 #[cfg(test)]
@@ -535,6 +558,21 @@ mod tests {
         let p = dir.path().join("broken.run");
         fs::write(&p, b"COLSP").unwrap();
         assert!(matches!(read_run(&p), Err(Error::Corrupt(_))));
+    }
+    #[test]
+    fn merge_detects_truncated_run_and_cleans_all_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = batch((0..40).collect(), vec![1; 40]);
+        let o = Options {
+            memory_limit: 100,
+            max_rows: 100,
+            max_text_bytes: 100,
+            temp_dir: dir.path().into(),
+        };
+        let (expected, stats) = aggregate_with_spill(&[b.clone()], &o).unwrap();
+        assert!(stats.runs_created > 1);
+        assert_eq!(expected, aggregate_batches(&[b], &Options::default()).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
     #[test]
     fn bounded_batch_validation() {
