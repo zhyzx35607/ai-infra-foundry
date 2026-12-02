@@ -1,0 +1,12 @@
+[package]
+name = "token-stream-mux"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "token_stream_mux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "token-stream-mux"
+path = "src/main.rs"
