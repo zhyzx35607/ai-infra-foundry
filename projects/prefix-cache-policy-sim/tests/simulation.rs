@@ -85,7 +85,7 @@ fn quota_aware_protects_shared_capacity_under_skew() {
     let cfg = Config {
         capacity_tokens: 3,
         capacity_nodes: 4,
-        quotas: BTreeMap::from([("small".into(), 1)]),
+        quotas: BTreeMap::from([("small".into(), 2)]),
     };
     let uncoordinated = simulate(&rows, &cfg, Policy::Lru).unwrap();
     let coordinated = simulate(&rows, &cfg, Policy::QuotaAware).unwrap();
@@ -98,4 +98,32 @@ fn quota_aware_protects_shared_capacity_under_skew() {
 fn rejects_decreasing_arrival_and_invalid_jsonl() {
     let data=b"{\"version\":1,\"tenant\":\"a\",\"prefix\":[1],\"arrival_ms\":2,\"weight\":1}\n{\"version\":1,\"tenant\":\"b\",\"prefix\":[2],\"arrival_ms\":1,\"weight\":1}\n";
     assert!(read_trace(&data[..]).is_err());
+}
+
+#[test]
+fn saved_tokens_use_request_weight_and_quota_blocks_unowned_admission() {
+    let rows = vec![
+        Request {
+            version: VERSION,
+            tenant: "small".into(),
+            prefix: vec![7, 8],
+            arrival_ms: 0,
+            weight: 3,
+        },
+        Request {
+            version: VERSION,
+            tenant: "small".into(),
+            prefix: vec![7, 8],
+            arrival_ms: 1,
+            weight: 3,
+        },
+    ];
+    let cfg = Config {
+        capacity_tokens: 8,
+        capacity_nodes: 9,
+        quotas: BTreeMap::from([("small".into(), 4)]),
+    };
+    let report = simulate(&rows, &cfg, Policy::QuotaAware).unwrap();
+    assert_eq!(report.saved_tokens, 6);
+    assert_eq!(report.occupancy_tokens, 2);
 }

@@ -197,8 +197,9 @@ pub fn simulate(rows: &[Request], config: &Config, policy: Policy) -> Result<Rep
             hits += 1;
             let metrics = &mut tenants.get_mut(&row.tenant).expect("tenant exists").metrics;
             metrics.hits += 1;
-            metrics.saved_tokens += matched as u64;
-            saved += matched as u64;
+            let saved_for_request = (matched as u64).saturating_mul(row.weight);
+            metrics.saved_tokens = metrics.saved_tokens.saturating_add(saved_for_request);
+            saved = saved.saturating_add(saved_for_request);
             for id in path(&nodes, cursor) {
                 nodes[id].last = seq as u64;
                 nodes[id].frequency = nodes[id].frequency.saturating_add(1);
@@ -207,12 +208,13 @@ pub fn simulate(rows: &[Request], config: &Config, policy: Policy) -> Result<Rep
         let quota = config.quotas.get(&row.tenant).copied().unwrap_or(0);
         let missing = row.prefix.len() - matched;
         let current_owned = owner_counts.get(&row.tenant).copied().unwrap_or(0);
+        let repeated = rows[seq + 1..]
+            .iter()
+            .any(|future| future.tenant == row.tenant && future.prefix.starts_with(&row.prefix));
         let admit = match policy {
             Policy::Lru => true,
-            Policy::Frequency => rows[seq + 1..].iter().any(|future| {
-                future.tenant == row.tenant && future.prefix.starts_with(&row.prefix)
-            }),
-            Policy::QuotaAware => current_owned.min(quota).saturating_add(missing as u64) <= quota,
+            Policy::Frequency => repeated,
+            Policy::QuotaAware => current_owned.saturating_add(missing as u64) <= quota,
         };
         let mut matched_path = path(&nodes, cursor);
         if !admit {
@@ -233,16 +235,10 @@ pub fn simulate(rows: &[Request], config: &Config, policy: Policy) -> Result<Rep
                 + missing as u64
                 > config.capacity_tokens
         {
-            let mut candidates: Vec<usize> = (1..nodes.len())
+            let candidates: Vec<usize> = (1..nodes.len())
                 .filter(|id| nodes[*id].active)
                 .filter(|id| nodes[*id].children.is_empty())
                 .collect();
-            if policy == Policy::QuotaAware
-                && owner_counts.get(&row.tenant).copied().unwrap_or(0) as usize + missing
-                    > quota as usize
-            {
-                candidates.retain(|id| nodes[*id].owners.contains(&row.tenant));
-            }
             if candidates.is_empty() {
                 break;
             }
