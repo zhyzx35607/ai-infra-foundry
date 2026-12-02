@@ -1,0 +1,13 @@
+[package]
+name = "wasm-instance-snapshot"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded deterministic snapshots for a documented WebAssembly state subset"
+license = "MIT"
+
+[dependencies]
+sha2 = "0.10"
+
+[[bin]]
+name = "wasm-snapshot"
+path = "src/main.rs"
