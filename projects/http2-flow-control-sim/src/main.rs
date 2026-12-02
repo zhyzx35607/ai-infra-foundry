@@ -1,4 +1,6 @@
-use http2_flow_control_sim::{built_in_scenarios, Action, Workload};
+use http2_flow_control_sim::{
+    built_in_scenarios, Action, ReceiverPolicy, Scheduler, SenderPolicy, Workload,
+};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -34,6 +36,10 @@ fn read_jsonl(path: &str) -> Result<Workload, Box<dyn std::error::Error>> {
     let mut stream_window = None;
     let mut chunk_size = None;
     let mut starvation_after = 0;
+    let mut seed = 0;
+    let mut sender_policy = SenderPolicy::default();
+    let mut receiver_policy = ReceiverPolicy::default();
+    let mut scheduler = Scheduler::default();
     let mut actions = Vec::new();
     for (line_number, line) in BufReader::new(file).lines().enumerate() {
         let line = line?;
@@ -65,6 +71,16 @@ fn read_jsonl(path: &str) -> Result<Workload, Box<dyn std::error::Error>> {
                 .get("starvation_after")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(starvation_after);
+            seed = value.get("seed").and_then(|v| v.as_u64()).unwrap_or(seed);
+            if let Some(policy) = value.get("sender_policy") {
+                sender_policy = serde_json::from_value(policy.clone())?;
+            }
+            if let Some(policy) = value.get("receiver_policy") {
+                receiver_policy = serde_json::from_value(policy.clone())?;
+            }
+            if let Some(policy) = value.get("scheduler") {
+                scheduler = serde_json::from_value(policy.clone())?;
+            }
         }
     }
     Ok(Workload {
@@ -72,6 +88,10 @@ fn read_jsonl(path: &str) -> Result<Workload, Box<dyn std::error::Error>> {
         stream_window: stream_window.unwrap_or(65_535),
         chunk_size: chunk_size.unwrap_or(16_384),
         starvation_after,
+        seed,
+        sender_policy,
+        receiver_policy,
+        scheduler,
         actions,
     })
 }
@@ -98,6 +118,10 @@ fn run_sweep() -> Result<(), Box<dyn std::error::Error>> {
                 stream_window,
                 chunk_size: 2_000,
                 starvation_after: 20,
+                seed: 0,
+                sender_policy: SenderPolicy::default(),
+                receiver_policy: ReceiverPolicy::default(),
+                scheduler: Scheduler::default(),
                 actions: vec![
                     Action::AddStream {
                         stream_id: 1,
