@@ -21,14 +21,12 @@ fn headers(value: &Value, field: &str) -> Result<BTreeMap<String, String>, Strin
         })
         .collect()
 }
-
 fn timestamp(value: &Value, field: &str) -> Result<i64, String> {
     value
         .get(field)
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("{field} must be an integer Unix timestamp"))
 }
-
 fn parse_exchange(value: Value) -> Result<Exchange, String> {
     if !value.is_object() {
         return Err("each JSONL record must be an object".into());
@@ -41,17 +39,13 @@ fn parse_exchange(value: Value) -> Result<Exchange, String> {
         response_headers: headers(&value, "response_headers")?,
     })
 }
-
-fn decision_name(decision: impl std::fmt::Debug) -> String {
-    format!("{decision:?}").to_ascii_lowercase()
-}
-
 fn run() -> Result<(), String> {
     let stdin = io::stdin();
     let mut counts = BTreeMap::<String, usize>::new();
+    let mut results = Vec::new();
     let mut total = 0usize;
-    for (line_number, line) in stdin.lock().lines().enumerate() {
-        let line_number = line_number + 1;
+    for (index, line) in stdin.lock().lines().enumerate() {
+        let line_number = index + 1;
         let line = line.map_err(|error| format!("stdin read failed: {error}"))?;
         if line.len() > MAX_LINE_BYTES {
             return Err(format!("line {line_number} exceeds {MAX_LINE_BYTES} bytes"));
@@ -65,30 +59,25 @@ fn run() -> Result<(), String> {
         }
         let value: Value = serde_json::from_str(&line)
             .map_err(|error| format!("line {line_number}: invalid JSON: {error}"))?;
-        let exchange = parse_exchange(value)
-            .map_err(|error| format!("line {line_number}: {error}"))?;
+        let exchange =
+            parse_exchange(value).map_err(|error| format!("line {line_number}: {error}"))?;
         let result = evaluate(&exchange, &Config::default());
-        let decision = decision_name(&result.decision);
-        *counts.entry(decision.clone()).or_default() += 1;
-        println!(
-            "{}",
-            json!({
-                "line": line_number,
-                "decision": decision,
-                "explanation": result.explanation,
-                "freshness_lifetime": result.freshness_lifetime,
-                "current_age": result.current_age
-            })
-        );
+        *counts.entry(result.decision.to_owned()).or_default() += 1;
+        results.push(json!({"line":line_number,"decision":result.decision,"explanation":result.explanation,"freshness_lifetime":result.freshness_lifetime,"current_age":result.current_age}));
     }
     let counts: Map<String, Value> = counts
         .into_iter()
         .map(|(name, count)| (name, json!(count)))
         .collect();
-    eprintln!("{}", json!({"type":"summary", "exchanges":total, "decisions":counts}));
+    for result in results {
+        println!("{result}");
+    }
+    println!(
+        "{}",
+        json!({"type":"summary","exchanges":total,"decisions":counts})
+    );
     Ok(())
 }
-
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
