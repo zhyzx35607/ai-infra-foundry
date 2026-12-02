@@ -1,0 +1,1 @@
+{"seed":37,"nodes":[1,2,3,4,5],"events":[{"action":"elect","node":1},{"action":"propose","node":1,"value":"before-membership"},{"action":"change_membership","node":1,"members":[1,2,3]},{"action":"propose","node":1,"value":"after-membership"},{"action":"crash","node":2},{"action":"recover","node":2}],"faults":{"max_delay":1,"reorder":true}}

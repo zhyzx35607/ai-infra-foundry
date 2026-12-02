@@ -1,0 +1,1 @@
+{"seed":11,"nodes":[1,2,3],"events":[{"action":"elect","node":1},{"action":"isolate","node":1,"isolated":true},{"action":"propose","node":1,"value":"isolated-write"},{"action":"elect","node":2},{"action":"propose","node":2,"value":"majority-write"}],"faults":{}}

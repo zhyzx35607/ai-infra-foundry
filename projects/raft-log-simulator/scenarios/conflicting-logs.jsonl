@@ -1,0 +1,1 @@
+{"seed":29,"nodes":[1,2,3,4,5],"events":[{"action":"elect","node":1},{"action":"propose","node":1,"value":"stable"},{"action":"crash","node":5},{"action":"recover","node":5},{"action":"elect","node":2},{"action":"propose","node":2,"value":"next"}],"faults":{"drop_every":4,"max_delay":2,"reorder":true}}
