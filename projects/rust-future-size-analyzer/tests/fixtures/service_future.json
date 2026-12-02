@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "future": {
+    "name": "service::fetch",
+    "source": "src/service.rs:42",
+    "await_points": [
+      { "id": "connect", "source": "src/service.rs:45" },
+      { "id": "read", "source": "src/service.rs:51" }
+    ],
+    "states": [
+      {
+        "id": "after_connect",
+        "source": "src/service.rs:45",
+        "fields": [
+          { "name": "flag", "kind": "scalar", "size": 1, "align": 1 },
+          { "name": "buffer", "kind": "scalar", "size": 24, "align": 8, "live_across": ["read", "connect"], "source": "src/service.rs:43" },
+          { "name": "metadata", "kind": "struct", "fields": [
+            { "name": "count", "kind": "scalar", "size": 4, "align": 4 },
+            { "name": "timestamp", "kind": "scalar", "size": 8, "align": 8 }
+          ] },
+          { "name": "opaque", "kind": "unknown", "reason": "compiler type layout unavailable", "live_across": ["read"] }
+        ]
+      },
+      {
+        "id": "start",
+        "fields": [
+          { "name": "request", "kind": "scalar", "size": 8, "align": 8, "live_across": ["connect"] },
+          { "name": "tag", "kind": "scalar", "size": 1, "align": 1 }
+        ]
+      }
+    ]
+  },
+  "thresholds": { "state_bytes": 16, "capture_bytes": 16 }
+}
