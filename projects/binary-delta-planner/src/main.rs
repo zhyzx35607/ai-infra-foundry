@@ -1,0 +1,5 @@
+use binary_delta_planner::{Config,Manifest};
+use std::{env,fs::File,io,path::PathBuf};
+fn run()->io::Result<()>{let a:Vec<String>=env::args().skip(1).collect();match a.first().map(String::as_str){Some("plan") if a.len()>=5=>{let cfg=Config{min:2048,target:8192,max:32768,buffer:65536};let _=binary_delta_planner::plan(&PathBuf::from(&a[1]),&PathBuf::from(&a[2]),&PathBuf::from(&a[3]),&PathBuf::from(&a[4]),cfg)?;println!("planned delta")},Some("apply") if a.len()==5=>{let m=read_manifest(&a[2])?;binary_delta_planner::apply(&a[1].into(),&m,&a[3].into(),&a[4].into(),65536)?;println!("verified {} bytes",m.target_len)},_=>return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: binary-delta-planner plan SOURCE TARGET MANIFEST PAYLOAD | apply SOURCE MANIFEST PAYLOAD OUTPUT"))}Ok(())}
+fn read_manifest(p:&str)->io::Result<Manifest>{let _=File::open(p)?;Err(io::Error::new(io::ErrorKind::InvalidData,"JSON manifest reader unavailable"))}
+fn main(){if let Err(e)=run(){eprintln!("error: {e}");std::process::exit(2)}}
