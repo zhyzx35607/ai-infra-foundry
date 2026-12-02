@@ -1,0 +1,11 @@
+{
+  "architecture": "x86_64",
+  "observed": ["read", "write", "openat", "clone3", "mystery_call"],
+  "rules": [
+    {"syscall":"read", "action":"allow", "number":0},
+    {"syscall":"write", "action":"deny", "number":1},
+    {"syscall":"openat", "action":"allow", "number":257, "args":[{"op":"eq","arg":2,"value":0}]},
+    {"syscall":"clone3", "action":"deny", "number":435},
+    {"syscall":"read", "action":"deny", "number":0}
+  ]
+}
