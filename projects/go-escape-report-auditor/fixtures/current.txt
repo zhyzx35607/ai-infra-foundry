@@ -1,0 +1,5 @@
+# example.com/app.Build
+./main.go:10:2: x escapes to heap
+./main.go:20:5: moved to heap: buf (because retained)
+./main.go:30:3: &item escapes to heap
+unrecognized escape line
