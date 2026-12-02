@@ -1,0 +1,5 @@
+# OCI overlay merger
+
+A bounded offline tool that reads one JSON object per line, applies entries in ascending layer order, and emits a deterministic effective filesystem index plus diagnostics. Paths use archive-style relative names; `.` components are normalized and parent traversal, absolute paths, NULs, and backslashes are rejected. Ordinary OCI `.wh.NAME` markers delete `NAME` and its subtree; `.wh..wh..opq` removes lower-layer children of its containing directory. Whiteout records are derived from marker filenames, so manifest entries use only `file`, `directory`, `symlink`, and `hardlink` types.
+
+Run `cargo run --manifest-path projects/oci-overlay-merger/Cargo.toml -- manifest.jsonl` or pass `-` (the default) to read stdin. Each record has `layer`, `path`, `type`, and optional `target` for links. Input is capped at 8 MiB, each line at 64 KiB, and records at 100,000. Output is JSON with sorted `entries` and `diagnostics` arrays. Nonempty diagnostics do not make a syntactically valid manifest fail; invalid manifest syntax or paths return a nonzero exit.

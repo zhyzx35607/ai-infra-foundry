@@ -1,0 +1,11 @@
+{"layer":0,"path":"etc","type":"directory"}
+{"layer":0,"path":"etc/old.conf","type":"file"}
+{"layer":0,"path":"cache","type":"directory"}
+{"layer":0,"path":"cache/one","type":"file"}
+{"layer":0,"path":"cache/two","type":"file"}
+{"layer":0,"path":"switch","type":"directory"}
+{"layer":0,"path":"switch/child","type":"file"}
+{"layer":1,"path":"etc/.wh.old.conf","type":"file"}
+{"layer":1,"path":"cache/.wh..wh..opq","type":"file"}
+{"layer":1,"path":"switch","type":"file"}
+{"layer":2,"path":"cache/new","type":"file"}
