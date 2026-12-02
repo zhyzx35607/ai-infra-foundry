@@ -1,0 +1,15 @@
+{
+  "root": "frontend",
+  "services": {
+    "frontend": {
+      "policy": {"max_attempts": 2, "backoff": {"base_ms": 5, "multiplier": 2, "max_ms": 20, "jitter_ms": [0, 2]}, "deadline_ms": 100},
+      "attempt_ms": 8,
+      "calls": ["inventory"]
+    },
+    "inventory": {
+      "policy": {"max_attempts": 3, "backoff": {"base_ms": 10, "multiplier": 2, "max_ms": 30, "jitter_ms": [0, 0]}, "deadline_ms": 50},
+      "attempt_ms": 12,
+      "calls": []
+    }
+  }
+}
