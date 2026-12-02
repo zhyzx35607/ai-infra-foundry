@@ -218,7 +218,9 @@ fn check_depth(v: &Value, depth: usize) -> Result<(), AuditError> {
     Ok(())
 }
 fn bump(n: &mut usize) -> Result<(), AuditError> {
-    *n += 1;
+    *n = n
+        .checked_add(1)
+        .ok_or_else(|| err("resource limit: declaration counter overflow"))?;
     if *n > MAX_DECLARATIONS {
         Err(err(format!(
             "resource limit: declarations exceed {MAX_DECLARATIONS}"
@@ -413,7 +415,11 @@ fn parse_declarations(
                             "parse error: enum value name missing in {name}"
                         )));
                     }
-                    values.insert(vn.into(), number);
+                    if values.insert(vn.into(), number).is_some() {
+                        return Err(err(format!(
+                            "parse error: duplicate enum value name in {name}"
+                        )));
+                    }
                 }
             } else if !proto {
                 if let Some(map) = e.get("values").and_then(Value::as_object) {
@@ -690,6 +696,18 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
             });
         }
     }
+    for mn in new.messages.keys() {
+        if !old.messages.contains_key(mn) {
+            out.push(Finding {
+                code: "message_added".into(),
+                severity: "compatible".into(),
+                path: format!("message.{mn}"),
+                message: "message was added".into(),
+                old: None,
+                new: None,
+            });
+        }
+    }
     for (en, oe) in &old.enums {
         if let Some(ne) = new.enums.get(en) {
             let reverse: BTreeMap<i32, &str> =
@@ -736,6 +754,27 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
                     });
                 }
             }
+        } else {
+            out.push(Finding {
+                code: "enum_removed".into(),
+                severity: "breaking".into(),
+                path: format!("enum.{en}"),
+                message: "enum was removed".into(),
+                old: None,
+                new: None,
+            });
+        }
+    }
+    for en in new.enums.keys() {
+        if !old.enums.contains_key(en) {
+            out.push(Finding {
+                code: "enum_added".into(),
+                severity: "compatible".into(),
+                path: format!("enum.{en}"),
+                message: "enum was added".into(),
+                old: None,
+                new: None,
+            });
         }
     }
     out.sort_by(|a, b| (&a.path, &a.code, &a.severity).cmp(&(&b.path, &b.code, &b.severity)));
@@ -831,6 +870,46 @@ mod tests {
             .iter()
             .any(|finding| finding.code == "enum_number_reused"));
     }
+
+    #[test]
+    fn declaration_additions_and_removals_are_reported_per_direction() {
+        let empty = parse(r#"{"messages":[],"enums":[]}"#);
+        let added =
+            parse(r#"{"messages":[{"name":"M","fields":[]}],"enums":[{"name":"E","values":[]}] }"#);
+        let result = report(&empty, &added);
+        assert_eq!(result.old_to_new.status, "compatible");
+        assert!(result
+            .old_to_new
+            .findings
+            .iter()
+            .any(|f| f.code == "message_added"));
+        assert!(result
+            .old_to_new
+            .findings
+            .iter()
+            .any(|f| f.code == "enum_added"));
+        assert_eq!(result.new_to_old.status, "breaking");
+        assert!(result
+            .new_to_old
+            .findings
+            .iter()
+            .any(|f| f.code == "message_removed"));
+        assert!(result
+            .new_to_old
+            .findings
+            .iter()
+            .any(|f| f.code == "enum_removed"));
+    }
+
+    #[test]
+    fn descriptor_rejects_duplicate_enum_names() {
+        let invalid = r#"{"enums":[{"name":"E","values":[{"name":"A","number":0},{"name":"A","number":1}]}]}"#;
+        assert!(parse_descriptor(invalid.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate enum value name"));
+    }
+
     #[test]
     fn parses_protoc_json_and_binary_descriptor_sets() {
         let d = parse(
