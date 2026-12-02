@@ -1,0 +1,17 @@
+{
+  "name": "write-heavy-service",
+  "levels": 5,
+  "size_ratio": 10,
+  "base_level_bytes": 1048576,
+  "tombstone_fraction": 0.1,
+  "overlap_fraction": 0.25,
+  "workload": {
+    "ingest_bytes_per_second": 1048576,
+    "point_reads_per_second": 100,
+    "range_reads_per_second": 2,
+    "read_amplification_limit": 20,
+    "write_amplification_limit": 20,
+    "space_amplification_limit": 12
+  },
+  "storage_cost": { "read_byte_cost": 1.0, "write_byte_cost": 1.0, "space_byte_cost": 0.000001 }
+}

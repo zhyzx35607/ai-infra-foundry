@@ -1,6 +1,245 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Long-run workload used to compare compaction policies. Values are normalized
+/// rates per ingested byte; cost weights are dimensionless.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Workload {
+    pub ingest_bytes_per_second: f64,
+    pub point_reads_per_second: f64,
+    pub range_reads_per_second: f64,
+    pub read_amplification_limit: f64,
+    pub write_amplification_limit: f64,
+    pub space_amplification_limit: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCost {
+    pub read_byte_cost: f64,
+    pub write_byte_cost: f64,
+    pub space_byte_cost: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub name: String,
+    pub levels: usize,
+    pub size_ratio: u32,
+    pub base_level_bytes: u64,
+    pub tombstone_fraction: f64,
+    /// Fraction of the next level included in a compaction's overlap.
+    pub overlap_fraction: f64,
+    pub workload: Workload,
+    pub storage_cost: StorageCost,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionPolicy {
+    Leveled,
+    Tiered,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LevelMetrics {
+    pub level: usize,
+    pub bytes: u64,
+    pub read_amplification: f64,
+    pub write_amplification: f64,
+    pub space_amplification: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Evaluation {
+    pub name: String,
+    pub policy: CompactionPolicy,
+    pub read_amplification: f64,
+    pub write_amplification: f64,
+    pub space_amplification: f64,
+    pub estimated_write_bytes_per_second: f64,
+    pub weighted_cost_per_second: f64,
+    pub feasible: bool,
+    pub bottleneck: String,
+    pub infeasibility: Vec<String>,
+    pub levels: Vec<LevelMetrics>,
+}
+
+fn finite_nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+impl Scenario {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("scenario name must not be empty".into());
+        }
+        if !(2..=MAX_LEVELS).contains(&self.levels) {
+            return Err(format!("levels must be between 2 and {MAX_LEVELS}"));
+        }
+        if !(2..=32).contains(&self.size_ratio) {
+            return Err("size_ratio must be between 2 and 32".into());
+        }
+        if self.base_level_bytes == 0 {
+            return Err("base_level_bytes must be positive".into());
+        }
+        for (label, value) in [
+            ("tombstone_fraction", self.tombstone_fraction),
+            ("overlap_fraction", self.overlap_fraction),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(format!("{label} must be in [0, 1]"));
+            }
+        }
+        let w = &self.workload;
+        for (label, value) in [
+            ("ingest_bytes_per_second", w.ingest_bytes_per_second),
+            ("point_reads_per_second", w.point_reads_per_second),
+            ("range_reads_per_second", w.range_reads_per_second),
+        ] {
+            if !finite_nonnegative(value) {
+                return Err(format!("{label} must be finite and nonnegative"));
+            }
+        }
+        for (label, value) in [
+            ("read_amplification_limit", w.read_amplification_limit),
+            ("write_amplification_limit", w.write_amplification_limit),
+            ("space_amplification_limit", w.space_amplification_limit),
+        ] {
+            if !value.is_finite() || value < 1.0 {
+                return Err(format!("{label} must be finite and at least 1"));
+            }
+        }
+        let c = &self.storage_cost;
+        for (label, value) in [
+            ("read_byte_cost", c.read_byte_cost),
+            ("write_byte_cost", c.write_byte_cost),
+            ("space_byte_cost", c.space_byte_cost),
+        ] {
+            if !finite_nonnegative(value) {
+                return Err(format!("{label} must be finite and nonnegative"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn evaluate(scenario: &Scenario, policy: CompactionPolicy) -> Result<Evaluation, String> {
+    scenario.validate()?;
+    let ratio = scenario.size_ratio as f64;
+    let mut levels = Vec::with_capacity(scenario.levels);
+    let mut bytes = scenario.base_level_bytes as f64;
+    let mut wa = 0.0;
+    let mut ra = 0.0;
+    for level in 0..scenario.levels {
+        let level_bytes = bytes.min(u64::MAX as f64) as u64;
+        let level_wa = if level == 0 {
+            1.0
+        } else {
+            match policy {
+                CompactionPolicy::Leveled => 1.0 + scenario.overlap_fraction * ratio,
+                CompactionPolicy::Tiered => 1.0 + (ratio - 1.0) / ratio,
+            }
+        };
+        let level_ra = match policy {
+            CompactionPolicy::Leveled => 1.0,
+            CompactionPolicy::Tiered => ratio,
+        };
+        let space = match policy {
+            CompactionPolicy::Leveled => 1.0 + scenario.overlap_fraction,
+            CompactionPolicy::Tiered => ratio,
+        };
+        wa += level_wa;
+        ra += level_ra;
+        levels.push(LevelMetrics {
+            level,
+            bytes: level_bytes,
+            read_amplification: level_ra,
+            write_amplification: level_wa,
+            space_amplification: space,
+        });
+        bytes *= ratio;
+    }
+    let tombstone_gain = 1.0 - scenario.tombstone_fraction;
+    wa *= tombstone_gain;
+    let space = match policy {
+        CompactionPolicy::Leveled => 1.0 + scenario.overlap_fraction,
+        CompactionPolicy::Tiered => ratio,
+    };
+    let write_rate = scenario.workload.ingest_bytes_per_second * wa;
+    let cost = &scenario.storage_cost;
+    let weighted = write_rate * cost.write_byte_cost
+        + scenario.workload.point_reads_per_second * ra * cost.read_byte_cost
+        + scenario.workload.range_reads_per_second * space * cost.read_byte_cost
+        + bytes * cost.space_byte_cost;
+    if !weighted.is_finite() || !write_rate.is_finite() {
+        return Err("scenario cost exceeds numeric range".into());
+    }
+    let mut infeasibility = Vec::new();
+    if ra > scenario.workload.read_amplification_limit {
+        infeasibility.push(format!(
+            "read amplification {ra:.3} exceeds limit {:.3}",
+            scenario.workload.read_amplification_limit
+        ));
+    }
+    if wa > scenario.workload.write_amplification_limit {
+        infeasibility.push(format!(
+            "write amplification {wa:.3} exceeds limit {:.3}",
+            scenario.workload.write_amplification_limit
+        ));
+    }
+    if space > scenario.workload.space_amplification_limit {
+        infeasibility.push(format!(
+            "space amplification {space:.3} exceeds limit {:.3}",
+            scenario.workload.space_amplification_limit
+        ));
+    }
+    let bottleneck = if ra / scenario.workload.read_amplification_limit
+        >= wa / scenario.workload.write_amplification_limit
+        && ra / scenario.workload.read_amplification_limit
+            >= space / scenario.workload.space_amplification_limit
+    {
+        "read_amplification"
+    } else if wa / scenario.workload.write_amplification_limit
+        >= space / scenario.workload.space_amplification_limit
+    {
+        "write_amplification"
+    } else {
+        "space_amplification"
+    }
+    .to_owned();
+    Ok(Evaluation {
+        name: scenario.name.clone(),
+        policy,
+        read_amplification: ra,
+        write_amplification: wa,
+        space_amplification: space,
+        estimated_write_bytes_per_second: write_rate,
+        weighted_cost_per_second: weighted,
+        feasible: infeasibility.is_empty(),
+        bottleneck,
+        infeasibility,
+        levels,
+    })
+}
+
+pub fn sweep(scenario: &Scenario, ratios: &[u32]) -> Result<Vec<Evaluation>, String> {
+    if ratios.is_empty() || ratios.len() > 128 {
+        return Err("sweep must contain 1..=128 ratios".into());
+    }
+    let mut output = Vec::with_capacity(ratios.len() * 2);
+    for &ratio in ratios {
+        let mut candidate = scenario.clone();
+        candidate.size_ratio = ratio;
+        for policy in [CompactionPolicy::Leveled, CompactionPolicy::Tiered] {
+            output.push(evaluate(&candidate, policy)?);
+        }
+    }
+    Ok(output)
+}
+
 const MAX_LEVELS: usize = 64;
 const MAX_SEGMENTS: usize = 100_000;
 const MAX_KEY: u64 = u64::MAX - 1;
@@ -620,6 +859,29 @@ pub fn synthetic(seed: u64, segment_count: usize) -> Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn scenario() -> Scenario {
+        Scenario {
+            name: "fixture".into(),
+            levels: 5,
+            size_ratio: 10,
+            base_level_bytes: 1000,
+            tombstone_fraction: 0.1,
+            overlap_fraction: 0.25,
+            workload: Workload {
+                ingest_bytes_per_second: 1000.0,
+                point_reads_per_second: 100.0,
+                range_reads_per_second: 1.0,
+                read_amplification_limit: 20.0,
+                write_amplification_limit: 20.0,
+                space_amplification_limit: 20.0,
+            },
+            storage_cost: StorageCost {
+                read_byte_cost: 1.0,
+                write_byte_cost: 1.0,
+                space_byte_cost: 0.0,
+            },
+        }
+    }
     fn meta() -> Metadata {
         Metadata {
             levels: vec![
@@ -781,5 +1043,27 @@ mod tests {
                 assert!(ordered.windows(2).all(|pair| !pair[0].overlaps(pair[1])));
             }
         }
+    }
+
+    #[test]
+    fn tiered_reduces_write_amplification_and_reports_read_tradeoff() {
+        let s = scenario();
+        let leveled = evaluate(&s, CompactionPolicy::Leveled).unwrap();
+        let tiered = evaluate(&s, CompactionPolicy::Tiered).unwrap();
+        assert!(tiered.write_amplification < leveled.write_amplification);
+        assert!(tiered.read_amplification > leveled.read_amplification);
+        assert_eq!(tiered.levels.len(), s.levels);
+        assert_eq!(sweep(&s, &[4, 8]).unwrap(), sweep(&s, &[4, 8]).unwrap());
+    }
+
+    #[test]
+    fn attributes_infeasible_read_constraint_and_rejects_invalid_costs() {
+        let mut s = scenario();
+        s.workload.read_amplification_limit = 2.0;
+        let result = evaluate(&s, CompactionPolicy::Tiered).unwrap();
+        assert!(!result.feasible);
+        assert_eq!(result.bottleneck, "read_amplification");
+        s.storage_cost.write_byte_cost = f64::NAN;
+        assert!(s.validate().is_err());
     }
 }

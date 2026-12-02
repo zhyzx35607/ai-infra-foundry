@@ -1,8 +1,10 @@
-use lsm_compaction_planner::{plan, synthetic, Config, Metadata, Policy};
+use lsm_compaction_planner::{
+    evaluate, plan, sweep, synthetic, CompactionPolicy, Config, Metadata, Policy, Scenario,
+};
 use std::{env, fs, process};
 
 fn usage() -> ! {
-    eprintln!("usage: lsm-compaction-planner benchmark|compare <seed> <segments> | plan <metadata.json> <config.json> <policy>");
+    eprintln!("usage: lsm-compaction-planner benchmark|compare <seed> <segments> | plan <metadata.json> <config.json> <policy> | evaluate <scenario.json> <leveled|tiered> | sweep <scenario.json> <ratio,...>");
     process::exit(2);
 }
 fn parse_policy(value: &str) -> Policy {
@@ -72,6 +74,47 @@ fn main() {
             });
             emit(&result);
         }
+        Some("evaluate") if args.len() == 4 => {
+            let scenario: Scenario = read_json(&args[2]);
+            let policy = match args[3].as_str() {
+                "leveled" => CompactionPolicy::Leveled,
+                "tiered" => CompactionPolicy::Tiered,
+                _ => usage(),
+            };
+            emit(&evaluate(&scenario, policy).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(2)
+            }));
+        }
+        Some("sweep") if args.len() == 4 => {
+            let scenario: Scenario = read_json(&args[2]);
+            let ratios: Vec<u32> = args[3]
+                .split(',')
+                .map(|s| s.parse().unwrap_or_else(|_| usage()))
+                .collect();
+            emit(&sweep(&scenario, &ratios).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(2)
+            }));
+        }
         _ => usage(),
     }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> T {
+    if fs::metadata(path)
+        .map(|m| m.len() > 1_048_576)
+        .unwrap_or(false)
+    {
+        eprintln!("input JSON exceeds 1 MiB");
+        process::exit(2);
+    }
+    serde_json::from_str(&fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(2)
+    }))
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(2)
+    })
 }
