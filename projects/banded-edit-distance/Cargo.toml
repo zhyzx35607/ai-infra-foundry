@@ -1,0 +1,14 @@
+[package]
+name = "banded-edit-distance"
+version = "0.1.0"
+edition = "2021"
+description = "Threshold-banded Levenshtein search with runtime SIMD dispatch"
+license = "MIT"
+
+[lib]
+name = "banded_edit_distance"
+path = "src/lib.rs"
+
+[[bin]]
+name = "levenshtein-bench"
+path = "src/main.rs"
