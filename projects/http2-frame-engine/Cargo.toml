@@ -1,0 +1,17 @@
+[package]
+name = "http2-frame-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded incremental HTTP/2 frame decoder and stream auditor"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "http2-frame-engine"
+path = "src/main.rs"
+
+[[bench]]
+name = "decode"
+harness = false

@@ -5,7 +5,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let Some(path) = args.next() else {
         eprintln!(
-            "usage: safetensors-audit <file> [--max-header N] [--max-tensors N] [--max-metadata N]"
+            "usage: safetensors-audit <file> [--max-header N] [--max-tensors N] [--max-metadata N] [--max-rank N] [--max-nesting N]"
         );
         process::exit(2);
     };
@@ -25,6 +25,8 @@ fn main() {
             "--max-metadata" => {
                 limits.max_metadata_bytes = usize::try_from(value).unwrap_or(usize::MAX)
             }
+            "--max-rank" => limits.max_rank = usize::try_from(value).unwrap_or(usize::MAX),
+            "--max-nesting" => limits.max_nesting = usize::try_from(value).unwrap_or(usize::MAX),
             _ => {
                 eprintln!("unknown option: {flag}");
                 process::exit(2);
