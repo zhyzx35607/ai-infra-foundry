@@ -257,8 +257,18 @@ pub fn analyze(data: &[u8], max_bytes: usize) -> Result<Report, String> {
                     .get("perm")
                     .cloned()
                     .unwrap_or_else(|| (0..s.len() as i64).rev().collect());
-                if perm.len() == s.len() && perm.iter().all(|x| *x >= 0 && (*x as usize) < s.len())
-                {
+                let mut seen = vec![false; s.len()];
+                let valid = perm.len() == s.len()
+                    && perm.iter().all(|axis| {
+                        if *axis < 0 || *axis as usize >= s.len() {
+                            return false;
+                        }
+                        let slot = &mut seen[*axis as usize];
+                        let first_use = !*slot;
+                        *slot = true;
+                        first_use
+                    });
+                if valid {
                     out = Some(perm.iter().map(|x| s[*x as usize].clone()).collect())
                 } else {
                     diagnostics.push(diag(

@@ -83,6 +83,40 @@ fn contradiction_and_dynamic_are_reported() {
     );
     let r = analyze(&dynm, 1024).unwrap();
     assert!(r.diagnostics.iter().any(|d| d.code == "unknown_dimension"));
+    assert_eq!(
+        r.tensors["y"],
+        vec![Dim::Unknown("x".into()), Dim::Known(3)]
+    );
+}
+
+#[test]
+fn unsupported_operator_is_identified_and_does_not_invent_a_shape() {
+    let b = model(
+        vec![vi("x", &[Some(2), Some(3)])],
+        vec![node("NonZero", &["x"], "indices")],
+    );
+    let r = analyze(&b, 1024).unwrap();
+    let diagnostic = r
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "unsupported_operator")
+        .unwrap();
+    assert_eq!(diagnostic.node.as_deref(), Some("NonZero"));
+    assert_eq!(diagnostic.tensor.as_deref(), Some("indices"));
+    assert!(!r.tensors.contains_key("indices"));
+}
+
+#[test]
+fn transpose_propagates_reordered_dimensions() {
+    let b = model(
+        vec![vi("x", &[Some(2), Some(3), Some(5)])],
+        vec![node("Transpose", &["x"], "y")],
+    );
+    let r = analyze(&b, 1024).unwrap();
+    assert_eq!(
+        r.tensors["y"],
+        vec![Dim::Known(5), Dim::Known(3), Dim::Known(2)]
+    );
 }
 #[test]
 fn parser_obeys_byte_limit() {

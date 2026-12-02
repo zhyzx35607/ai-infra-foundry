@@ -9,7 +9,16 @@ fn main() {
     let mut limit = 64 * 1024 * 1024;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--max-bytes" => limit = args.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+            "--max-bytes" => {
+                limit = args
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("--max-bytes requires a positive integer");
+                        std::process::exit(2)
+                    })
+            }
             "-h" | "--help" => {
                 println!("usage: onnx-shape-constraint-analyzer [--max-bytes N] MODEL.onnx (or - for stdin)");
                 return;
