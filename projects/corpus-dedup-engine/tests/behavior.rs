@@ -51,3 +51,30 @@ fn rejects_oversized_records_and_unbounded_index_growth() {
     )
     .is_err());
 }
+
+#[test]
+fn seeded_hashing_and_exact_counts_are_repeatable() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = b"{\"text\":\"alpha beta gamma\"}\n{\"text\":\"alpha beta gamma\"}\n{\"text\":\"alpha beta delta\"}\n";
+    let first = deduplicate(Cursor::new(input), &opts(dir.path())).unwrap();
+    let second = deduplicate(Cursor::new(input), &opts(dir.path())).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.stats.unique_records, 2);
+    assert_eq!(first.stats.duplicate_records, 1);
+    assert!(first.clusters.iter().any(|c| c.members == vec![0, 1]
+        && c.evidence[0].exact
+        && c.evidence[0].similarity == 1.0));
+}
+
+#[test]
+fn bounded_reader_rejects_a_line_without_buffering_its_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts(dir.path());
+    options.max_record_bytes = 32;
+    let input = format!("{{\"text\":\"{}\"}}\n", "x".repeat(10_000));
+    let error = deduplicate(Cursor::new(input), &options).unwrap_err();
+    assert!(matches!(
+        error,
+        corpus_dedup_engine::DedupError::Oversized { .. }
+    ));
+}
