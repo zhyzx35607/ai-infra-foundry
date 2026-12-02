@@ -1,0 +1,8 @@
+{"op":"open","request_id":"cancelled"}
+{"op":"open","request_id":"failed"}
+{"op":"open","request_id":"healthy"}
+{"op":"event","event":{"type":"token","request_id":"cancelled","sequence":0,"text":"pending"}}
+{"op":"cancel","request_id":"cancelled"}
+{"op":"fail","request_id":"failed","message":"provider disconnected"}
+{"op":"event","event":{"type":"token","request_id":"healthy","sequence":0,"text":"still active"}}
+{"op":"drain","count":6}

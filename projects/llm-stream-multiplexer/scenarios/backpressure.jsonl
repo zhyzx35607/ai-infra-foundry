@@ -1,0 +1,7 @@
+{"op":"open","request_id":"slow"}
+{"op":"open","request_id":"fast"}
+{"op":"event","event":{"type":"token","request_id":"slow","sequence":0,"text":"s0"}}
+{"op":"event","event":{"type":"token","request_id":"slow","sequence":1,"text":"s1"}}
+{"op":"event","event":{"type":"token","request_id":"slow","sequence":2,"text":"s2"}}
+{"op":"event","event":{"type":"token","request_id":"fast","sequence":0,"text":"f0"}}
+{"op":"drain","count":4}

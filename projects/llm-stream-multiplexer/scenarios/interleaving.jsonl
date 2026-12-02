@@ -1,0 +1,6 @@
+{"op":"open","request_id":"alpha"}
+{"op":"open","request_id":"beta"}
+{"op":"event","event":{"type":"token","request_id":"alpha","sequence":0,"text":"a0"}}
+{"op":"event","event":{"type":"token","request_id":"alpha","sequence":1,"text":"a1"}}
+{"op":"event","event":{"type":"token","request_id":"beta","sequence":0,"text":"b0"}}
+{"op":"drain","count":3}
