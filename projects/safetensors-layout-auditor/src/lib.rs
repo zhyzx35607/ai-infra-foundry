@@ -1,8 +1,8 @@
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::Path,
 };
 
@@ -12,6 +12,7 @@ pub struct Limits {
     pub max_tensors: usize,
     pub max_metadata_bytes: usize,
     pub max_rank: usize,
+    pub max_nesting: usize,
 }
 
 impl Default for Limits {
@@ -21,6 +22,7 @@ impl Default for Limits {
             max_tensors: 100_000,
             max_metadata_bytes: 1024 * 1024,
             max_rank: 64,
+            max_nesting: 8,
         }
     }
 }
@@ -34,12 +36,28 @@ pub struct Diagnostic {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct TensorLayout {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    pub offset_start: u64,
+    pub offset_end: u64,
+    pub expected_bytes: Option<u64>,
+    pub span_bytes: u64,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub schema_version: u32,
     pub status: String,
     pub file_size: u64,
     pub header_size: u64,
+    pub payload_size: u64,
     pub tensor_count: usize,
+    pub accounted_bytes: u64,
+    pub unclaimed_bytes: u64,
+    pub tensors: Vec<TensorLayout>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -58,6 +76,39 @@ struct Tensor {
     dtype: String,
     shape: Vec<u64>,
     data_offsets: [u64; 2],
+}
+
+struct Header(serde_json::Map<String, serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for Header {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HeaderVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+            type Value = Header;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a header object with unique names")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                let mut names = BTreeSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if !names.insert(name.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate name {name:?}")));
+                    }
+                    values.insert(name, map.next_value()?);
+                }
+                Ok(Header(values))
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
 }
 
 fn diag(
@@ -79,11 +130,22 @@ fn dtype_size(dtype: &str) -> Option<u64> {
         "U16" | "I16" | "F16" | "BF16" => Some(2),
         "U32" | "I32" | "F32" => Some(4),
         "U64" | "I64" | "F64" => Some(8),
+        "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => Some(1),
         _ => None,
     }
 }
 
-pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::Result<Report> {
+fn nesting_depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => 1 + items.iter().map(nesting_depth).max().unwrap_or(0),
+        serde_json::Value::Object(items) => {
+            1 + items.values().map(nesting_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+pub fn audit_reader<R: Read + Seek>(reader: &mut R, limits: &Limits) -> io::Result<Report> {
     let file_size = reader.seek(io::SeekFrom::End(0))?;
     reader.seek(io::SeekFrom::Start(0))?;
     let mut prefix = [0u8; 8];
@@ -104,8 +166,8 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
             "declared header exceeds configured byte limit",
         ));
     }
-    let end = match 8u64.checked_add(header_size) {
-        Some(v) => v,
+    let header_end = match 8u64.checked_add(header_size) {
+        Some(end) => end,
         None => {
             return Ok(fatal(
                 file_size,
@@ -115,7 +177,7 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
             ))
         }
     };
-    if end > file_size {
+    if header_end > file_size {
         return Ok(fatal(
             file_size,
             header_size,
@@ -123,36 +185,48 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
             "declared header extends beyond end of file",
         ));
     }
-    let n = usize::try_from(header_size)
+    let header_len = usize::try_from(header_size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header cannot fit in memory"))?;
-    let mut bytes = vec![0; n];
+    let mut bytes = vec![0; header_len];
     reader.read_exact(&mut bytes)?;
-    let mut diagnostics = Vec::new();
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
+    let header: Header = match serde_json::from_slice(&bytes) {
+        Ok(header) => header,
+        Err(error) => {
+            let error_message = error.to_string();
+            let category = if error_message.contains("duplicate name") {
+                "duplicate_name"
+            } else {
+                "invalid_json"
+            };
             return Ok(fatal_with(
                 file_size,
                 header_size,
-                "invalid_json",
-                format!("header JSON is invalid: {e}"),
-                diagnostics,
-            ))
+                category,
+                format!("header JSON is invalid: {error_message}"),
+                Vec::new(),
+            ));
         }
     };
-    let object = match value.as_object() {
-        Some(v) => v,
-        None => {
-            return Ok(fatal(
-                file_size,
-                header_size,
-                "invalid_header",
-                "header root must be an object",
-            ))
-        }
+    let value = serde_json::Value::Object(header.0);
+    if nesting_depth(&value) > limits.max_nesting {
+        return Ok(fatal(
+            file_size,
+            header_size,
+            "nesting_limit",
+            "header nesting exceeds configured limit",
+        ));
+    }
+    let Some(object) = value.as_object() else {
+        return Ok(fatal(
+            file_size,
+            header_size,
+            "invalid_header",
+            "header root must be an object",
+        ));
     };
+    let mut diagnostics = Vec::new();
     if let Some(metadata) = object.get("__metadata__") {
-        let size = serde_json::to_vec(metadata).map_or(usize::MAX, |b| b.len());
+        let metadata_bytes = serde_json::to_vec(metadata).map_or(usize::MAX, |value| value.len());
         if !metadata.is_object() {
             diag(
                 "invalid_metadata",
@@ -161,7 +235,7 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
                 &mut diagnostics,
             );
         }
-        if size > limits.max_metadata_bytes {
+        if metadata_bytes > limits.max_metadata_bytes {
             return Ok(fatal_with(
                 file_size,
                 header_size,
@@ -171,14 +245,15 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
             ));
         }
     }
+
     let mut tensors = BTreeMap::new();
-    let mut tensor_entries = 0usize;
-    for (name, item) in object {
-        if name == "__metadata__" {
-            continue;
-        }
-        tensor_entries += 1;
-        if tensor_entries > limits.max_tensors {
+    let mut tensor_count = 0usize;
+    for (name, item) in object
+        .iter()
+        .filter(|(name, _)| name.as_str() != "__metadata__")
+    {
+        tensor_count += 1;
+        if tensor_count > limits.max_tensors {
             return Ok(fatal_with(
                 file_size,
                 header_size,
@@ -187,108 +262,141 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
                 diagnostics,
             ));
         }
-        let parsed: Tensor = match serde_json::from_value(item.clone()) {
-            Ok(t) => t,
-            Err(e) => {
-                diag(
-                    "invalid_tensor",
-                    format!("invalid tensor descriptor: {e}"),
-                    Some(name.clone()),
-                    &mut diagnostics,
-                );
-                continue;
+        match serde_json::from_value::<Tensor>(item.clone()) {
+            Ok(tensor) => {
+                tensors.insert(name.clone(), tensor);
             }
-        };
-        tensors.insert(name.clone(), parsed);
+            Err(error) => diag(
+                "invalid_tensor",
+                format!("invalid tensor descriptor: {error}"),
+                Some(name.clone()),
+                &mut diagnostics,
+            ),
+        }
     }
-    let payload_size = file_size - end;
-    let mut spans = Vec::new();
-    for (name, tensor) in &tensors {
+
+    let payload_size = file_size - header_end;
+    let mut layouts = Vec::new();
+    for (name, tensor) in tensors {
+        let mut tensor_diagnostics = Vec::new();
         let [start, stop] = tensor.data_offsets;
+        let span_bytes = stop.saturating_sub(start);
         if start > stop {
-            diag(
+            add_tensor_diag(
                 "invalid_offsets",
                 "offset start exceeds offset end",
-                Some(name.clone()),
+                &name,
                 &mut diagnostics,
+                &mut tensor_diagnostics,
             );
-            continue;
         }
         if stop > payload_size {
-            diag(
+            add_tensor_diag(
                 "out_of_bounds",
                 format!("offset end {stop} exceeds payload size {payload_size}"),
-                Some(name.clone()),
+                &name,
                 &mut diagnostics,
+                &mut tensor_diagnostics,
             );
-            continue;
         }
-        let elements = tensor
+        if tensor.shape.len() > limits.max_rank {
+            add_tensor_diag(
+                "rank_limit",
+                format!("rank {} exceeds configured limit", tensor.shape.len()),
+                &name,
+                &mut diagnostics,
+                &mut tensor_diagnostics,
+            );
+        }
+        let element_count = tensor
             .shape
             .iter()
-            .try_fold(1u64, |acc, &d| acc.checked_mul(d));
-        let expected = match (elements, dtype_size(&tensor.dtype)) {
+            .try_fold(1u64, |acc, &dim| acc.checked_mul(dim));
+        let expected_bytes = match (element_count, dtype_size(&tensor.dtype)) {
             (_, None) => {
-                diag(
+                add_tensor_diag(
                     "unknown_dtype",
                     format!("unsupported dtype {}", tensor.dtype),
-                    Some(name.clone()),
+                    &name,
                     &mut diagnostics,
+                    &mut tensor_diagnostics,
                 );
                 None
             }
             (None, _) => {
-                diag(
+                add_tensor_diag(
                     "shape_overflow",
                     "shape element count overflows u64",
-                    Some(name.clone()),
+                    &name,
                     &mut diagnostics,
+                    &mut tensor_diagnostics,
                 );
                 None
             }
-            (Some(count), Some(size)) => count.checked_mul(size),
+            (Some(count), Some(size)) => match count.checked_mul(size) {
+                Some(bytes) => Some(bytes),
+                None => {
+                    add_tensor_diag(
+                        "shape_overflow",
+                        "tensor byte size overflows u64",
+                        &name,
+                        &mut diagnostics,
+                        &mut tensor_diagnostics,
+                    );
+                    None
+                }
+            },
         };
-        if tensor.shape.len() > limits.max_rank {
-            diag(
-                "rank_limit",
-                format!("rank {} exceeds configured limit", tensor.shape.len()),
-                Some(name.clone()),
-                &mut diagnostics,
-            );
-        }
-        if let Some(expected) = expected {
-            if stop - start != expected {
-                diag(
+        if let Some(expected) = expected_bytes {
+            if start <= stop && span_bytes != expected {
+                add_tensor_diag(
                     "length_mismatch",
-                    format!(
-                        "span length {} differs from shape/dtype size {expected}",
-                        stop - start
-                    ),
-                    Some(name.clone()),
+                    format!("span length {span_bytes} differs from shape/dtype size {expected}"),
+                    &name,
                     &mut diagnostics,
+                    &mut tensor_diagnostics,
                 );
             }
         }
         if start % 8 != 0 {
-            diag(
+            add_tensor_diag(
                 "alignment",
                 "tensor start offset is not 8-byte aligned",
-                Some(name.clone()),
+                &name,
                 &mut diagnostics,
+                &mut tensor_diagnostics,
             );
         }
-        spans.push((start, stop, name.clone()));
+        layouts.push(TensorLayout {
+            name,
+            dtype: tensor.dtype,
+            shape: tensor.shape,
+            offset_start: start,
+            offset_end: stop,
+            expected_bytes,
+            span_bytes,
+            diagnostics: tensor_diagnostics,
+        });
     }
-    spans.sort_by_key(|s| (s.0, s.1));
-    let mut cursor = 0;
+
+    let mut spans: Vec<_> = layouts
+        .iter()
+        .filter(|item| item.offset_start <= item.offset_end && item.offset_end <= payload_size)
+        .map(|item| (item.offset_start, item.offset_end, item.name.clone()))
+        .collect();
+    spans.sort_by_key(|span| (span.0, span.1));
+    let mut cursor = 0u64;
+    let mut accounted_bytes = 0u64;
     for (start, stop, name) in spans {
+        if start == stop {
+            continue;
+        }
         if start < cursor {
-            diag(
-                "overlap",
-                "tensor span overlaps a preceding tensor",
-                Some(name),
-                &mut diagnostics,
-            );
+            let message = "tensor span overlaps a preceding tensor";
+            diag("overlap", message, Some(name.clone()), &mut diagnostics);
+            if let Some(layout) = layouts.iter_mut().find(|layout| layout.name == name) {
+                layout.diagnostics.push("overlap".into());
+            }
         } else if start > cursor {
             diag(
                 "gap",
@@ -297,6 +405,8 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
                 &mut diagnostics,
             );
         }
+        let newly_accounted = stop.saturating_sub(cursor.max(start));
+        accounted_bytes = accounted_bytes.saturating_add(newly_accounted);
         cursor = cursor.max(stop);
     }
     if cursor < payload_size {
@@ -313,17 +423,34 @@ pub fn audit_reader<R: Read + io::Seek>(reader: &mut R, limits: &Limits) -> io::
         status,
         file_size,
         header_size,
-        tensor_count: tensors.len(),
+        payload_size,
+        tensor_count: layouts.len(),
+        accounted_bytes,
+        unclaimed_bytes: payload_size.saturating_sub(accounted_bytes),
+        tensors: layouts,
         diagnostics,
     })
+}
+
+fn add_tensor_diag(
+    category: &str,
+    message: impl Into<String>,
+    name: &str,
+    all: &mut Vec<Diagnostic>,
+    own: &mut Vec<String>,
+) {
+    diag(category, message, Some(name.to_owned()), all);
+    own.push(category.to_owned());
 }
 
 pub fn audit_path(path: &Path, limits: &Limits) -> io::Result<Report> {
     audit_reader(&mut File::open(path)?, limits)
 }
-fn classify(d: &[Diagnostic]) -> String {
+
+fn classify(diagnostics: &[Diagnostic]) -> String {
     const MALFORMED: &[&str] = &[
         "invalid_json",
+        "duplicate_name",
         "invalid_header",
         "invalid_metadata",
         "invalid_tensor",
@@ -337,39 +464,46 @@ fn classify(d: &[Diagnostic]) -> String {
         "metadata_limit",
         "tensor_limit",
         "rank_limit",
+        "nesting_limit",
         "truncated_prefix",
         "truncated_header",
         "header_overflow",
     ];
-    if d.iter()
+    if diagnostics
+        .iter()
         .any(|item| MALFORMED.contains(&item.category.as_str()))
     {
-        "malformed"
-    } else if d.is_empty() {
-        "valid"
+        "malformed".into()
+    } else if diagnostics.is_empty() {
+        "valid".into()
     } else {
-        "suspicious"
+        "suspicious".into()
     }
-    .into()
 }
+
 fn fatal(size: u64, header: u64, category: &str, message: &str) -> Report {
     fatal_with(size, header, category, message.into(), Vec::new())
 }
+
 fn fatal_with(
     size: u64,
     header: u64,
     category: &str,
     message: String,
-    mut d: Vec<Diagnostic>,
+    mut diagnostics: Vec<Diagnostic>,
 ) -> Report {
-    diag(category, message, None, &mut d);
+    diag(category, message, None, &mut diagnostics);
     Report {
         schema_version: 1,
         status: "malformed".into(),
         file_size: size,
         header_size: header,
+        payload_size: size.saturating_sub(8u64.saturating_add(header)),
         tensor_count: 0,
-        diagnostics: d,
+        accounted_bytes: 0,
+        unclaimed_bytes: 0,
+        tensors: Vec::new(),
+        diagnostics,
     }
 }
 
@@ -377,23 +511,26 @@ fn fatal_with(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
     fn fixture(header: &str, payload: &[u8]) -> Cursor<Vec<u8>> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        b.extend_from_slice(header.as_bytes());
-        b.extend_from_slice(payload);
-        Cursor::new(b)
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(payload);
+        Cursor::new(bytes)
     }
+
     #[test]
-    fn accepts_valid_and_finds_overlap_and_truncation() {
+    fn audits_valid_layout_and_reports_overflow_overlap_and_truncation() {
         let mut valid = fixture(
-            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+            r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
             &[0; 8],
         );
-        assert_eq!(
-            audit_reader(&mut valid, &Limits::default()).unwrap().status,
-            "valid"
-        );
+        let report = audit_reader(&mut valid, &Limits::default()).unwrap();
+        assert_eq!(report.status, "valid");
+        assert_eq!(report.accounted_bytes, 8);
+        assert_eq!(report.tensors[0].expected_bytes, Some(8));
+
         let mut overlap = fixture(
             r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
             &[0; 8],
@@ -402,8 +539,31 @@ mod tests {
             .unwrap()
             .diagnostics
             .iter()
-            .any(|d| d.category == "overlap"));
-        let mut short = Cursor::new(vec![9, 0, 0, 0, 0, 0, 0, 0, b'{']);
+            .any(|item| item.category == "overlap"));
+
+        let mut overflow = fixture(
+            r#"{"w":{"dtype":"F64","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#,
+            &[0; 8],
+        );
+        assert!(audit_reader(&mut overflow, &Limits::default())
+            .unwrap()
+            .diagnostics
+            .iter()
+            .any(|item| item.category == "shape_overflow"));
+
+        let mut duplicate = fixture(
+            r#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"w":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+            &[0; 2],
+        );
+        assert_eq!(
+            audit_reader(&mut duplicate, &Limits::default())
+                .unwrap()
+                .diagnostics[0]
+                .category,
+            "duplicate_name"
+        );
+
+        let mut short = Cursor::new(vec![64, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']);
         assert_eq!(
             audit_reader(&mut short, &Limits::default())
                 .unwrap()
@@ -411,5 +571,51 @@ mod tests {
                 .category,
             "truncated_header"
         );
+    }
+
+    #[test]
+    fn enforces_byte_nesting_tensor_and_truncation_limits() {
+        let mut oversized = fixture("{}", &[]);
+        let limits = Limits {
+            max_header_bytes: 1,
+            ..Limits::default()
+        };
+        assert_eq!(
+            audit_reader(&mut oversized, &limits).unwrap().diagnostics[0].category,
+            "header_limit"
+        );
+
+        let mut nested = fixture(r#"{"__metadata__":{"x":{"y":1}}}"#, &[]);
+        let limits = Limits {
+            max_nesting: 2,
+            ..Limits::default()
+        };
+        assert_eq!(
+            audit_reader(&mut nested, &limits).unwrap().diagnostics[0].category,
+            "nesting_limit"
+        );
+
+        let mut limited = fixture(
+            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+            &[0; 2],
+        );
+        let limits = Limits {
+            max_tensors: 1,
+            ..Limits::default()
+        };
+        assert_eq!(
+            audit_reader(&mut limited, &limits).unwrap().diagnostics[0].category,
+            "tensor_limit"
+        );
+
+        let mut truncated_payload = fixture(
+            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+            &[0; 4],
+        );
+        assert!(audit_reader(&mut truncated_payload, &Limits::default())
+            .unwrap()
+            .diagnostics
+            .iter()
+            .any(|item| item.category == "out_of_bounds"));
     }
 }
