@@ -388,4 +388,54 @@ mod tests {
             "nesting_limit"
         );
     }
+
+    #[test]
+    fn rejects_bad_groups_tags_and_field_budgets() {
+        assert_eq!(
+            inspect(&[11, 20], Limits::default()).unwrap_err().kind,
+            "unexpected_end_group"
+        );
+        assert_eq!(
+            inspect(&[11], Limits::default()).unwrap_err().kind,
+            "unterminated_group"
+        );
+        assert_eq!(
+            inspect(&[0], Limits::default()).unwrap_err().kind,
+            "invalid_field_number"
+        );
+        assert_eq!(
+            inspect(
+                &[8, 1, 16, 2],
+                Limits {
+                    max_fields: 1,
+                    ..Limits::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            "field_limit"
+        );
+    }
+
+    #[test]
+    fn recursive_payloads_share_field_budget_and_reject_malformed_contents() {
+        let recursive = Limits {
+            recursive: true,
+            max_fields: 1,
+            ..Limits::default()
+        };
+        assert_eq!(
+            inspect(&[10, 2, 8, 1], recursive).unwrap_err().kind,
+            "field_limit"
+        );
+
+        let malformed = Limits {
+            recursive: true,
+            ..Limits::default()
+        };
+        assert_eq!(
+            inspect(&[10, 1, 0], malformed).unwrap_err().kind,
+            "invalid_field_number"
+        );
+    }
 }
