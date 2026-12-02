@@ -1,0 +1,12 @@
+{
+  "relations": [
+    {"name":"orders","rows":1000000,"columns":{"customer_id":{"ndv":100000}},"filters":[{"column":"customer_id","selectivity":0.001}]},
+    {"name":"customers","rows":50000,"columns":{"id":{"ndv":50000}}},
+    {"name":"regions","rows":20,"columns":{"id":{"ndv":20}}}
+  ],
+  "joins": [
+    {"left":"orders","left_key":"customer_id","right":"customers","right_key":"id","selectivity":0.00002},
+    {"left":"customers","left_key":"id","right":"regions","right_key":"id","selectivity":0.0005}
+  ],
+  "projection":["orders.customer_id","regions.id"]
+}

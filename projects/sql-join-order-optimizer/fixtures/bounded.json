@@ -1,0 +1,16 @@
+{
+  "relations":[
+    {"name":"a","rows":1000,"columns":{"id":{"ndv":1000}}},
+    {"name":"b","rows":500,"columns":{"id":{"ndv":500}}},
+    {"name":"c","rows":250,"columns":{"id":{"ndv":250}}},
+    {"name":"d","rows":100,"columns":{"id":{"ndv":100}}},
+    {"name":"e","rows":50,"columns":{"id":{"ndv":50}}}
+  ],
+  "joins":[
+    {"left":"a","left_key":"id","right":"b","right_key":"id","selectivity":0.01},
+    {"left":"b","left_key":"id","right":"c","right_key":"id","selectivity":0.01},
+    {"left":"c","left_key":"id","right":"d","right_key":"id","selectivity":0.01},
+    {"left":"d","left_key":"id","right":"e","right_key":"id","selectivity":0.01}
+  ],
+  "search":{"dp_relation_limit":3,"beam_width":2,"max_expansions":3,"top_plans":3}
+}

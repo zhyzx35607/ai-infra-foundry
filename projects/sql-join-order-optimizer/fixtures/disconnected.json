@@ -1,0 +1,13 @@
+{
+  "relations":[
+    {"name":"a","rows":1000,"columns":{"id":{"ndv":1000}}},
+    {"name":"b","rows":100,"columns":{"id":{"ndv":100}}},
+    {"name":"c","rows":25,"columns":{"id":{"ndv":25}}},
+    {"name":"d","rows":10,"columns":{"id":{"ndv":10}}}
+  ],
+  "joins":[
+    {"left":"a","left_key":"id","right":"b","right_key":"id","selectivity":0.001},
+    {"left":"c","left_key":"id","right":"d","right_key":"id","selectivity":0.04}
+  ],
+  "search":{"dp_relation_limit":4,"beam_width":8,"max_expansions":1000,"top_plans":4}
+}

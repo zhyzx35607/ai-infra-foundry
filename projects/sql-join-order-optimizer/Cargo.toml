@@ -1,0 +1,14 @@
+[package]
+name = "sql-join-order-optimizer"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic cost-based SQL join order search"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "sql-join-order-optimizer"
+path = "src/main.rs"
