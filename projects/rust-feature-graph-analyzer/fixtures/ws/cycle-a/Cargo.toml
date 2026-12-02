@@ -1,0 +1,6 @@
+[package]
+name = "cycle-a"
+version = "0.1.0"
+
+[dependencies]
+cycle-b = { path = "../cycle-b" }

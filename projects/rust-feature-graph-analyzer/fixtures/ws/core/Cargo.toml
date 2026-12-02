@@ -1,0 +1,13 @@
+[package]
+name = "core-lib"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["std"]
+std = []
+fast = ["std", "dep:adapter"]
+adapter = ["dep:adapter"]
+
+[dependencies]
+adapter = { path = "../adapter", optional = true }
