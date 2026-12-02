@@ -107,12 +107,15 @@ impl Inspector {
                     if pending.received == pending.length as u64 { self.complete_pending(); }
                     continue;
                 }
-                if self.header.is_empty() && self.offset == 0 && self.startup_header && self.direction == "frontend" { self.header_target = 4; }
+                if self.header.is_empty() && self.startup_header && !self.startup_seen && self.direction == "frontend" { self.header_target = 1; }
                 else if self.header.is_empty() { self.header_target = 5; }
                 let take = (self.header_target - self.header.len()).min(input.len());
                 self.header.extend_from_slice(&input[..take]);
                 self.offset += take as u64;
                 input = &input[take..];
+                if self.startup_header && !self.startup_seen && self.direction == "frontend" && self.header.len() == 1 {
+                    self.header_target = if self.header[0] == 0 { 4 } else { 5 };
+                }
                 if self.header.len() == self.header_target { self.parse_header(self.header_target); }
             }
             bytes = &bytes[count..];
@@ -125,6 +128,14 @@ impl Inspector {
         let offset = self.offset - header_size as u64;
         if !self.startup_seen && self.startup_header && self.direction == "frontend" && header_size == 4 {
             let length = u32::from_be_bytes(self.header[..4].try_into().expect("startup length"));
+            if self.header[0] != 0 {
+                let tag = self.header[0];
+                self.header.clear();
+                self.header.push(tag);
+                self.header_target = 5;
+                self.startup_header = false;
+                return;
+            }
             self.header.clear();
             if length < 8 { self.invalid_length(offset, "startup packet length must be at least 8", length); return; }
             if length > self.limits.max_frame_bytes { self.oversize(offset, length); return; }
@@ -146,15 +157,6 @@ impl Inspector {
         if length == 4 { self.complete_pending(); }
     }
 
-    fn parse_typed_fallback(&mut self, offset: u64, first_word: u32) {
-        let tag = (first_word >> 24) as u8;
-        let length = first_word & 0x00ff_ffff;
-        self.startup_header = false;
-        if length < 4 { self.invalid_length(offset, "typed message length must include its four-byte length field", length); return; }
-        if length > self.limits.max_frame_bytes { self.oversize(offset, length); return; }
-        self.pending = Some(Pending { offset, direction: self.direction.clone(), kind: message_kind(tag).into(), length: length - 3, received: 0, retained: 0, prefix: Vec::new() });
-    }
-
     fn invalid_length(&mut self, offset: u64, text: &str, length: u32) { self.diagnostic("invalid_length", offset, format!("{text}: {length}")); self.stopped = true; }
     fn oversize(&mut self, offset: u64, length: u32) { self.diagnostic("frame_limit_exceeded", offset, format!("declared length {length} exceeds limit {}", self.limits.max_frame_bytes)); self.stopped = true; }
     fn diagnostic(&mut self, class: &str, offset: u64, message: impl Into<String>) { self.report.diagnostics.push(Diagnostic { classification: class.into(), offset, message: message.into() }); }
@@ -167,6 +169,7 @@ impl Inspector {
         if pending.kind == "startup" {
             self.startup_header = false;
             self.startup_seen = true;
+            self.header_target = 5;
             match startup_code { Some(STARTUP_PROTOCOL) | None => self.state = State::Authentication, Some(SSL_REQUEST | GSSENC_REQUEST | CANCEL_REQUEST) => self.state = State::Startup, Some(code) => { self.diagnostic("unsupported_startup_code", pending.offset, format!("startup code {code} is not recognized")); self.state = State::Authentication; } }
         } else { self.transition(&pending.kind, &pending.prefix, pending.offset, &pending.direction); }
         self.report.final_state = state_name(self.state).into();
