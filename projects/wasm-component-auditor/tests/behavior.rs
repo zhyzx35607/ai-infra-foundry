@@ -1,5 +1,7 @@
 use std::{fs, process::Command};
-use wasm_component_auditor::{audit_bytes, AuditError, Limits, Policy};
+use wasm_component_auditor::{
+    audit_bytes, check_compatibility, AuditError, Interface, Inventory, Limits, Policy,
+};
 
 fn empty_component() -> Vec<u8> {
     vec![0, 97, 115, 109, 13, 0, 1, 0]
@@ -12,9 +14,10 @@ fn function_component() -> Vec<u8> {
         7, 12, 1, 0x40, 1, 5, b'v', b'a', b'l', b'u', b'e', 0x79, 0, 0x79,
     ]);
     // One import whose type index is zero.
-    bytes.extend([10, 16, 1, 0, 11]);
-    bytes.extend(b"api:foo/bar");
-    bytes.extend([1, 0]);
+    bytes.extend([10, 16, 1]);
+    bytes.extend([
+        0, 11, b'a', b'p', b'i', b':', b'f', b'o', b'o', b'/', b'b', b'a', b'r', 1, 0,
+    ]);
     bytes
 }
 
@@ -160,4 +163,38 @@ fn cli_distinguishes_capability_link_and_input_findings() {
         "input_limit"
     );
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn compatibility_links_named_import_to_export_and_reports_missing_link() {
+    let interface = |direction: &str| Interface {
+        name: "api:foo/bar".into(),
+        kind: "func".into(),
+        direction: direction.into(),
+        detail: String::new(),
+    };
+    let inventory = |imports, exports| Inventory {
+        schema_version: 1,
+        format: "webassembly_component".into(),
+        bytes: 0,
+        imports,
+        exports,
+        functions: vec![],
+        resources: vec![],
+        interface_shapes: vec![],
+        diagnostics: vec![],
+        policy_violations: vec![],
+        unresolved_links: vec![],
+    };
+    let consumer = inventory(vec![interface("import")], vec![]);
+    let provider = inventory(vec![], vec![interface("export")]);
+    let report = check_compatibility(&[
+        ("consumer".into(), consumer.clone()),
+        ("provider".into(), provider),
+    ]);
+    assert_eq!(report.links.len(), 1);
+    assert_eq!(report.links[0].provider, "provider");
+    assert!(report.unresolved_links.is_empty());
+    let report = check_compatibility(&[("consumer".into(), consumer)]);
+    assert_eq!(report.unresolved_links[0].import, "api:foo/bar");
 }

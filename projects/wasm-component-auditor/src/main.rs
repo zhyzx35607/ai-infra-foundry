@@ -1,11 +1,17 @@
 use clap::Parser as ClapParser;
 use std::{fs, path::PathBuf, process::ExitCode};
-use wasm_component_auditor::{audit_path, AuditError, Limits, Policy};
+use wasm_component_auditor::{audit_path, check_compatibility, AuditError, Limits, Policy};
 
 #[derive(ClapParser)]
 #[command(about = "Inventory and policy-check a WebAssembly component")]
 struct Args {
+    /// In compatibility mode, paths are audited together and imports are linked across them.
+    #[arg(long, conflicts_with = "policy")]
+    compatibility: bool,
     input: PathBuf,
+    /// Additional component paths for --compatibility mode.
+    #[arg(long = "component", requires = "compatibility")]
+    components: Vec<PathBuf>,
     #[arg(long)]
     policy: Option<PathBuf>,
     #[arg(long, default_value_t = 16 * 1024 * 1024)]
@@ -19,6 +25,36 @@ struct Args {
 }
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.compatibility {
+        let limits = Limits {
+            input_bytes: args.max_bytes,
+            nesting_depth: args.max_depth,
+            decoded_name_bytes: args.max_name_bytes,
+            interfaces: args.max_interfaces,
+        };
+        let mut components = Vec::new();
+        for path in std::iter::once(args.input).chain(args.components) {
+            match audit_path(&path, &limits, &Policy::default()) {
+                Ok(inventory) => components.push((path.display().to_string(), inventory)),
+                Err(error) => {
+                    let out = serde_json::json!({"error":{"code": error_code(&error), "message": error.to_string()}});
+                    println!("{}", out);
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        let report = check_compatibility(&components);
+        let exit = if report.unresolved_links.is_empty() {
+            0
+        } else {
+            4
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("serializing report cannot fail")
+        );
+        return ExitCode::from(exit);
+    }
     let policy = match args.policy {
         Some(path) => match fs::read(path)
             .and_then(|b| serde_json::from_slice::<Policy>(&b).map_err(std::io::Error::other))

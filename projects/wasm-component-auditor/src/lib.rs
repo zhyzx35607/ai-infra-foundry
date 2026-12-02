@@ -86,6 +86,28 @@ pub struct Inventory {
     /// Required imports that are not provided by this component's exports.
     pub unresolved_links: Vec<String>,
 }
+/// A link between one component's import and another component's export.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComponentLink {
+    pub importer: String,
+    pub import: String,
+    pub provider: String,
+    pub export: String,
+    pub kind: String,
+}
+/// Result of resolving imports across a named set of component inventories.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompatibilityReport {
+    pub schema_version: u32,
+    pub links: Vec<ComponentLink>,
+    pub unresolved_links: Vec<UnresolvedComponentLink>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnresolvedComponentLink {
+    pub importer: String,
+    pub import: String,
+    pub kind: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FunctionSignature {
     pub name: String,
@@ -120,6 +142,56 @@ pub enum AuditError {
     NotComponent,
     #[error("input I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Resolve component imports using same-name exports of the same external kind.
+/// Self-links are included: a component may provide an interface it also imports.
+pub fn check_compatibility(components: &[(String, Inventory)]) -> CompatibilityReport {
+    let mut links = Vec::new();
+    let mut unresolved_links = Vec::new();
+    for (importer, inventory) in components {
+        for import in &inventory.imports {
+            if let Some((provider, export)) = components
+                .iter()
+                .flat_map(|(provider, inventory)| {
+                    inventory
+                        .exports
+                        .iter()
+                        .map(move |export| (provider, export))
+                })
+                .find(|(_, export)| export.name == import.name && export.kind == import.kind)
+            {
+                links.push(ComponentLink {
+                    importer: importer.clone(),
+                    import: import.name.clone(),
+                    provider: provider.clone(),
+                    export: export.name.clone(),
+                    kind: import.kind.clone(),
+                });
+            } else {
+                unresolved_links.push(UnresolvedComponentLink {
+                    importer: importer.clone(),
+                    import: import.name.clone(),
+                    kind: import.kind.clone(),
+                });
+            }
+        }
+    }
+    links.sort_by(|a, b| {
+        (&a.importer, &a.import, &a.provider, &a.kind).cmp(&(
+            &b.importer,
+            &b.import,
+            &b.provider,
+            &b.kind,
+        ))
+    });
+    unresolved_links
+        .sort_by(|a, b| (&a.importer, &a.import, &a.kind).cmp(&(&b.importer, &b.import, &b.kind)));
+    CompatibilityReport {
+        schema_version: 1,
+        links,
+        unresolved_links,
+    }
 }
 
 /// Read at most `input_bytes + 1` bytes, preventing unbounded allocation on hostile files.
