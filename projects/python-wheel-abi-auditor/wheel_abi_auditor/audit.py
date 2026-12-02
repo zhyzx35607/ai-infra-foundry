@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .archive import ArchiveLimits, ArchiveSafetyError, inspect_archive
+from .archive import ArchiveLimits, ArchiveMember, ArchiveSafetyError, inspect_archive
 from .binary import BinaryFormatError, inspect_binary
 
 
@@ -84,6 +84,7 @@ def audit_wheel(
         "compatible": False,
     }
     findings: list[dict[str, Any]] = result["findings"]
+    members: list[ArchiveMember] = []
     try:
         tags = _filename_tags(path.name)
         result["tags"] = [{"python": p, "abi": a, "platform": t} for p, a, t in tags]
@@ -238,8 +239,10 @@ def audit_wheel(
     findings.sort(key=lambda item: (item["rule"], json.dumps(item["evidence"], sort_keys=True)))
     # Same import stem can cause native modules to shadow one another on install.
     native_by_stem: dict[str, list[str]] = {}
-    for binary in result["native_binaries"]:
-        path_name = binary["path"]
+    for member in members:
+        path_name = member.name
+        if not _looks_native(path_name):
+            continue
         basename = path_name.rsplit("/", 1)[-1]
         # CPython extension suffixes contain platform fields separated by hyphens.
         stem = re.sub(r"\.cpython-[0-9]+.*(?=\.so$)", "", basename, flags=re.IGNORECASE)
