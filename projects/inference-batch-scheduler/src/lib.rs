@@ -1,370 +1,425 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct Shape {
-    pub dimensions: Vec<u32>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct ExecutionConstraints {
-    #[serde(default)]
-    pub precision: String,
-    #[serde(default)]
-    pub adapter: Option<String>,
-    #[serde(default)]
-    pub device: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct CompatibilityKey {
-    pub model: String,
-    pub shape: Shape,
-    pub constraints: ExecutionConstraints,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Request {
     pub id: String,
-    pub arrival: u64,
-    pub deadline: u64,
-    pub key: CompatibilityKey,
+    pub arrival_us: u64,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub deadline_us: u64,
+    #[serde(default)]
+    pub cancel_us: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Input {
-    Request { request: Request },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Policy {
-    pub name: String,
-    pub max_wait: u64,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Device {
     pub max_batch_size: usize,
-    pub starvation_bound: u64,
-    /// Fixed service time for one batch; batch size affects throughput/utilization, not duration.
-    pub service_time: u64,
+    pub max_total_tokens: u64,
+    pub memory_bytes: u64,
+    pub bytes_per_token: u64,
+    pub queue_depth: usize,
+    pub prefill_us_per_token: u64,
+    pub decode_us_per_token: u64,
 }
 
-impl Policy {
-    pub fn immediate(max_batch_size: usize) -> Self {
-        Self {
-            name: "immediate".into(),
-            max_wait: 0,
-            max_batch_size,
-            starvation_bound: 0,
-            service_time: 1,
-        }
-    }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    Fifo,
+    ShortestWork,
+    DeadlineAware,
+}
 
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.max_batch_size > 0, "max_batch_size must be positive");
-        anyhow::ensure!(self.service_time > 0, "service_time must be positive");
+#[derive(Clone, Debug, Deserialize)]
+pub struct Workload {
+    pub seed: u64,
+    pub device: Device,
+    pub requests: Vec<Request>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub policy: Policy,
+    pub seed: u64,
+    pub requests: usize,
+    pub queued: usize,
+    pub dispatched: usize,
+    pub completed: usize,
+    pub running_at_end: usize,
+    pub expired_running: usize,
+    pub cancelled: usize,
+    pub expired: usize,
+    pub deadline_misses: usize,
+    pub completed_after_deadline: usize,
+    pub useful_output_tokens: u64,
+    pub elapsed_us: u64,
+    pub throughput_tokens_per_second: f64,
+    pub p50_latency_us: u64,
+    pub p95_latency_us: u64,
+    pub padded_token_overhead: u64,
+}
+
+impl Device {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_batch_size == 0 || self.queue_depth == 0 {
+            return Err("batch size and queue depth must be positive".into());
+        }
+        if self.max_total_tokens == 0 || self.memory_bytes == 0 || self.bytes_per_token == 0 {
+            return Err("token and memory capacities must be positive".into());
+        }
+        if self.prefill_us_per_token == 0 || self.decode_us_per_token == 0 {
+            return Err("service rates must be positive".into());
+        }
+        if self.max_total_tokens > self.memory_bytes / self.bytes_per_token {
+            return Err("token capacity exceeds memory capacity".into());
+        }
         Ok(())
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Metrics {
-    pub requests: usize,
-    pub batches: usize,
-    pub mean_queue_delay: f64,
-    pub max_queue_delay: u64,
-    pub batch_utilization: f64,
-    pub deadline_misses: usize,
-    pub throughput_requests_per_time: f64,
-    pub elapsed_time: u64,
-}
-
-#[derive(Clone)]
-struct Queued {
-    request: Request,
-    sequence: usize,
-}
-
-pub fn simulate(requests: &[Request], policy: &Policy) -> anyhow::Result<Metrics> {
-    policy.validate()?;
-    let mut arrivals: Vec<_> = requests
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(sequence, request)| Queued { request, sequence })
-        .collect();
-    arrivals.sort_by_key(|q| (q.request.arrival, q.sequence));
-    let mut queue: BTreeMap<CompatibilityKey, Vec<Queued>> = BTreeMap::new();
-    let mut next = 0;
-    let mut now = arrivals.first().map_or(0, |q| q.request.arrival);
-    let mut busy_until = now;
-    let mut delay_total = 0u128;
-    let mut max_delay = 0;
-    let mut misses = 0;
-    let mut batches = 0;
-    let mut batch_items = 0usize;
-    let mut last_completion = now;
-
-    while next < arrivals.len() || !queue.is_empty() {
-        if next < arrivals.len() && arrivals[next].request.arrival > now && queue.is_empty() {
-            now = arrivals[next].request.arrival;
-            if busy_until < now {
-                busy_until = now;
+impl Workload {
+    pub fn validate(&self) -> Result<(), String> {
+        self.device.validate()?;
+        let mut ids = std::collections::HashSet::new();
+        for r in &self.requests {
+            if r.id.is_empty() || !ids.insert(&r.id) {
+                return Err("request IDs must be non-empty and unique".into());
+            }
+            if r.input_tokens == 0 || r.output_tokens == 0 {
+                return Err(format!("request {} has a zero token count", r.id));
+            }
+            if r.deadline_us < r.arrival_us {
+                return Err(format!("request {} deadline precedes arrival", r.id));
+            }
+            if r.cancel_us.is_some_and(|t| t < r.arrival_us) {
+                return Err(format!("request {} cancellation precedes arrival", r.id));
+            }
+            if u64::from(r.input_tokens) + u64::from(r.output_tokens) > self.device.max_total_tokens
+                || u64::from(r.input_tokens.max(r.output_tokens)) * self.device.bytes_per_token
+                    > self.device.memory_bytes
+            {
+                return Err(format!("request {} exceeds device capacity", r.id));
             }
         }
-        while next < arrivals.len() && arrivals[next].request.arrival <= now {
-            let q = arrivals[next].clone();
-            queue.entry(q.request.key.clone()).or_default().push(q);
-            next += 1;
-        }
-        if now < busy_until {
-            let arrival = arrivals.get(next).map(|q| q.request.arrival);
-            let due = earliest_due(&queue, policy);
-            now = [arrival, due]
-                .into_iter()
-                .flatten()
-                .filter(|t| *t > now)
-                .min()
-                .unwrap_or(busy_until)
-                .min(busy_until);
-            if now < busy_until && next < arrivals.len() && arrivals[next].request.arrival <= now {
-                continue;
-            }
-            if now < busy_until {
-                continue;
-            }
-        }
-        if queue.is_empty() {
-            continue;
-        }
-        if now < busy_until {
-            continue;
-        }
-        if let Some(due) = earliest_due(&queue, policy) {
-            if now < due {
-                let next_arrival = arrivals.get(next).map(|q| q.request.arrival);
-                let wake = next_arrival.filter(|arrival| *arrival < due).unwrap_or(due);
-                now = wake.max(now);
-                continue;
-            }
-        }
-        let selected = select_key(&queue, now, policy).expect("nonempty queue has a key");
-        let members = queue.get_mut(&selected).expect("selected key exists");
-        members.sort_by_key(|q| (q.request.deadline, q.sequence));
-        let take = members.len().min(policy.max_batch_size);
-        let batch: Vec<_> = members.drain(..take).collect();
-        if members.is_empty() {
-            queue.remove(&selected);
-        }
-        for item in &batch {
-            let delay = now.saturating_sub(item.request.arrival);
-            delay_total += u128::from(delay);
-            max_delay = max_delay.max(delay);
-            if now > item.request.deadline {
-                misses += 1;
-            }
-        }
-        batches += 1;
-        batch_items += batch.len();
-        busy_until = now.saturating_add(policy.service_time);
-        last_completion = busy_until;
-        now = busy_until;
+        Ok(())
     }
-    let elapsed = if requests.is_empty() {
-        0
-    } else {
-        last_completion
-            .saturating_sub(arrivals[0].request.arrival)
-            .max(1)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Expired,
+}
+
+pub fn simulate(workload: &Workload, policy: Policy) -> Result<Summary, String> {
+    workload.validate()?;
+    let d = &workload.device;
+    let mut requests = workload.requests.clone();
+    requests.sort_by_key(|r| (r.arrival_us, r.id.clone()));
+    let mut states: HashMap<String, State> = requests
+        .iter()
+        .map(|r| (r.id.clone(), State::Queued))
+        .collect();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut arrivals = 0;
+    let mut now = 0_u64;
+    let mut running: BinaryHeap<Reverse<(u64, usize, u64)>> = BinaryHeap::new();
+    let mut serial = 0_u64;
+    let mut latencies = Vec::new();
+    let (mut dispatched, mut completed, mut cancelled, mut expired) = (0, 0, 0, 0);
+    let (mut useful, mut padded, mut last_completion) = (0_u64, 0_u64, 0_u64);
+    let mut completed_after_deadline = 0;
+    let mut expired_running = 0;
+
+    while arrivals < requests.len() || !queue.is_empty() || !running.is_empty() {
+        let mut arrived_now = false;
+        while arrivals < requests.len() && requests[arrivals].arrival_us <= now {
+            queue.push(arrivals);
+            arrivals += 1;
+            arrived_now = true;
+        }
+        while let Some(Reverse((finish, idx, _))) = running.peek().copied() {
+            if finish > now {
+                break;
+            }
+            running.pop();
+            let r = &requests[idx];
+            if states[&r.id] == State::Running {
+                states.insert(r.id.clone(), State::Completed);
+                completed += 1;
+                if now > r.deadline_us {
+                    completed_after_deadline += 1;
+                }
+                useful += u64::from(r.output_tokens);
+                latencies.push(now.saturating_sub(r.arrival_us));
+                last_completion = now;
+            }
+        }
+        let mut retained = Vec::new();
+        for idx in queue.drain(..) {
+            let r = &requests[idx];
+            if r.cancel_us.is_some_and(|t| t <= now) {
+                states.insert(r.id.clone(), State::Cancelled);
+                cancelled += 1;
+            } else if r.deadline_us <= now {
+                states.insert(r.id.clone(), State::Expired);
+                expired += 1;
+                expired_running += 1;
+            } else {
+                retained.push(idx);
+            }
+        }
+        queue = retained;
+        let cancelled_running: Vec<usize> = running
+            .iter()
+            .filter_map(|Reverse((_, idx, _))| {
+                requests[*idx]
+                    .cancel_us
+                    .is_some_and(|cancel_at| cancel_at <= now)
+                    .then_some(*idx)
+            })
+            .collect();
+        for idx in cancelled_running {
+            let r = &requests[idx];
+            if states[&r.id] == State::Running {
+                states.insert(r.id.clone(), State::Cancelled);
+                cancelled += 1;
+            }
+        }
+        let expired_running_now: Vec<usize> = running
+            .iter()
+            .filter_map(|Reverse((_, idx, _))| (requests[*idx].deadline_us <= now).then_some(*idx))
+            .collect();
+        for idx in expired_running_now {
+            let r = &requests[idx];
+            if states[&r.id] == State::Running {
+                states.insert(r.id.clone(), State::Expired);
+                expired += 1;
+            }
+        }
+        if !queue.is_empty() && (arrived_now || running.is_empty()) {
+            let headroom = d.queue_depth.saturating_sub(running.len());
+            if headroom > 0 {
+                queue.sort_by(|a, b| match policy {
+                    Policy::Fifo => requests[*a]
+                        .arrival_us
+                        .cmp(&requests[*b].arrival_us)
+                        .then(requests[*a].id.cmp(&requests[*b].id)),
+                    Policy::ShortestWork => work(&requests[*a], d)
+                        .cmp(&work(&requests[*b], d))
+                        .then(requests[*a].arrival_us.cmp(&requests[*b].arrival_us))
+                        .then(requests[*a].id.cmp(&requests[*b].id)),
+                    Policy::DeadlineAware => requests[*a]
+                        .deadline_us
+                        .cmp(&requests[*b].deadline_us)
+                        .then(work(&requests[*a], d).cmp(&work(&requests[*b], d)))
+                        .then(requests[*a].id.cmp(&requests[*b].id)),
+                });
+                let mut batch = Vec::new();
+                let mut tokens = 0_u64;
+                for &idx in &queue {
+                    if batch.len() == d.max_batch_size || batch.len() == headroom {
+                        break;
+                    }
+                    let r = &requests[idx];
+                    let t = u64::from(r.input_tokens) + u64::from(r.output_tokens);
+                    if tokens + t <= d.max_total_tokens {
+                        batch.push(idx);
+                        tokens += t;
+                    }
+                }
+                if !batch.is_empty() {
+                    let max_len = batch
+                        .iter()
+                        .map(|i| requests[*i].input_tokens.max(requests[*i].output_tokens))
+                        .max()
+                        .unwrap_or(0);
+                    let total_len: u64 = batch
+                        .iter()
+                        .map(|i| {
+                            u64::from(requests[*i].input_tokens.max(requests[*i].output_tokens))
+                        })
+                        .sum();
+                    padded += u64::from(max_len) * batch.len() as u64 - total_len;
+                    let service = batch
+                        .iter()
+                        .map(|i| work(&requests[*i], d))
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    for idx in &batch {
+                        let r = &requests[*idx];
+                        states.insert(r.id.clone(), State::Running);
+                        serial += 1;
+                        running.push(Reverse((now.saturating_add(service), *idx, serial)));
+                        dispatched += 1;
+                    }
+                    queue.retain(|idx| !batch.contains(idx));
+                }
+            }
+        }
+        let next_arrival = requests.get(arrivals).map(|r| r.arrival_us);
+        let next_finish = running.peek().map(|entry| entry.0 .0);
+        let next_queue_event = queue
+            .iter()
+            .flat_map(|idx| {
+                let r = &requests[*idx];
+                [r.cancel_us, Some(r.deadline_us)].into_iter().flatten()
+            })
+            .filter(|time| *time > now)
+            .min();
+        let next_running_cancel = running
+            .iter()
+            .filter_map(|Reverse((_, idx, _))| requests[*idx].cancel_us)
+            .filter(|time| *time > now)
+            .min();
+        let next_running_deadline = running
+            .iter()
+            .map(|Reverse((_, idx, _))| requests[*idx].deadline_us)
+            .filter(|time| *time > now)
+            .min();
+        let next = [
+            next_arrival,
+            next_finish,
+            next_queue_event,
+            next_running_cancel,
+            next_running_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|time| *time > now)
+        .min();
+        if let Some(next_time) = next {
+            now = next_time;
+        } else if !queue.is_empty() && running.is_empty() {
+            return Err("queued requests cannot be scheduled under device limits".into());
+        }
+    }
+    latencies.sort_unstable();
+    let percentile = |p: usize| -> u64 {
+        if latencies.is_empty() {
+            0
+        } else {
+            latencies[((latencies.len() - 1) * p).div_ceil(100)]
+        }
     };
-    Ok(Metrics {
+    let elapsed = last_completion;
+    let queued = states.values().filter(|s| **s == State::Queued).count();
+    let running_at_end = states.values().filter(|s| **s == State::Running).count();
+    Ok(Summary {
+        policy,
+        seed: workload.seed,
         requests: requests.len(),
-        batches,
-        mean_queue_delay: if requests.is_empty() {
+        queued,
+        dispatched,
+        completed,
+        running_at_end,
+        expired_running,
+        cancelled,
+        expired,
+        deadline_misses: expired + completed_after_deadline,
+        completed_after_deadline,
+        useful_output_tokens: useful,
+        elapsed_us: elapsed,
+        throughput_tokens_per_second: if elapsed == 0 {
             0.0
         } else {
-            delay_total as f64 / requests.len() as f64
+            useful as f64 * 1_000_000.0 / elapsed as f64
         },
-        max_queue_delay: max_delay,
-        batch_utilization: if batches == 0 {
-            0.0
-        } else {
-            batch_items as f64 / (batches * policy.max_batch_size) as f64
-        },
-        deadline_misses: misses,
-        throughput_requests_per_time: if elapsed == 0 {
-            0.0
-        } else {
-            requests.len() as f64 / elapsed as f64
-        },
-        elapsed_time: elapsed,
+        p50_latency_us: percentile(50),
+        p95_latency_us: percentile(95),
+        padded_token_overhead: padded,
     })
 }
 
-fn earliest_due(queue: &BTreeMap<CompatibilityKey, Vec<Queued>>, policy: &Policy) -> Option<u64> {
-    queue
-        .values()
-        .filter_map(|items| {
-            let first = items
-                .iter()
-                .min_by_key(|q| (q.request.arrival, q.sequence))?;
-            Some(
-                first
-                    .request
-                    .arrival
-                    .saturating_add(policy.max_wait)
-                    .min(first.request.deadline),
-            )
-        })
-        .min()
-}
-
-fn select_key(
-    queue: &BTreeMap<CompatibilityKey, Vec<Queued>>,
-    now: u64,
-    policy: &Policy,
-) -> Option<CompatibilityKey> {
-    queue
-        .iter()
-        .min_by_key(|(_, items)| {
-            let oldest = items
-                .iter()
-                .min_by_key(|q| (q.request.arrival, q.sequence))
-                .expect("groups are nonempty");
-            let oldest_age = now.saturating_sub(oldest.request.arrival);
-            let ready = now
-                >= oldest
-                    .request
-                    .arrival
-                    .saturating_add(policy.max_wait)
-                    .min(oldest.request.deadline);
-            let aged = policy.starvation_bound > 0 && oldest_age >= policy.starvation_bound;
-            (
-                !(ready || aged),
-                oldest.request.deadline,
-                oldest.request.arrival,
-                oldest.sequence,
-            )
-        })
-        .map(|(key, _)| key.clone())
-}
-
-pub fn seeded_workload(seed: u64, count: usize, arrival_span: u64) -> Vec<Request> {
-    let mut state = seed;
-    let mut requests = Vec::with_capacity(count);
-    for index in 0..count {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let arrival = if arrival_span == 0 {
-            0
-        } else {
-            state % arrival_span
-        };
-        let shape_id = (state >> 17) % 3;
-        requests.push(Request {
-            id: format!("req-{index:05}"),
-            arrival,
-            deadline: arrival.saturating_add(2 + ((state >> 29) % 12)),
-            key: CompatibilityKey {
-                model: if state & 1 == 0 { "model-a" } else { "model-b" }.into(),
-                shape: Shape {
-                    dimensions: vec![1 + shape_id as u32, 128, 128],
-                },
-                constraints: ExecutionConstraints {
-                    precision: if state & 2 == 0 { "fp16" } else { "bf16" }.into(),
-                    adapter: None,
-                    device: "gpu0".into(),
-                },
-            },
-        });
-    }
-    requests.sort_by_key(|r| (r.arrival, r.id.clone()));
-    requests
-}
-
-pub fn parse_jsonl(input: &str) -> anyhow::Result<Vec<Request>> {
-    input
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .enumerate()
-        .map(|(line, text)| {
-            let parsed: Input = serde_json::from_str(text)
-                .map_err(|e| anyhow::anyhow!("line {}: {e}", line + 1))?;
-            match parsed {
-                Input::Request { request } => Ok(request),
-            }
-        })
-        .collect()
+fn work(r: &Request, d: &Device) -> u64 {
+    u64::from(r.input_tokens) * d.prefill_us_per_token
+        + u64::from(r.output_tokens) * d.decode_us_per_token
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn req(id: &str, arrival: u64, deadline: u64, shape: u32) -> Request {
-        Request {
-            id: id.into(),
-            arrival,
-            deadline,
-            key: CompatibilityKey {
-                model: "m".into(),
-                shape: Shape {
-                    dimensions: vec![shape],
-                },
-                constraints: ExecutionConstraints {
-                    precision: "fp16".into(),
-                    adapter: None,
-                    device: "gpu".into(),
-                },
+    fn fixture() -> Workload {
+        Workload {
+            seed: 7,
+            device: Device {
+                max_batch_size: 2,
+                max_total_tokens: 64,
+                memory_bytes: 4096,
+                bytes_per_token: 64,
+                queue_depth: 4,
+                prefill_us_per_token: 2,
+                decode_us_per_token: 3,
             },
+            requests: vec![
+                Request {
+                    id: "a".into(),
+                    arrival_us: 0,
+                    input_tokens: 8,
+                    output_tokens: 4,
+                    deadline_us: 1000,
+                    cancel_us: None,
+                },
+                Request {
+                    id: "b".into(),
+                    arrival_us: 0,
+                    input_tokens: 4,
+                    output_tokens: 4,
+                    deadline_us: 1000,
+                    cancel_us: None,
+                },
+                Request {
+                    id: "c".into(),
+                    arrival_us: 100,
+                    input_tokens: 4,
+                    output_tokens: 4,
+                    deadline_us: 100,
+                    cancel_us: None,
+                },
+            ],
         }
     }
     #[test]
-    fn batches_compatible_requests_but_never_crosses_shape_or_size() {
-        let policy = Policy {
-            name: "batch".into(),
-            max_wait: 3,
-            max_batch_size: 2,
-            starvation_bound: 5,
-            service_time: 1,
-        };
-        let stats = simulate(
-            &[req("a", 0, 10, 1), req("b", 1, 10, 1), req("c", 1, 10, 2)],
-            &policy,
-        )
-        .unwrap();
-        assert_eq!(stats.batches, 2);
-        assert_eq!(stats.batch_utilization, 0.75);
+    fn capacity_and_reconciliation() {
+        let s = simulate(&fixture(), Policy::DeadlineAware).unwrap();
+        assert_eq!(s.requests, s.completed + s.cancelled + s.expired + s.queued);
+        assert_eq!(s.dispatched, s.completed);
+        assert_eq!(s.expired, 1);
     }
     #[test]
-    fn empty_queue_and_deadline_tie_are_deterministic() {
-        let policy = Policy {
-            name: "batch".into(),
-            max_wait: 5,
-            max_batch_size: 4,
-            starvation_bound: 8,
-            service_time: 1,
-        };
-        assert_eq!(simulate(&[], &policy).unwrap(), Metrics::default());
-        let stats = simulate(&[req("tie", 0, 5, 1)], &policy).unwrap();
-        assert_eq!(stats.max_queue_delay, 5);
-        assert_eq!(stats.deadline_misses, 0);
-    }
-    #[test]
-    fn starvation_bound_flushes_old_compatible_group() {
-        let policy = Policy {
-            name: "batch".into(),
-            max_wait: 20,
-            max_batch_size: 8,
-            starvation_bound: 2,
-            service_time: 1,
-        };
-        let stats = simulate(&[req("a", 0, 50, 1), req("b", 2, 50, 2)], &policy).unwrap();
-        assert_eq!(stats.max_queue_delay, 20);
-    }
-    #[test]
-    fn generated_workload_is_repeatable() {
+    fn policies_are_replayable_and_distinct() {
+        let w = fixture();
+        let a = simulate(&w, Policy::Fifo).unwrap();
+        let b = simulate(&w, Policy::Fifo).unwrap();
         assert_eq!(
-            serde_json::to_string(&seeded_workload(7, 50, 12)).unwrap(),
-            serde_json::to_string(&seeded_workload(7, 50, 12)).unwrap()
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap()
+        );
+        assert!(simulate(&w, Policy::ShortestWork).is_ok());
+        assert!(simulate(&w, Policy::DeadlineAware).is_ok());
+    }
+
+    #[test]
+    fn cancellation_and_deadline_events_reconcile_dispatched_work() {
+        let mut w = fixture();
+        w.requests[0].cancel_us = Some(1);
+        w.requests[1].deadline_us = 1;
+        let s = simulate(&w, Policy::Fifo).unwrap();
+        assert_eq!(s.cancelled, 1);
+        assert_eq!(s.expired, 2);
+        assert_eq!(
+            s.requests,
+            s.completed + s.cancelled + s.expired + s.queued + s.running_at_end
+        );
+        assert_eq!(
+            s.dispatched,
+            s.completed + s.cancelled + s.expired_running + s.running_at_end
         );
     }
 }

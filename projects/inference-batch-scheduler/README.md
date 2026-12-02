@@ -1,24 +1,9 @@
-# Inference batch scheduler
+# Deadline-Aware Inference Batch Scheduler
 
-A deterministic discrete-event simulator for deadline-aware batching. Requests share a batch only when their model, complete tensor shape, and execution constraints match. The scheduler flushes at the earliest configured wait/deadline boundary, caps batch size, and gives aged queue groups dispatch priority to prevent starvation.
+A deterministic virtual-time scheduler for heterogeneous inference requests. Policies include FIFO, shortest estimated service work, and earliest-deadline-first with estimated-work tie breaking. Requests are batched subject to batch size, queued-plus-running depth, aggregate token capacity, and memory-derived token capacity. Batch service time is the slowest request estimate in that batch, modeling parallel execution. This is a policy comparison model and requires calibrated per-token costs to predict a particular device.
 
-## JSONL
+Input JSON supplies `seed`, a `device` object, and `requests`. Each request has a unique `id`, `arrival_us`, `input_tokens`, `output_tokens`, and absolute `deadline_us`, with optional `cancel_us`. The device requires positive `max_batch_size`, `queue_depth`, token and memory limits, `bytes_per_token`, and prefill/decode microseconds per token.
 
-Each line is a request event:
+Run `cargo run --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --input projects/inference-batch-scheduler/fixtures/mixed.json`. The CLI prints one JSON object per selected policy. Set `--input -` to read JSON from stdin and `--policies fifo,deadline_aware` to select policies. Summaries report reconciled request counts, dispatched/completed throughput, p50/p95 completed latency, deadline misses, and padded-token overhead.
 
-```json
-{"type":"request","request":{"id":"r1","arrival":0,"deadline":20,"key":{"model":"encoder","shape":{"dimensions":[1,128,128]},"constraints":{"precision":"fp16","adapter":null,"device":"gpu0"}}}}
-```
-
-Generate replayable arrivals and compare immediate dispatch with batching:
-
-```sh
-cargo run --release -- generate --seed 42 --count 100 > workload.jsonl
-cargo run --release -- replay --input workload.jsonl --max-wait 3 --max-batch-size 8
-```
-
-`replay` emits one JSON record per policy with mean and maximum queue delay, batch utilization, deadline misses, elapsed time, and request throughput. Omit `--input` to generate arrivals from `--seed`, `--count`, and `--arrival-span`.
-
-## Checks
-
-Run `cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings` from this directory.
+Replay deterministically with `cargo run --quiet --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --input projects/inference-batch-scheduler/fixtures/mixed.json` and compare output bytes. The seed is carried through the summary so generated fixtures can be audited even though this simulator consumes explicit arrivals.

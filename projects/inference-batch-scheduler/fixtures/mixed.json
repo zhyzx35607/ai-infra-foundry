@@ -1,0 +1,22 @@
+{
+  "seed": 2027,
+  "device": {
+    "max_batch_size": 3,
+    "max_total_tokens": 256,
+    "memory_bytes": 1048576,
+    "bytes_per_token": 4096,
+    "queue_depth": 6,
+    "prefill_us_per_token": 7,
+    "decode_us_per_token": 11
+  },
+  "requests": [
+    {"id":"r0","arrival_us":0,"input_tokens":64,"output_tokens":32,"deadline_us":2000},
+    {"id":"r1","arrival_us":0,"input_tokens":16,"output_tokens":16,"deadline_us":900},
+    {"id":"r2","arrival_us":80,"input_tokens":32,"output_tokens":8,"deadline_us":1500},
+    {"id":"r3","arrival_us":120,"input_tokens":8,"output_tokens":8,"deadline_us":700},
+    {"id":"r4","arrival_us":200,"input_tokens":48,"output_tokens":24,"deadline_us":3000,"cancel_us":500},
+    {"id":"r5","arrival_us":220,"input_tokens":24,"output_tokens":12,"deadline_us":2400},
+    {"id":"r6","arrival_us":400,"input_tokens":12,"output_tokens":12,"deadline_us":1900},
+    {"id":"r7","arrival_us":450,"input_tokens":40,"output_tokens":16,"deadline_us":2500}
+  ]
+}
