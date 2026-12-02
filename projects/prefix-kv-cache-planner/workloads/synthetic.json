@@ -1,0 +1,15 @@
+{
+  "block_tokens": 4,
+  "capacity_blocks": 4,
+  "models": {
+    "model-a": { "prefill_cost_per_token": 1 },
+    "model-b": { "prefill_cost_per_token": 3 }
+  },
+  "requests": [
+    { "timestamp": 10, "id": "warm-a", "model": "model-a", "tokens": [11,12,13,14,21,22,23,24,31] },
+    { "timestamp": 11, "id": "shared-a", "model": "model-a", "tokens": [11,12,13,14,21,22,23,24,32,33] },
+    { "timestamp": 12, "id": "other-model", "model": "model-b", "tokens": [11,12,13,14,41,42,43,44] },
+    { "timestamp": 13, "id": "churn", "model": "model-a", "tokens": [51,52,53,54,61,62,63,64,71,72,73,74] },
+    { "timestamp": 14, "id": "reuse-after-churn", "model": "model-a", "tokens": [11,12,13,14,21,22,23,24] }
+  ]
+}
