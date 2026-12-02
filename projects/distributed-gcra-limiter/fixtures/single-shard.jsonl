@@ -1,0 +1,4 @@
+{"version":1,"key":"client-a","timestamp_ns":0,"cost":2}
+{"version":1,"key":"client-a","timestamp_ns":0,"cost":1}
+{"version":1,"key":"client-a","timestamp_ns":0,"cost":1}
+{"version":1,"key":"client-a","timestamp_ns":500000000,"cost":1}

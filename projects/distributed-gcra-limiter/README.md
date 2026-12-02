@@ -1,29 +1,26 @@
-# Deterministic GCRA limiter
+# Distributed GCRA limiter
 
-This Go module provides a timestamp-driven Generic Cell Rate Algorithm core, a bounded per-key state store, and a JSONL replay command. It has no runtime dependencies.
+A deterministic Rust implementation of GCRA using explicit signed Unix nanoseconds. The library supports weighted costs, burst tolerance, retry timing, atomic hierarchical policies, and a multi-shard simulator with bounded clock skew and delayed state replication. The existing Go module remains available as a separate replay implementation.
 
-## Replay input
+## Replay
 
-Each input line is a version 1 request. Timestamps use RFC 3339 with optional nanosecond precision. `cost` defaults to one.
+Input is JSONL with version 1 records. Timestamps are integer nanoseconds, and cost defaults to one.
 
 ```json
-{"version":1,"key":"client-a","timestamp":"2026-01-01T00:00:00Z","cost":1}
+{"version":1,"key":"client-a","timestamp_ns":0,"cost":2}
 ```
 
-Run one or more policies against the same input stream. Each policy has an independent state store.
+Run the CLI with `RATE_PER_SECOND BURST` followed by JSONL on stdin.
 
 ```sh
-go run ./cmd/gcra-replay --policy standard:20:5 < fixtures/traffic-v1.jsonl
-go run ./cmd/gcra-replay --policy strict:10:2 --policy relaxed:20:5 < fixtures/traffic-v1.jsonl
+cargo run --manifest-path Cargo.toml --bin gcra-replay -- 10 3 < fixtures/single-shard.jsonl
 ```
 
-Policy syntax is `NAME:RATE_PER_SECOND:BURST`. `--capacity` limits retained keys per policy and `--ttl` controls idle-state expiration. The output is JSONL version 1, one row per input request and policy. It includes the decision, retry duration in nanoseconds, and bounded-store pressure counters.
-
-GCRA time is stored as Unix nanoseconds. The interval is rounded up to whole nanoseconds, and rates above one billion events per second are rejected. Arithmetic overflow is reported as an invalid policy transition.
+Each output row reports the decision, retry delay in nanoseconds, and resulting theoretical arrival time. The library simulator reports per-request shard decision divergence and aggregate disagreement metrics.
 
 ## Verify
 
 ```sh
-go test -race ./...
-go vet ./...
+cargo test --manifest-path Cargo.toml
+cargo clippy --manifest-path Cargo.toml --all-targets -- -D warnings
 ```
