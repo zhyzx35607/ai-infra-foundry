@@ -38,9 +38,12 @@ fn hex(input: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 fn run() -> Result<(), i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "compare") {
+        return run_compare(&args);
+    }
     let mut limits = Limits::default();
     let mut is_hex = false;
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input_path = None;
     let mut i = 0;
     while i < args.len() {
@@ -132,6 +135,47 @@ fn run() -> Result<(), i32> {
             Err(1)
         }
     }
+}
+fn run_compare(args: &[String]) -> Result<(), i32> {
+    if args.len() != 4 || args[2] != "--candidate" {
+        eprintln!("usage: protobuf-wire-auditor compare BASELINE.json --candidate CANDIDATE.json");
+        return Err(2);
+    }
+    let read = |path: &str| -> Result<Vec<u8>, i32> {
+        let file = File::open(path).map_err(|e| {
+            eprintln!("{path}: {e}");
+            2
+        })?;
+        let mut bytes = Vec::new();
+        file.take((protobuf_wire_auditor::compat::MAX_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                eprintln!("{path}: {e}");
+                2
+            })?;
+        if bytes.len() > protobuf_wire_auditor::compat::MAX_INPUT_BYTES {
+            eprintln!(
+                "resource limit: {path} exceeds {} bytes",
+                protobuf_wire_auditor::compat::MAX_INPUT_BYTES
+            );
+            return Err(2);
+        }
+        Ok(bytes)
+    };
+    let old = protobuf_wire_auditor::compat::parse_descriptor(&read(&args[1])?).map_err(|e| {
+        eprintln!("baseline: {e}");
+        2
+    })?;
+    let new = protobuf_wire_auditor::compat::parse_descriptor(&read(&args[3])?).map_err(|e| {
+        eprintln!("candidate: {e}");
+        2
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&protobuf_wire_auditor::compat::analyze(&old, &new))
+            .expect("finding serialization")
+    );
+    Ok(())
 }
 fn print_error(error: Error) {
     println!(

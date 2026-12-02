@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+pub mod compat;
+
 const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
 
 #[derive(Debug, Clone, Copy)]
