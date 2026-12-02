@@ -204,7 +204,13 @@ pub fn inspect_with_limits_and_sections(
     }
     let class = data[4];
     if data[6] != 1 {
-        diag(&mut diagnostics, "invalid_ident_version", "unsupported ELF identification version", None, Some(6));
+        diag(
+            &mut diagnostics,
+            "invalid_ident_version",
+            "unsupported ELF identification version",
+            None,
+            Some(6),
+        );
         let mut r = empty();
         r.diagnostics = diagnostics;
         return r;
@@ -254,7 +260,13 @@ pub fn inspect_with_limits_and_sections(
     }
     let u16at = |o: usize| endian.u16(&data[o..o + 2]);
     if endian.u32(&data[20..24]) != 1 {
-        diag(&mut diagnostics, "invalid_header_version", "unsupported ELF header version", None, Some(20));
+        diag(
+            &mut diagnostics,
+            "invalid_header_version",
+            "unsupported ELF header version",
+            None,
+            Some(20),
+        );
         let mut r = empty();
         r.class = if is64 { "ELF64" } else { "ELF32" }.into();
         r.diagnostics = diagnostics;
@@ -286,17 +298,45 @@ pub fn inspect_with_limits_and_sections(
             r.diagnostics = diagnostics;
             return r;
         };
-        shnum = if is64 {
-            endian.u64(&section_zero[32..40]) as u16
+        let extended_count = if is64 {
+            endian.u64(&section_zero[32..40])
         } else {
-            endian.u32(&section_zero[20..24]) as u16
+            u64::from(endian.u32(&section_zero[20..24]))
         };
+        if extended_count > u64::from(u16::MAX) {
+            diag(
+                &mut diagnostics,
+                "section_limit_exceeded",
+                "extended section count cannot be represented",
+                None,
+                Some(shoff),
+            );
+            let mut r = empty();
+            r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+            r.diagnostics = diagnostics;
+            return r;
+        }
+        shnum = extended_count as u16;
         if shstrndx == 0xffff {
-            shstrndx = if is64 {
-                endian.u32(&section_zero[40..44]) as u16
+            let extended_index = if is64 {
+                endian.u32(&section_zero[40..44])
             } else {
-                endian.u32(&section_zero[24..28]) as u16
+                endian.u32(&section_zero[24..28])
             };
+            if extended_index > u32::from(u16::MAX) {
+                diag(
+                    &mut diagnostics,
+                    "invalid_string_table_index",
+                    "extended section-name string table index is too large",
+                    None,
+                    Some(shoff),
+                );
+                let mut r = empty();
+                r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+                r.diagnostics = diagnostics;
+                return r;
+            }
+            shstrndx = extended_index as u16;
         }
     }
     let table_bytes = u64::from(shentsize).checked_mul(u64::from(shnum));
@@ -363,7 +403,12 @@ pub fn inspect_with_limits_and_sections(
         .filter(|s| s.typ == 3)
         .and_then(|s| range(data, s.off, s.size))
         .unwrap_or(&[]);
-    if shnum > 0 && shstrndx as usize >= raw.len() {
+    if shnum > 0
+        && (shstrndx as usize >= raw.len()
+            || raw
+                .get(shstrndx as usize)
+                .is_none_or(|s| s.typ != 3 || range(data, s.off, s.size).is_none()))
+    {
         diag(
             &mut diagnostics,
             "invalid_string_table_index",
@@ -456,7 +501,10 @@ pub fn inspect_with_limits_and_sections(
                 } else {
                     u64::from(endian.u32(&entry[4..8]))
                 };
-                let name = usize::try_from(value).ok().filter(|offset| *offset < strings.len()).map(|offset| cstr(strings, offset));
+                let name = usize::try_from(value)
+                    .ok()
+                    .filter(|offset| *offset < strings.len())
+                    .map(|offset| cstr(strings, offset));
                 if name.as_deref().is_none_or(str::is_empty) {
                     diag(
                         &mut diagnostics,
@@ -517,7 +565,12 @@ pub fn inspect_with_limits_and_sections(
                 break;
             }
             let string = if matches!(tag, 1 | 14 | 15 | 29) {
-                dynstr.and_then(|s| usize::try_from(value).ok().filter(|offset| *offset < s.len()).map(|offset| cstr(s, offset)))
+                dynstr.and_then(|s| {
+                    usize::try_from(value)
+                        .ok()
+                        .filter(|offset| *offset < s.len())
+                        .map(|offset| cstr(s, offset))
+                })
             } else {
                 None
             };
@@ -615,6 +668,15 @@ pub fn inspect_with_limits_and_sections(
                 )
             };
             let name = cstr(names, no as usize);
+            if no != 0 && (no as usize >= names.len() || !names[no as usize..].contains(&0)) {
+                diag(
+                    &mut diagnostics,
+                    "invalid_symbol_name",
+                    "symbol name offset is outside or unterminated in its string table",
+                    Some(ti),
+                    Some(strsec.off + u64::from(no)),
+                );
+            }
             sym_lookup.insert((ti, si), (name.clone(), info >> 4, shndx));
             if shndx != 0 && shndx < 0xff00 && usize::from(shndx) >= raw.len() {
                 diag(
@@ -655,7 +717,11 @@ pub fn inspect_with_limits_and_sections(
         .enumerate()
         .filter(|(_, s)| s.typ == 4 || s.typ == 9)
     {
-        if rel.info as usize == 0 || raw.get(rel.info as usize).is_some_and(|target| target.typ == 6) {
+        if rel.info as usize == 0
+            || raw
+                .get(rel.info as usize)
+                .is_some_and(|target| target.typ == 6)
+        {
             dynamic_relocation_sections.insert(ri);
         }
         let min = if is64 {
@@ -839,7 +905,10 @@ pub fn inspect_with_limits_and_sections(
         }
         if dynamic_relocation_sections.contains(&relocation.section) {
             summary.dynamic_relocation_count += 1;
-            *summary.dynamic_relocation_by_type.entry(relocation.kind.clone()).or_default() += 1;
+            *summary
+                .dynamic_relocation_by_type
+                .entry(relocation.kind.clone())
+                .or_default() += 1;
         }
     }
     Report {
@@ -980,8 +1049,11 @@ mod tests {
     fn elf32_elf64_symbols_and_supported_relocations_decode() {
         for (is64, be, machine, ty, kind) in [
             (false, false, 3, 2, "R_386_PC32"),
+            (false, true, 3, 1, "R_386_32"),
             (true, false, 62, 4, "R_X86_64_PLT32"),
-            (true, true, 183, 257, "R_AARCH64_ABS64"),
+            (true, true, 62, 1, "R_X86_64_64"),
+            (true, false, 183, 257, "R_AARCH64_ABS64"),
+            (true, true, 183, 260, "R_AARCH64_PREL64"),
         ] {
             let r = inspect(&object(is64, be, machine, ty));
             assert!(r.diagnostics.is_empty());
@@ -1077,5 +1149,32 @@ mod tests {
         let second = serde_json::to_string(&report).unwrap();
         assert_eq!(first, second);
         assert!(first.find("R_X86_64_PLT32").is_some());
+    }
+
+    #[test]
+    fn section_name_and_symbol_name_offsets_are_validated() {
+        let mut b = object(true, false, 62, 1);
+        // Point the section-name table at a non-string section.
+        let shoff = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        put32(&mut b, shoff + 2 * 64 + 4, 1, false);
+        put16(&mut b, 62, 2, false);
+        let report = inspect(&b);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_string_table_index"));
+
+        let mut b = object(true, false, 62, 1);
+        let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        let sym = u64::from_le_bytes(b[sho + 3 * 64 + 24..sho + 3 * 64 + 32].try_into().unwrap())
+            as usize;
+        put32(&mut b, sym + 24, u32::MAX, false);
+        let report = inspect(&b);
+        let name_error = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "invalid_symbol_name")
+            .unwrap();
+        assert!(name_error.offset.unwrap() > b.len() as u64);
     }
 }
