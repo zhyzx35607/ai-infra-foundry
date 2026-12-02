@@ -1,0 +1,4 @@
+{"type":"scenario","seed":308,"requests":20,"deadline_ms":250,"servers":4,"capacity":2,"latency_mean_ms":30,"failure_rate":0.08}
+{"type":"policy","name":"baseline","max_retries":0,"base_backoff_ms":10,"max_backoff_ms":80,"jitter":"none","retry_budget":0,"idempotent":true,"hedge_after_ms":0}
+{"type":"policy","name":"budgeted-retry","max_retries":3,"base_backoff_ms":12,"max_backoff_ms":80,"jitter":"full","retry_budget":0.30,"idempotent":true,"hedge_after_ms":0}
+{"type":"policy","name":"budgeted-hedge","max_retries":1,"base_backoff_ms":12,"max_backoff_ms":80,"jitter":"equal","retry_budget":0.20,"idempotent":true,"hedge_after_ms":55}
