@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import ast
 import fnmatch
-import os
 from pathlib import Path
 from typing import Any
 
-SINKS = {"pickle.load", "pickle.loads", "dill.load", "dill.loads", "joblib.load", "yaml.load", "yaml.unsafe_load"}
+SINKS = {"pickle.load", "pickle.loads", "dill.load", "dill.loads", "joblib.load", "yaml.load", "yaml.unsafe_load", "yaml.safe_load"}
 SOURCES = {"input", "request.args.get", "request.form.get", "request.json"}
 SAFE_YAML = {"yaml.safe_load"}
-VALIDATORS = {"int", "float", "str", "bool", "json.loads"}
-SERIALIZERS = {"pickle.dump", "pickle.dumps", "dill.dump", "dill.dumps", "joblib.dump", "yaml.dump", "json.dump", "json.dumps", "json.load", "json.loads", *SINKS}
+VALIDATORS = {"int", "float", "str", "bool"}
+SERIALIZERS = {"pickle.dump", "pickle.dumps", "dill.dump", "dill.dumps", "joblib.dump", "yaml.dump", "yaml.safe_dump", "json.dump", "json.dumps", "json.load", "json.loads", *SINKS, "yaml.safe_load"}
 
 
 def dotted(node: ast.AST) -> str:
@@ -38,7 +37,10 @@ class Analyzer(ast.NodeVisitor):
             return self.env.get(node.id)
         if isinstance(node, ast.Call):
             name = dotted(node.func)
-            if name in SOURCES or name.endswith((".args.get", ".form.get", ".json")):
+            if not name and isinstance(node.func, ast.Name):
+                name = node.func.id
+            short_name = name.split(".")[-1]
+            if name in SOURCES or name.endswith((".args.get", ".form.get", ".json")) or short_name in {"input", "read", "readline"}:
                 return (name, node.lineno, "untrusted source")
             if name in VALIDATORS:
                 return None
@@ -53,6 +55,10 @@ class Analyzer(ast.NodeVisitor):
                 taint = self.expr_taint(child)
                 if taint:
                     return taint
+        if isinstance(node, ast.UnaryOp):
+            return self.expr_taint(node.operand)
+        if isinstance(node, ast.IfExp):
+            return self.expr_taint(node.body) or self.expr_taint(node.orelse)
         return None
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -68,26 +74,43 @@ class Analyzer(ast.NodeVisitor):
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self.env[target.id] = value
-        self.generic_visit(node.value)
+        self.visit(node.value)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        value = self.expr_taint(node.value) or self.expr_taint(node.target)
+        if isinstance(node.target, ast.Name):
+            self.env[node.target.id] = value
+        self.visit(node.value)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        value = self.expr_taint(node.value)
+        if isinstance(node.target, ast.Name):
+            self.env[node.target.id] = value
+        self.visit(node.value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if isinstance(node.target, ast.Name):
             self.env[node.target.id] = self.expr_taint(node.value) if node.value else None
         if node.value:
-            self.generic_visit(node.value)
+            self.visit(node.value)
 
     def visit_Call(self, node: ast.Call) -> None:
         name = dotted(node.func)
+        is_deserializer = name in SINKS or name in {"yaml.safe_load", "json.load", "json.loads"}
         if name in SERIALIZERS:
-            self.boundaries.append({"call": name, "line": node.lineno, "column": node.col_offset + 1, "kind": "deserialize" if name in SINKS else "serialize"})
-        if name in SINKS or name.split(".")[-1] in {"load", "loads"} and name.split(".")[0] in {"pickle", "dill", "joblib", "yaml"}:
+            self.boundaries.append({"call": name, "line": node.lineno, "column": node.col_offset + 1, "kind": "deserialize" if is_deserializer else "serialize"})
+        risky_sink = name in SINKS and name not in SAFE_YAML
+        if risky_sink or name.split(".")[-1] in {"load", "loads"} and name.split(".")[0] in {"pickle", "dill", "joblib", "yaml"}:
             taint = next((self.expr_taint(a) for a in node.args if self.expr_taint(a)), None)
             unsafe = name in {"pickle.load", "pickle.loads", "dill.load", "dill.loads", "joblib.load", "yaml.unsafe_load"}
             severity = "high" if unsafe else "medium"
             if taint:
                 severity = "critical" if unsafe else "high"
             if not any(fnmatch.fnmatch(self.filename, p) or fnmatch.fnmatch(name, p) for p in self.allowlist):
-                self.findings.append({"rule": "untrusted-deserialization" if taint else "unsafe-deserialization", "severity": severity, "message": f"{name} deserializes data" + (" derived from an untrusted source" if taint else ""), "file": self.filename, "line": node.lineno, "column": node.col_offset + 1, "end_line": getattr(node, "end_lineno", node.lineno), "end_column": getattr(node, "end_col_offset", node.col_offset + 1) + 1, "call": name, "evidence": ([{"source": taint[0], "line": taint[1]}, {"sink": name, "line": node.lineno}] if taint else [{"sink": name, "line": node.lineno}]), "function": ".".join(self.functions) or None})
+                guidance = "Use a non-executable format such as JSON for untrusted data."
+                if name.startswith("yaml."):
+                    guidance = "Use yaml.safe_load for untrusted YAML."
+                self.findings.append({"rule": "untrusted-deserialization" if taint else "unsafe-deserialization", "severity": severity, "message": f"{name} deserializes data" + (" derived from an untrusted source" if taint else ""), "recommendation": guidance, "file": self.filename, "line": node.lineno, "column": node.col_offset + 1, "end_line": getattr(node, "end_lineno", node.lineno), "end_column": getattr(node, "end_col_offset", node.col_offset + 1) + 1, "call": name, "evidence": ([{"source": taint[0], "line": taint[1]}, {"sink": name, "line": node.lineno}] if taint else [{"sink": name, "line": node.lineno}]), "function": ".".join(self.functions) or None})
         self.generic_visit(node)
 
 
@@ -103,7 +126,12 @@ def analyze_source(source: str, filename: str = "<memory>", allowlist: list[str]
 
 def analyze_path(path: str | Path, exclude: list[str] | None = None, allowlist: list[str] | None = None) -> dict[str, Any]:
     root = Path(path)
-    files = [root] if root.is_file() else sorted(p for p in root.rglob("*.py") if not any(fnmatch.fnmatch(p.as_posix(), pat) or fnmatch.fnmatch(p.relative_to(root).as_posix(), pat) for pat in (exclude or [])))
+    if root.is_file():
+        files = [root]
+    elif root.is_dir():
+        files = sorted(p for p in root.rglob("*.py") if not any(fnmatch.fnmatch(p.as_posix(), pat) or fnmatch.fnmatch(p.relative_to(root).as_posix(), pat) for pat in (exclude or [])))
+    else:
+        return {"files_scanned": 0, "boundaries": 0, "findings": [], "parse_errors": [{"file": root.as_posix(), "message": "Path does not exist"}], "summary": {"critical": 0, "high": 0, "medium": 0}}
     results = []
     for file in files:
         try:
