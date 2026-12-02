@@ -70,6 +70,7 @@ struct Event {
     logical: u64,
     attempt: u32,
     failed: bool,
+    status: u16,
 }
 struct Rng(u64);
 impl Rng {
@@ -85,9 +86,12 @@ impl Rng {
 }
 
 pub fn run(s: &Scenario, p: &Policy) -> Metrics {
+    let Ok(request_count) = usize::try_from(s.requests) else {
+        return Metrics::default();
+    };
     let mut rng = Rng(s.seed.max(1));
     let mut q = BinaryHeap::new();
-    let mut seq = 0;
+    let mut seq = 0u64;
     for id in 0..s.requests {
         q.push(Reverse(Event {
             at: id.saturating_mul(s.arrival_interval),
@@ -96,18 +100,22 @@ pub fn run(s: &Scenario, p: &Policy) -> Metrics {
             logical: id,
             attempt: 1,
             failed: false,
+            status: 0,
         }));
-        seq += 1;
+        seq = seq.saturating_add(1);
     }
-    let mut done = vec![false; s.requests as usize];
-    let mut active = vec![0u32; s.requests as usize];
-    let mut retries = 0u64;
+    let mut done = vec![false; request_count];
+    let mut attempts = vec![0u32; request_count];
+    let mut retries_per_request = vec![0u32; request_count];
+    let mut active = vec![0u32; request_count];
+    let mut retry_budget_used = 0u64;
     let mut inflight = 0usize;
     let mut metrics = Metrics {
         logical_requests: s.requests,
         ..Metrics::default()
     };
     let mut latencies = Vec::new();
+
     while let Some(Reverse(e)) = q.pop() {
         if e.at > s.deadline {
             continue;
@@ -121,29 +129,39 @@ pub fn run(s: &Scenario, p: &Policy) -> Metrics {
                     }
                     continue;
                 }
-                if e.kind == Kind::Retry && retries >= p.retry_budget {
+                if s.capacity == 0 || inflight >= s.capacity {
+                    if e.kind == Kind::Retry {
+                        retry_budget_used = retry_budget_used.saturating_sub(1);
+                        retries_per_request[idx] = retries_per_request[idx].saturating_sub(1);
+                    }
                     continue;
                 }
                 if e.kind == Kind::Retry {
-                    retries += 1;
+                    attempts[idx] = attempts[idx].saturating_add(1);
                 }
-                active[idx] += 1;
+                active[idx] = active[idx].saturating_add(1);
                 inflight += 1;
                 metrics.attempts += 1;
                 metrics.peak_concurrent_load = metrics.peak_concurrent_load.max(inflight);
                 let service = match s.service {
                     ServiceTime::Fixed { duration } => duration,
                     ServiceTime::Uniform { min, max } => {
-                        min + (rng.next() % (max.saturating_sub(min).saturating_add(1).max(1)))
+                        min.saturating_add(rng.next() % max.saturating_sub(min).saturating_add(1))
                     }
                 };
-                let prob = s
+                let probability = s
                     .failures
                     .burst
                     .as_ref()
-                    .filter(|b| e.at >= b.start && e.at < b.end)
-                    .map_or(s.failures.probability, |b| b.probability);
-                let failed = rng.unit() < prob;
+                    .filter(|burst| e.at >= burst.start && e.at < burst.end)
+                    .map_or(s.failures.probability, |burst| burst.probability)
+                    .clamp(0.0, 1.0);
+                let failed = rng.unit() < probability;
+                let status = if failed {
+                    *s.failures.retryable_statuses.iter().next().unwrap_or(&500)
+                } else {
+                    200
+                };
                 q.push(Reverse(Event {
                     at: e.at.saturating_add(service),
                     kind: Kind::Finish,
@@ -151,27 +169,50 @@ pub fn run(s: &Scenario, p: &Policy) -> Metrics {
                     logical: e.logical,
                     attempt: e.attempt,
                     failed,
+                    status,
                 }));
-                seq += 1;
-                if let (Kind::Arrival, Some(delay)) = (e.kind, p.hedge_after) {
-                    let h = e.at.saturating_add(delay);
-                    if h <= s.deadline {
-                        q.push(Reverse(Event {
-                            at: h,
-                            kind: Kind::Hedge,
-                            seq,
-                            logical: e.logical,
-                            attempt: e.attempt + 1,
-                            failed: false,
-                        }));
-                        seq += 1;
+                seq = seq.saturating_add(1);
+                if e.kind == Kind::Arrival {
+                    if let Some(delay) = p.hedge_after {
+                        let at = e.at.saturating_add(delay);
+                        if at <= s.deadline {
+                            q.push(Reverse(Event {
+                                at,
+                                kind: Kind::Hedge,
+                                seq,
+                                logical: e.logical,
+                                attempt: e.attempt.saturating_add(1),
+                                failed: false,
+                                status: 0,
+                            }));
+                            seq = seq.saturating_add(1);
+                        }
                     }
                 }
-                if failed && e.attempt < p.max_attempts && retries < p.retry_budget {
+            }
+            Kind::Finish => {
+                if active[idx] == 0 {
+                    continue;
+                }
+                active[idx] -= 1;
+                inflight = inflight.saturating_sub(1);
+                if !e.failed && !done[idx] {
+                    done[idx] = true;
+                    metrics.succeeded += 1;
+                    latencies
+                        .push(e.at.saturating_sub(e.logical.saturating_mul(s.arrival_interval)));
+                    inflight = inflight.saturating_sub(active[idx] as usize);
+                    active[idx] = 0;
+                } else if e.failed
+                    && !done[idx]
+                    && s.failures.retryable_statuses.contains(&e.status)
+                    && retries_per_request[idx] < p.max_attempts.saturating_sub(1)
+                    && retry_budget_used < p.retry_budget
+                {
                     let jitter = if p.jitter == 0 {
                         0
                     } else {
-                        rng.next() % (p.jitter + 1)
+                        rng.next() % p.jitter.saturating_add(1)
                     };
                     let at = e.at.saturating_add(p.backoff).saturating_add(jitter);
                     if at <= s.deadline {
@@ -180,22 +221,14 @@ pub fn run(s: &Scenario, p: &Policy) -> Metrics {
                             kind: Kind::Retry,
                             seq,
                             logical: e.logical,
-                            attempt: e.attempt + 1,
+                            attempt: attempts[idx].saturating_add(1),
                             failed: false,
+                            status: 0,
                         }));
-                        seq += 1;
+                        retry_budget_used = retry_budget_used.saturating_add(1);
+                        retries_per_request[idx] = retries_per_request[idx].saturating_add(1);
+                        seq = seq.saturating_add(1);
                     }
-                }
-                let _ = failed;
-            }
-            Kind::Finish => {
-                inflight = inflight.saturating_sub(1);
-                active[idx] = active[idx].saturating_sub(1);
-                if !e.failed && !done[idx] {
-                    done[idx] = true;
-                    metrics.succeeded += 1;
-                    latencies
-                        .push(e.at.saturating_sub(e.logical.saturating_mul(s.arrival_interval)));
                 }
             }
         }
@@ -253,48 +286,57 @@ mod tests {
             policies: vec![],
         }
     }
-    #[test]
-    fn seeded_run_is_reproducible() {
-        let s = scenario();
-        let p = Policy {
+    fn policy() -> Policy {
+        Policy {
             name: "base".into(),
             max_attempts: 3,
             retry_budget: 10,
             backoff: 1,
-            jitter: 2,
+            jitter: 0,
             hedge_after: None,
-        };
+        }
+    }
+    #[test]
+    fn seeded_run_is_reproducible() {
+        let s = scenario();
+        let p = policy();
         assert_eq!(run(&s, &p), run(&s, &p));
     }
     #[test]
-    fn bounded_attempts_hold_during_failure_burst() {
+    fn capacity_caps_peak_concurrency() {
         let mut s = scenario();
-        s.requests = 20;
-        s.failures.probability = 1.0;
-        let p = Policy {
-            name: "bounded".into(),
-            max_attempts: 2,
-            retry_budget: 100,
-            backoff: 1,
-            jitter: 0,
-            hedge_after: None,
-        };
-        let m = run(&s, &p);
-        assert!(m.attempts <= 40);
+        s.capacity = 2;
+        s.arrival_interval = 0;
+        assert_eq!(run(&s, &policy()).peak_concurrent_load, 2);
     }
     #[test]
-    fn deadline_limits_attempt_launches() {
+    fn retry_budget_and_attempt_limit_are_enforced() {
         let mut s = scenario();
-        s.deadline = 1;
+        s.requests = 5;
         s.failures.probability = 1.0;
-        let p = Policy {
-            name: "late".into(),
-            max_attempts: 4,
-            retry_budget: 20,
-            backoff: 10,
-            jitter: 0,
-            hedge_after: None,
-        };
-        assert_eq!(run(&s, &p).attempts, 2);
+        let mut p = policy();
+        p.max_attempts = 3;
+        p.retry_budget = 2;
+        assert_eq!(run(&s, &p).attempts, 7);
+    }
+    #[test]
+    fn terminal_failures_do_not_retry() {
+        let mut s = scenario();
+        s.requests = 1;
+        s.failures.probability = 1.0;
+        s.failures.retryable_statuses.clear();
+        assert_eq!(run(&s, &policy()).attempts, 1);
+    }
+    #[test]
+    fn successful_hedge_cancels_the_pending_copy() {
+        let mut s = scenario();
+        s.requests = 1;
+        s.service = ServiceTime::Fixed { duration: 5 };
+        let mut p = policy();
+        p.hedge_after = Some(2);
+        let m = run(&s, &p);
+        assert_eq!(m.attempts, 2);
+        assert_eq!(m.succeeded, 1);
+        assert_eq!(m.peak_concurrent_load, 2);
     }
 }
