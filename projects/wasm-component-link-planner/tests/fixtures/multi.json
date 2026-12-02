@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "components": [
+    {"name":"app","imports":[{"name":"run","interface":"demo:service","ty":{"params":[],"results":["u32"]}}],"exports":[]},
+    {"name":"service","imports":[],"exports":[{"name":"run","interface":"demo:service","ty":{"params":[],"results":["u32"]}}]}
+  ]
+}
