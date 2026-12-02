@@ -1,3 +1,4 @@
+use prost::Message as ProstMessage;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -40,6 +41,46 @@ pub struct Finding {
     pub old: Option<FieldContext>,
     pub new: Option<FieldContext>,
 }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DirectionalResult {
+    pub direction: String,
+    pub status: String,
+    pub compatible: bool,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CompatibilityReport {
+    pub old_to_new: DirectionalResult,
+    pub new_to_old: DirectionalResult,
+}
+
+pub fn report(old: &Descriptor, new: &Descriptor) -> CompatibilityReport {
+    fn direction(label: &str, findings: Vec<Finding>) -> DirectionalResult {
+        let breaking = findings
+            .iter()
+            .any(|finding| finding.severity == "breaking");
+        let warning = findings.iter().any(|finding| finding.severity == "warning");
+        DirectionalResult {
+            direction: label.into(),
+            status: if breaking {
+                "breaking"
+            } else if warning {
+                "warning"
+            } else {
+                "compatible"
+            }
+            .into(),
+            compatible: !breaking,
+            findings,
+        }
+    }
+    CompatibilityReport {
+        old_to_new: direction("old_to_new", analyze(old, new)),
+        new_to_old: direction("new_to_old", analyze(new, old)),
+    }
+}
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FieldContext {
     pub name: String,
@@ -69,11 +110,20 @@ pub fn parse_descriptor(input: &[u8]) -> Result<Descriptor, AuditError> {
             MAX_INPUT_BYTES
         )));
     }
-    let text = std::str::from_utf8(input).map_err(|_| {
-        err("parse error: input is not UTF-8 JSON (binary descriptor sets are not supported)")
-    })?;
-    let root: Value =
-        serde_json::from_str(text).map_err(|e| err(format!("parse error: invalid JSON: {e}")))?;
+    let root: Value = match std::str::from_utf8(input)
+        .ok()
+        .and_then(|text| serde_json::from_str(text).ok())
+    {
+        Some(json) => json,
+        None => {
+            let binary = prost_types::FileDescriptorSet::decode(input).map_err(|e| {
+                err(format!(
+                    "parse error: invalid JSON or binary FileDescriptorSet: {e}"
+                ))
+            })?;
+            binary_descriptor_json(binary)
+        }
+    };
     check_depth(&root, 0)?;
     let mut out = Descriptor::default();
     let mut count = 0usize;
@@ -99,6 +149,51 @@ pub fn parse_descriptor(input: &[u8]) -> Result<Descriptor, AuditError> {
         return Err(err("parse error: expected FileDescriptorSet JSON with 'file' or normalized descriptor JSON with 'messages'"));
     }
     Ok(out)
+}
+
+fn binary_descriptor_json(set: prost_types::FileDescriptorSet) -> Value {
+    use prost_types::{field_descriptor_proto::Type, FieldDescriptorProto, FileDescriptorProto};
+
+    fn enum_json(value: prost_types::EnumDescriptorProto) -> Value {
+        serde_json::json!({
+            "name": value.name.unwrap_or_default(),
+            "value": value.value.into_iter().map(|item| serde_json::json!({
+                "name": item.name.unwrap_or_default(),
+                "number": item.number.unwrap_or_default()
+            })).collect::<Vec<_>>()
+        })
+    }
+    fn message_json(value: prost_types::DescriptorProto) -> Value {
+        serde_json::json!({
+            "name": value.name.unwrap_or_default(),
+            "field": value.field.into_iter().map(field_json).collect::<Vec<_>>(),
+            "nestedType": value.nested_type.into_iter().map(message_json).collect::<Vec<_>>(),
+            "enumType": value.enum_type.into_iter().map(enum_json).collect::<Vec<_>>()
+        })
+    }
+    fn field_json(field: FieldDescriptorProto) -> Value {
+        let kind = field.r#type.unwrap_or(Type::Int32 as i32);
+        let label = field
+            .label
+            .unwrap_or(prost_types::field_descriptor_proto::Label::Optional as i32);
+        serde_json::json!({
+            "name": field.name.unwrap_or_default(),
+            "number": field.number.unwrap_or_default(),
+            "type": kind,
+            "label": label,
+            "oneofIndex": field.oneof_index
+        })
+    }
+    fn file_json(file: FileDescriptorProto) -> Value {
+        serde_json::json!({
+            "package": file.package.unwrap_or_default(),
+            "messageType": file.message_type.into_iter().map(message_json).collect::<Vec<_>>(),
+            "enumType": file.enum_type.into_iter().map(enum_json).collect::<Vec<_>>()
+        })
+    }
+    serde_json::json!({
+        "file": set.file.into_iter().map(file_json).collect::<Vec<_>>()
+    })
 }
 
 fn check_depth(v: &Value, depth: usize) -> Result<(), AuditError> {
@@ -514,8 +609,19 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
                         let required = of.cardinality == "required" || nf.cardinality == "required";
                         finding(
                             &mut out,
-                            "requiredness_changed",
-                            if required { "breaking" } else { "warning" },
+                            if of.cardinality == "repeated" || nf.cardinality == "repeated" {
+                                "repeatedness_changed"
+                            } else {
+                                "requiredness_changed"
+                            },
+                            if required
+                                || of.cardinality == "repeated"
+                                || nf.cardinality == "repeated"
+                            {
+                                "breaking"
+                            } else {
+                                "warning"
+                            },
                             path.clone(),
                             format!(
                                 "cardinality changed from {} to {}",
@@ -691,13 +797,66 @@ mod tests {
         assert_eq!(reuse.old.as_ref().unwrap().name, "old");
         assert_eq!(reuse.new.as_ref().unwrap().number, 7);
     }
+
     #[test]
-    fn parses_protoc_descriptor_json_and_rejects_binary_clearly() {
+    fn report_has_stable_directional_status_and_repeatedness_hazards() {
+        let old = parse(
+            r#"{"package":"p","messages":[{"name":"M","fields":[{"name":"x","number":1,"wire_type":"varint","cardinality":"singular"}]}]}"#,
+        );
+        let new = parse(
+            r#"{"package":"p","messages":[{"name":"M","fields":[{"name":"x","number":1,"wire_type":"varint","cardinality":"repeated"}]}]}"#,
+        );
+        let result = report(&old, &new);
+        assert_eq!(result.old_to_new.status, "breaking");
+        assert_eq!(result.old_to_new.findings[0].code, "repeatedness_changed");
+        assert_eq!(result.new_to_old.direction, "new_to_old");
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.find("old_to_new").unwrap() < json.find("new_to_old").unwrap());
+    }
+
+    #[test]
+    fn enum_addition_is_safe_but_removal_and_number_reuse_are_breaking() {
+        let old = parse(
+            r#"{"package":"p","enums":[{"name":"E","values":[{"name":"ZERO","number":0}]}]}"#,
+        );
+        let added = parse(
+            r#"{"package":"p","enums":[{"name":"E","values":[{"name":"ZERO","number":0},{"name":"ONE","number":1}]}]}"#,
+        );
+        assert_eq!(report(&old, &added).old_to_new.status, "compatible");
+        assert_eq!(report(&old, &added).new_to_old.status, "breaking");
+        let reused = parse(
+            r#"{"package":"p","enums":[{"name":"E","values":[{"name":"ZERO_RENAMED","number":0}]}]}"#,
+        );
+        assert!(analyze(&old, &reused)
+            .iter()
+            .any(|finding| finding.code == "enum_number_reused"));
+    }
+    #[test]
+    fn parses_protoc_json_and_binary_descriptor_sets() {
         let d = parse(
             r#"{"file":[{"package":"p","messageType":[{"name":"M","field":[{"name":"x","number":1,"label":1,"type":5}]}]}]}"#,
         );
         assert_eq!(d.messages["p.M"].fields[&1].kind, "int32");
-        let e = parse_descriptor(&[0xff]).unwrap_err().to_string();
-        assert!(e.contains("binary descriptor sets are not supported"));
+        let binary = prost_types::FileDescriptorSet {
+            file: vec![prost_types::FileDescriptorProto {
+                package: Some("p".into()),
+                message_type: vec![prost_types::DescriptorProto {
+                    name: Some("M".into()),
+                    field: vec![prost_types::FieldDescriptorProto {
+                        name: Some("x".into()),
+                        number: Some(1),
+                        label: Some(prost_types::field_descriptor_proto::Label::Optional as i32),
+                        r#type: Some(prost_types::field_descriptor_proto::Type::Int32 as i32),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let parsed = parse_descriptor(&binary).unwrap();
+        assert_eq!(parsed.messages["p.M"].fields[&1].kind, "int32");
+        assert!(parse_descriptor(&[0xff]).is_err());
     }
 }

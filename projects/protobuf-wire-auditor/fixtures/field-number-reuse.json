@@ -1,0 +1,1 @@
+{"package":"example.v1","messages":[{"name":"Record","fields":[{"name":"id","number":1,"wire_type":"varint","cardinality":"singular"},{"name":"state","number":2,"wire_type":"varint","cardinality":"singular"}]}],"enums":[{"name":"State","values":[{"name":"UNKNOWN","number":0},{"name":"READY","number":1}]}]}

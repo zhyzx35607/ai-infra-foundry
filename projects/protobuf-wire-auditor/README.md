@@ -12,12 +12,15 @@ Options include `--input FILE`, `--hex` for textual hex on stdin, `--max-bytes N
 
 ## Descriptor compatibility
 
-Compare old and new Protocol Buffers descriptor JSON with a deterministic, path-qualified compatibility report. The parser accepts the JSON representation of a `google.protobuf.FileDescriptorSet` (`file`, `messageType`, `field`, `enumType`, `nestedType`) and normalized descriptor JSON (`package`, `messages`, `fields`, `enums`). Binary descriptor sets are rejected explicitly; convert them to JSON first.
+Compare old and new Protocol Buffers descriptor sets with a deterministic, path-qualified compatibility report. The parser accepts binary `FileDescriptorSet` inputs, the JSON representation of a `google.protobuf.FileDescriptorSet` (`file`, `messageType`, `field`, `enumType`, `nestedType`), and normalized descriptor JSON (`package`, `messages`, `fields`, `enums`). Each input is capped at 32 MiB and declarations are capped at 200,000.
 
 ```sh
 cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare projects/protobuf-wire-auditor/fixtures/baseline.json --candidate projects/protobuf-wire-auditor/fixtures/breaking.json
+cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare baseline.pb --candidate candidate.pb
+cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare projects/protobuf-wire-auditor/fixtures/baseline.json --candidate projects/protobuf-wire-auditor/fixtures/compatible.json
+bash projects/protobuf-wire-auditor/fixtures-check.sh
 cargo test --manifest-path projects/protobuf-wire-auditor/Cargo.toml
 cargo clippy --manifest-path projects/protobuf-wire-auditor/Cargo.toml --all-targets -- -D warnings
 ```
 
-Each finding has a stable `code`, `severity`, fully qualified `path`, actionable message, and nullable `old`/`new` field contexts. The parser caps each JSON input at 32 MiB, nesting at 128, and declarations at 200,000. Parse and resource-limit errors exit with status 2. Findings cover field-number reuse, removals, wire-family and requiredness changes, oneof changes, required field additions, and enum number reuse/removal/renumbering.
+The JSON report contains `old_to_new` and `new_to_old` results, each with a machine-readable `status`, a boolean `compatible`, and stable findings. Each finding has a `code`, `severity`, fully qualified `path`, actionable message, and nullable `old`/`new` field contexts. The parser caps nesting at 128. Parse and resource-limit errors exit with status 2. Findings cover field-number reuse, removals, wire-family and cardinality changes, oneof changes, required field additions, and enum number reuse/removal/renumbering.

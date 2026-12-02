@@ -172,8 +172,8 @@ fn run_compare(args: &[String]) -> Result<(), i32> {
     })?;
     println!(
         "{}",
-        serde_json::to_string_pretty(&protobuf_wire_auditor::compat::analyze(&old, &new))
-            .expect("finding serialization")
+        serde_json::to_string_pretty(&protobuf_wire_auditor::compat::report(&old, &new))
+            .expect("report serialization")
     );
     Ok(())
 }
