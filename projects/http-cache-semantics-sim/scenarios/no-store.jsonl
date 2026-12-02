@@ -1,0 +1,2 @@
+{"type":"fetch","at":0,"request":{"key":"/private"},"response":{"status":200,"directives":{"no_store":true,"max_age":100},"date":0,"bytes":40}}
+{"type":"fetch","at":1,"request":{"key":"/private"},"response":{"status":200,"directives":{"no_store":true},"date":1,"bytes":40}}

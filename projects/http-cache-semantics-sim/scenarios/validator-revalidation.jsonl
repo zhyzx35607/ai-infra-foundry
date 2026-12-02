@@ -1,0 +1,2 @@
+{"type":"fetch","at":0,"request":{"key":"/item"},"response":{"status":200,"directives":{"max_age":5},"date":0,"etag":"\"v1\"","bytes":80}}
+{"type":"fetch","at":8,"request":{"key":"/item"},"response":{"status":304,"directives":{"max_age":20},"date":8,"bytes":0}}

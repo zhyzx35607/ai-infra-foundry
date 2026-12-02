@@ -1,0 +1,2 @@
+{"type":"fetch","at":0,"request":{"key":"/fresh"},"response":{"status":200,"directives":{"max_age":30},"date":0,"bytes":120}}
+{"type":"fetch","at":10,"request":{"key":"/fresh"},"response":{"status":200,"bytes":0}}
