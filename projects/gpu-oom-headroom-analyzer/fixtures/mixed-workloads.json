@@ -1,0 +1,37 @@
+{
+  "devices": [
+    { "id": "gpu0", "capacity_bytes": 17179869184, "allocator_reserve_fraction": 0.08 },
+    { "id": "gpu1", "capacity_bytes": 8589934592, "allocator_reserve_fraction": 0.05 }
+  ],
+  "workloads": [
+    {
+      "id": "chat-7b",
+      "model_tensors": [
+        { "id": "layer-weights-a", "device_id": "gpu0", "elements": 3000000000, "precision": "fp16" },
+        { "id": "layer-weights-b", "device_id": "gpu1", "elements": 500000000, "precision": "fp16" }
+      ],
+      "request_shape": {
+        "batch_size": 1,
+        "input_tokens": 2048,
+        "output_tokens": 512,
+        "activation_bytes_per_token": 1048576,
+        "workspace_bytes_per_request": 536870912
+      },
+      "concurrency": 4
+    },
+    {
+      "id": "embedder",
+      "model_tensors": [
+        { "id": "embedding-weights", "device_id": "gpu1", "elements": 1200000000, "precision": "fp8" }
+      ],
+      "request_shape": {
+        "batch_size": 8,
+        "input_tokens": 256,
+        "output_tokens": 1,
+        "activation_bytes_per_token": 65536,
+        "workspace_bytes_per_request": 67108864
+      },
+      "concurrency": 3
+    }
+  ]
+}
