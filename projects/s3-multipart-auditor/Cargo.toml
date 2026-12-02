@@ -1,0 +1,14 @@
+[package]
+name = "s3-multipart-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded metadata auditor for S3 multipart uploads"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "s3-multipart-auditor"
+path = "src/main.rs"
