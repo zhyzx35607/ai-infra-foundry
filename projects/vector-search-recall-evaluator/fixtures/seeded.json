@@ -1,0 +1,16 @@
+{
+  "metric": "squared_euclidean",
+  "vectors": [
+    {"id": "a", "values": [0, 0]},
+    {"id": "b", "values": [1, 0]},
+    {"id": "c", "values": [-1, 0]}
+  ],
+  "queries": [{"id": "q", "values": [0, 0]}],
+  "sweeps": [{
+    "name": "seeded-k2",
+    "k": 2,
+    "results": [{"query_id": "q", "ids": ["a", "c"]}],
+    "latency_us": [4, 2],
+    "index_bytes": 128
+  }]
+}
