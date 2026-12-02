@@ -1,0 +1,13 @@
+{
+  "cost_model": {"launch_us": 5.0, "bandwidth_gb_s": 1000.0, "register_budget": 256},
+  "nodes": [
+    {"id":"x","op":"input","shape":[32,128],"dtype":"f16","layout":"contiguous"},
+    {"id":"scale","op":"scale","shape":[32,128],"dtype":"f16","layout":"contiguous","inputs":["x"]},
+    {"id":"mask","op":"mask","shape":[32,128],"dtype":"f16","layout":"contiguous","inputs":["scale"]},
+    {"id":"residual","op":"input","shape":[32,128],"dtype":"f16","layout":"contiguous"},
+    {"id":"norm","op":"rms_norm","shape":[32,128],"dtype":"f16","layout":"contiguous","inputs":["residual"],"fusion_boundary":true},
+    {"id":"gelu","op":"gelu","shape":[32,128],"dtype":"f16","layout":"contiguous","inputs":["norm"]},
+    {"id":"attention","op":"input","shape":[32,128],"dtype":"f16","layout":"contiguous"},
+    {"id":"softmax","op":"softmax","shape":[32,128],"dtype":"f16","layout":"contiguous","inputs":["attention"]}
+  ]
+}
