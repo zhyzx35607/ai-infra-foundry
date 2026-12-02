@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_DIMENSION: usize = 2_000_000;
+pub const MAX_HISTOGRAM_CELLS: usize = 2_000_000;
+pub const MAX_PROJECTIONS: usize = 1024;
+pub const MAX_LINE_BYTES: usize = 1_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Moments {
@@ -98,10 +102,11 @@ impl Summary {
         seed: u64,
     ) -> Result<Self, String> {
         if dimension == 0
+            || dimension > MAX_DIMENSION
             || bins < 2
             || dimension.checked_mul(bins).is_none()
-            || dimension * bins > 2_000_000
-            || projection_count > 1024
+            || dimension * bins > MAX_HISTOGRAM_CELLS
+            || projection_count > MAX_PROJECTIONS
         {
             return Err("dimension, bins, or projection count exceeds supported limits".into());
         }
@@ -306,6 +311,7 @@ pub fn compare(r: &Summary, c: &Summary, p: &Policy) -> Result<Report, String> {
     })
 }
 pub fn validate_summary(s: &Summary) -> Result<(), String> {
+    let bins = s.histograms.first().map_or(0, |h| h.counts.len());
     if s.schema_version != SCHEMA_VERSION {
         return Err(format!(
             "unsupported summary schema version {}",
@@ -316,7 +322,11 @@ pub fn validate_summary(s: &Summary) -> Result<(), String> {
         || s.dimensions.len() != s.dimension
         || s.histograms.len() != s.dimension
         || s.projection.len() != s.projection_count
-        || s.projection_count > 1024
+        || s.dimension > MAX_DIMENSION
+        || s.projection_count > MAX_PROJECTIONS
+        || s.dimension.checked_mul(bins).is_none()
+        || s.dimension * bins > MAX_HISTOGRAM_CELLS
+        || s.dimensions.iter().any(|m| !m.mean.is_finite() || !m.variance().is_finite())
     {
         return Err("invalid summary shape".into());
     }
@@ -326,6 +336,9 @@ pub fn validate_summary(s: &Summary) -> Result<(), String> {
     {
         return Err("invalid summary histogram configuration".into());
     }
+    if s.histograms.iter().any(|h| h.counts.len() != bins) {
+        return Err("inconsistent summary histogram shapes".into());
+    }
     Ok(())
 }
 pub fn ingest<R: BufRead>(
@@ -334,12 +347,14 @@ pub fn ingest<R: BufRead>(
     max_samples: u64,
     max_line_bytes: usize,
 ) -> Result<u64, String> {
+    let max_line_bytes = max_line_bytes.min(MAX_LINE_BYTES);
     let mut rows = 0;
-    for (line_no, line) in reader.lines().enumerate() {
+    for (line_no, line) in reader.split(b'\n').enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         if line.len() > max_line_bytes {
             return Err(format!("line {} exceeds byte limit", line_no + 1));
         }
+        let line = String::from_utf8(line).map_err(|e| format!("line {}: {e}", line_no + 1))?;
         if line.trim().is_empty() {
             continue;
         }
