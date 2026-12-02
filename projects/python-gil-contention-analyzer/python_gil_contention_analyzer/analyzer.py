@@ -58,10 +58,10 @@ def analyze(events: list[Event]) -> dict[str, Any]:
         record["hold_ns"] += span
         record["hold_samples_ns"].append(span)
         contenders = runnable - {tid}
-        overlap_by_thread = {
-            contender: _duration(max(start, runnable_since.get(contender, start)), end)
-            for contender in contenders
-        }
+        overlap_by_thread = {}
+        for contender in contenders:
+            runnable_start = runnable_since.get(contender, start)
+            overlap_by_thread[contender] = _duration(max(start, runnable_start), end)
         overlap = sum(overlap_by_thread.values())
         record["overlap_ns"] += overlap
         add_interval(tid, "gil_hold", start, end, region, contending_threads=len(contenders), overlap_ns=overlap)
@@ -70,6 +70,20 @@ def analyze(events: list[Event]) -> dict[str, Any]:
             regions[str(tid)][region]["overlap_ns"] += overlap
         for contender in contenders:
             thread(contender)["handoffs"] += 1
+            if contender in pending:
+                thread(contender)["overlap_ns"] += overlap_by_thread[contender]
+                _, wait_region = pending[contender]
+                if wait_region:
+                    regions[str(contender)][wait_region]["overlap_ns"] += overlap_by_thread[contender]
+                if overlap_by_thread[contender]:
+                    add_interval(
+                        contender,
+                        "gil_wait",
+                        pending[contender][0],
+                        end,
+                        wait_region,
+                        overlap_ns=overlap_by_thread[contender],
+                    )
 
     for _, event in ordered:
         now = event.timestamp_ns
@@ -91,6 +105,15 @@ def analyze(events: list[Event]) -> dict[str, Any]:
             if run_start is not None:
                 add_interval(tid, "runnable", run_start, now)
             blocked_starts.setdefault(tid, now)
+            if tid in pending:
+                wait_start, region = pending.pop(tid)
+                wait = _duration(wait_start, now)
+                thread(tid)["wait_ns"] += wait
+                thread(tid)["wait_samples_ns"].append(wait)
+                add_interval(tid, "gil_wait", wait_start, now, region)
+                if region:
+                    regions[str(tid)][region]["wait_ns"] += wait
+                diagnostics.append({"code": "abandoned_wait", "timestamp_ns": now, "thread_id": tid})
             if owner and owner[0] == tid:
                 close_owner(owner, now)
                 owner = None
@@ -104,6 +127,7 @@ def analyze(events: list[Event]) -> dict[str, Any]:
                 owner = (tid, now, region)
                 waits[tid].append(_duration(at, now))
                 thread(tid)["wait_ns"] += _duration(at, now)
+                thread(tid)["wait_samples_ns"].append(_duration(at, now))
         elif event.event == "release":
             if owner and owner[0] == tid:
                 close_owner(owner, now)
@@ -121,7 +145,13 @@ def analyze(events: list[Event]) -> dict[str, Any]:
                 thread(tid)["blocked_ns"] += _duration(start, now)
                 add_interval(tid, "blocked", start, now)
             if tid in pending:
-                pending.pop(tid)
+                wait_start, region = pending.pop(tid)
+                wait = _duration(wait_start, now)
+                thread(tid)["wait_ns"] += wait
+                thread(tid)["wait_samples_ns"].append(wait)
+                add_interval(tid, "gil_wait", wait_start, now, region)
+                if region:
+                    regions[str(tid)][region]["wait_ns"] += wait
                 diagnostics.append({"code": "incomplete_wait", "timestamp_ns": now, "thread_id": tid})
             if owner and owner[0] == tid:
                 close_owner(owner, now)
@@ -129,14 +159,15 @@ def analyze(events: list[Event]) -> dict[str, Any]:
         if owner is None and pending:
             next_tid = min(pending, key=lambda item: (pending[item][0], item))
             at, region = pending.pop(next_tid)
-            owner = (next_tid, now, region)
             wait = _duration(at, now)
             waits[next_tid].append(wait)
             thread(next_tid)["wait_ns"] += wait
+            thread(next_tid)["wait_samples_ns"].append(wait)
             if wait:
                 add_interval(next_tid, "gil_wait", at, now, region)
                 if region:
                     regions[str(next_tid)][region]["wait_ns"] += wait
+            owner = (next_tid, now, region)
     for tid, start in runnable_since.items():
         add_interval(tid, "runnable", start, trace_end)
         diagnostics.append({"code": "incomplete_runnable", "timestamp_ns": trace_end, "thread_id": tid})
@@ -157,6 +188,8 @@ def analyze(events: list[Event]) -> dict[str, Any]:
         diagnostics.append({"code": "incomplete_hold", "timestamp_ns": trace_end, "thread_id": owner[0]})
 
     for tid, record in threads.items():
+        record["wait_samples_ns"] = sorted(record["wait_samples_ns"])
+        record["hold_samples_ns"] = sorted(record["hold_samples_ns"])
         record["wait_p50_ns"] = _percentile(record["wait_samples_ns"], 0.50)
         record["wait_p95_ns"] = _percentile(record["wait_samples_ns"], 0.95)
         record["hold_p50_ns"] = _percentile(record["hold_samples_ns"], 0.50)
