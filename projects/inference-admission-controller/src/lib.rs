@@ -1,84 +1,430 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub id: String,
     pub tenant: String,
-    pub at: u64,
-    #[serde(default)]
-    pub deadline: u64,
     pub prompt_tokens: u64,
-    pub generation_tokens: u64,
-    pub service_seconds: u64,
+    pub max_generation_tokens: u64,
+    /// Positive values are higher priority; zero is the normal priority.
     #[serde(default)]
-    pub priority: bool,
+    pub priority: i32,
 }
-impl Request {
-    fn cost(&self) -> Option<u64> { self.prompt_tokens.checked_add(self.generation_tokens) }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenantBudget {
+    pub token_limit: u64,
+    pub max_context_tokens: u64,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TenantLimit { pub budget: u64, #[serde(default)] pub reserved: u64 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Config {
-    pub capacity: usize,
-    #[serde(default)] pub queue_capacity: usize,
-    #[serde(default)] pub reserved_capacity: usize,
-    pub tenants: BTreeMap<String, TenantLimit>,
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Capacity {
+    pub total_tokens: u64,
+    pub estimated_tokens_per_second: u64,
 }
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct Decision {
-    pub id: String, pub tenant: String, pub at: u64, pub status: String,
-    pub reason: String, pub cost: u64,
-    #[serde(skip_serializing_if="Option::is_none")] pub start: Option<u64>,
-    #[serde(skip_serializing_if="Option::is_none")] pub finish: Option<u64>,
-    #[serde(skip_serializing_if="Option::is_none")] pub reservation: Option<String>,
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePolicy {
+    Queue,
+    Reject,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct Summary { pub queue_peak: usize, pub in_flight: usize, pub used_by_tenant: BTreeMap<String,u64>, pub budget_by_tenant: BTreeMap<String,u64> }
-#[derive(Clone, Debug, Serialize)]
-pub struct Report { pub decisions: Vec<Decision>, pub summary: Summary, pub accepted: usize, pub deferred: usize, pub rejected: usize, pub deadline_outcomes: usize, pub budget_utilization: BTreeMap<String,f64> }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum TraceRow { Config { config: Config }, Request { request: Request } }
-#[derive(Clone, Debug, Deserialize)]
-pub struct Workload { pub config: Config, pub requests: Vec<Request> }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "decision", content = "detail")]
+pub enum Admission {
+    Admitted { reservation_id: u64 },
+    Queued { estimated_wait_seconds: u64 },
+    Rejected { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Active,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Utilization {
+    pub reserved_tokens: u64,
+    pub peak_reserved_tokens: u64,
+    pub active_reservations: usize,
+    pub completed_reservations: usize,
+    pub cancelled_reservations: usize,
+    pub queued_requests: usize,
+}
+
 #[derive(Clone, Debug)]
-struct Job { finish: u64, tenant: String, cost: u64 }
-
-pub fn replay(config: &Config, requests: &[Request]) -> Result<Report, String> {
-    if config.capacity == 0 || config.reserved_capacity > config.capacity || config.tenants.is_empty() || config.tenants.iter().any(|(n,l)| n.is_empty() || l.reserved > l.budget) { return Err("invalid configuration".into()); }
-    let mut ordered: Vec<(usize,&Request)> = requests.iter().enumerate().collect();
-    let mut seen = BTreeSet::new();
-    for (i,r) in &ordered {
-        if r.id.is_empty() || !seen.insert(r.id.as_str()) || r.at > i64::MAX as u64 || r.deadline > i64::MAX as u64 || r.service_seconds == 0 || r.cost().unwrap_or(0)==0 || !config.tenants.contains_key(&r.tenant) { return Err(format!("invalid request at index {i}")); }
-    }
-    ordered.sort_by_key(|(i,r)| (r.at,*i));
-    let last_at=ordered.iter().map(|(_,r)|r.at).max().unwrap_or(0);
-    let mut jobs: Vec<Job>=Vec::new(); let mut used=BTreeMap::<String,u64>::new(); let mut decisions=Vec::new(); let mut queue_peak=0;
-    for (_,r) in ordered {
-        jobs.retain(|j| { if j.finish<=r.at { let v=used.get_mut(&j.tenant).expect("tenant usage"); *v-=j.cost; false } else { true } });
-        let limit=&config.tenants[&r.tenant];
-        let slots=if r.priority {config.capacity} else {config.capacity.saturating_sub(config.reserved_capacity).max(1)};
-        let start=if jobs.len()<slots {r.at} else {jobs.iter().map(|j|j.finish).min().unwrap_or(r.at)};
-        let queued=start>r.at; if queued {queue_peak=queue_peak.max(jobs.len().saturating_sub(slots)+1);}
-        let cost=r.cost().ok_or_else(||"token count overflow".to_string())?;
-        let finish=start.checked_add(r.service_seconds).ok_or_else(||"time overflow".to_string())?;
-        let (status,reason,accepted)=if queued && jobs.len().saturating_sub(slots)>=config.queue_capacity {("reject","queue_full",false)} else if r.deadline>0 && finish>r.deadline {("defer","deadline",false)} else if cost>limit.budget.saturating_sub(*used.get(&r.tenant).unwrap_or(&0)) {("reject","tenant_budget",false)} else {("accept",if queued{"queued_for_capacity"}else if jobs.len()>=config.capacity-config.reserved_capacity {"reserved_capacity_borrowed"}else{"capacity_available"},true)};
-        if accepted { *used.entry(r.tenant.clone()).or_default()+=cost; jobs.push(Job{finish,tenant:r.tenant.clone(),cost}); }
-        decisions.push(Decision{id:r.id.clone(),tenant:r.tenant.clone(),at:r.at,status:status.into(),reason:reason.into(),cost,start:if accepted||reason=="deadline"{Some(start)}else{None},finish:if accepted||reason=="deadline"{Some(finish)}else{None},reservation:accepted.then(||r.id.clone())});
-    }
-    jobs.retain(|j| {if j.finish<=last_at {let v=used.get_mut(&j.tenant).expect("tenant usage");*v-=j.cost;false}else{true}});
-    let budget_by_tenant=config.tenants.iter().map(|(k,v)|(k.clone(),v.budget)).collect::<BTreeMap<_,_>>();
-    let budget_utilization=budget_by_tenant.iter().map(|(k,b)|(k.clone(),if *b==0 {0.0}else{*used.get(k).unwrap_or(&0) as f64 / *b as f64})).collect();
-    let accepted=decisions.iter().filter(|d|d.status=="accept").count(); let deferred=decisions.iter().filter(|d|d.status=="defer").count(); let rejected=decisions.iter().filter(|d|d.status=="reject").count(); let deadline_outcomes=decisions.iter().filter(|d|d.reason=="deadline").count();
-    Ok(Report{decisions,summary:Summary{queue_peak,in_flight:jobs.len(),used_by_tenant:used,budget_by_tenant},accepted,deferred,rejected,deadline_outcomes,budget_utilization})
+struct Reservation {
+    tenant: String,
+    amount: u64,
+    prompt_tokens: u64,
+    generation: u64,
+    priority: bool,
+    state: State,
 }
 
-#[cfg(test)] mod tests {
+#[derive(Default)]
+struct Ledger {
+    next_id: u64,
+    reservations: BTreeMap<u64, Reservation>,
+    tenant_reserved: BTreeMap<String, u64>,
+    queued: Vec<Request>,
+    reserved: u64,
+    priority_reserved: u64,
+    peak: u64,
+}
+
+#[derive(Clone)]
+pub struct Controller {
+    inner: Arc<Mutex<Ledger>>,
+    budgets: BTreeMap<String, TenantBudget>,
+    capacity: Capacity,
+    policy: QueuePolicy,
+}
+
+impl Controller {
+    pub fn new(
+        budgets: BTreeMap<String, TenantBudget>,
+        capacity: Capacity,
+        policy: QueuePolicy,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Ledger {
+                next_id: 1,
+                ..Ledger::default()
+            })),
+            budgets,
+            capacity,
+            policy,
+        }
+    }
+
+    pub fn admit(&self, request: Request) -> Admission {
+        let Some(budget) = self.budgets.get(&request.tenant) else {
+            return Admission::Rejected {
+                reason: "unknown_tenant".into(),
+            };
+        };
+        let Some(total) = request
+            .prompt_tokens
+            .checked_add(request.max_generation_tokens)
+        else {
+            return Admission::Rejected {
+                reason: "token_count_overflow".into(),
+            };
+        };
+        if total > budget.max_context_tokens {
+            return Admission::Rejected {
+                reason: "context_limit".into(),
+            };
+        }
+        if total > budget.token_limit {
+            return Admission::Rejected {
+                reason: "tenant_budget".into(),
+            };
+        }
+
+        let mut ledger = self.inner.lock().expect("ledger poisoned");
+        let tenant_used = ledger
+            .tenant_reserved
+            .get(&request.tenant)
+            .copied()
+            .unwrap_or(0);
+        let tenant_fits = tenant_used
+            .checked_add(total)
+            .is_some_and(|n| n <= budget.token_limit);
+        // Priority may claim all physical capacity. Normal traffic is limited to the
+        // capacity left after the currently active higher-priority reservations.
+        let available = if request.priority > 0 {
+            self.capacity.total_tokens
+        } else {
+            self.capacity
+                .total_tokens
+                .saturating_sub(ledger.priority_reserved)
+        };
+        let capacity_fits = ledger
+            .reserved
+            .checked_add(total)
+            .is_some_and(|n| n <= available);
+        if !tenant_fits || !capacity_fits {
+            return self.wait_or_reject(&mut ledger, request, total);
+        }
+
+        let Some(next_id) = ledger.next_id.checked_add(1) else {
+            return Admission::Rejected {
+                reason: "reservation_id_exhausted".into(),
+            };
+        };
+        let id = ledger.next_id;
+        ledger.next_id = next_id;
+        ledger.reserved += total;
+        if request.priority > 0 {
+            ledger.priority_reserved += total;
+        }
+        ledger.peak = ledger.peak.max(ledger.reserved);
+        *ledger
+            .tenant_reserved
+            .entry(request.tenant.clone())
+            .or_default() += total;
+        ledger.reservations.insert(
+            id,
+            Reservation {
+                tenant: request.tenant,
+                amount: total,
+                prompt_tokens: request.prompt_tokens,
+                generation: request.max_generation_tokens,
+                priority: request.priority > 0,
+                state: State::Active,
+            },
+        );
+        Admission::Admitted { reservation_id: id }
+    }
+
+    fn wait_or_reject(&self, ledger: &mut Ledger, request: Request, total: u64) -> Admission {
+        match self.policy {
+            QueuePolicy::Reject => Admission::Rejected {
+                reason: "capacity_unavailable".into(),
+            },
+            QueuePolicy::Queue => {
+                let rate = self.capacity.estimated_tokens_per_second.max(1);
+                let wait = ledger
+                    .reserved
+                    .saturating_add(total)
+                    .saturating_sub(self.capacity.total_tokens)
+                    .div_ceil(rate);
+                ledger.queued.push(request);
+                Admission::Queued {
+                    estimated_wait_seconds: wait,
+                }
+            }
+        }
+    }
+
+    /// Complete an active reservation, releasing unused generation allowance.
+    /// Repeated completion or completion after cancellation returns false.
+    pub fn complete(&self, id: u64, generated: u64) -> bool {
+        let mut ledger = self.inner.lock().expect("ledger poisoned");
+        let Some(reservation) = ledger.reservations.get_mut(&id) else {
+            return false;
+        };
+        if reservation.state != State::Active {
+            return false;
+        }
+        let actual = reservation.prompt_tokens + generated.min(reservation.generation);
+        let release = reservation.amount - actual;
+        reservation.amount = actual;
+        reservation.state = State::Completed;
+        let tenant = reservation.tenant.clone();
+        let priority = reservation.priority;
+        ledger.reserved -= release;
+        if priority {
+            ledger.priority_reserved -= release;
+        }
+        subtract_tenant(&mut ledger, &tenant, release);
+        true
+    }
+
+    /// Cancel an active reservation and release all reserved tokens.
+    /// Repeated cancellation or cancellation after completion returns false.
+    pub fn cancel(&self, id: u64) -> bool {
+        let mut ledger = self.inner.lock().expect("ledger poisoned");
+        let Some(reservation) = ledger.reservations.get_mut(&id) else {
+            return false;
+        };
+        if reservation.state != State::Active {
+            return false;
+        }
+        reservation.state = State::Cancelled;
+        let amount = reservation.amount;
+        let tenant = reservation.tenant.clone();
+        let priority = reservation.priority;
+        ledger.reserved -= amount;
+        if priority {
+            ledger.priority_reserved -= amount;
+        }
+        subtract_tenant(&mut ledger, &tenant, amount);
+        true
+    }
+
+    pub fn state(&self, id: u64) -> Option<State> {
+        self.inner
+            .lock()
+            .ok()?
+            .reservations
+            .get(&id)
+            .map(|r| r.state)
+    }
+
+    pub fn utilization(&self) -> Utilization {
+        let ledger = self.inner.lock().expect("ledger poisoned");
+        Utilization {
+            reserved_tokens: ledger.reserved,
+            peak_reserved_tokens: ledger.peak,
+            active_reservations: ledger
+                .reservations
+                .values()
+                .filter(|r| r.state == State::Active)
+                .count(),
+            completed_reservations: ledger
+                .reservations
+                .values()
+                .filter(|r| r.state == State::Completed)
+                .count(),
+            cancelled_reservations: ledger
+                .reservations
+                .values()
+                .filter(|r| r.state == State::Cancelled)
+                .count(),
+            queued_requests: ledger.queued.len(),
+        }
+    }
+
+    pub fn queued(&self) -> Vec<Request> {
+        self.inner.lock().expect("ledger poisoned").queued.clone()
+    }
+}
+
+fn subtract_tenant(ledger: &mut Ledger, tenant: &str, amount: u64) {
+    if let Some(used) = ledger.tenant_reserved.get_mut(tenant) {
+        *used -= amount;
+        if *used == 0 {
+            ledger.tenant_reserved.remove(tenant);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
-    fn config()->Config { Config{capacity:1,queue_capacity:1,reserved_capacity:0,tenants:BTreeMap::from([("a".into(),TenantLimit{budget:10,reserved:0})])} }
-    fn req(id:&str,at:u64,deadline:u64,cost:u64)->Request {Request{id:id.into(),tenant:"a".into(),at,deadline,prompt_tokens:cost,generation_tokens:0,service_seconds:5,priority:false}}
-    #[test] fn queue_deadline_and_budget_are_reported() {let r=replay(&config(),&[req("first",0,0,4),req("late",0,2,1),req("budget",1,0,7)]).unwrap();assert_eq!((r.accepted,r.deferred,r.rejected),(1,1,1));assert_eq!(r.decisions[1].reason,"deadline");assert_eq!(r.decisions[2].reason,"tenant_budget");}
-    #[test] fn orders_arrivals_stably_and_rejects_bad_input() {let mut later=req("later",4,0,1);later.service_seconds=1;let r=replay(&config(),&[later,req("earlier",0,0,1)]).unwrap();assert_eq!(r.decisions[0].id,"earlier");assert!(replay(&config(),&[req("bad",0,0,0)]).is_err());}
+    use std::thread;
+
+    fn controller(capacity: u64, policy: QueuePolicy) -> Controller {
+        Controller::new(
+            BTreeMap::from([
+                (
+                    "t".into(),
+                    TenantBudget {
+                        token_limit: 100,
+                        max_context_tokens: 80,
+                    },
+                ),
+                (
+                    "small".into(),
+                    TenantBudget {
+                        token_limit: 20,
+                        max_context_tokens: 10,
+                    },
+                ),
+            ]),
+            Capacity {
+                total_tokens: capacity,
+                estimated_tokens_per_second: 10,
+            },
+            policy,
+        )
+    }
+    fn req(tenant: &str, prompt: u64, generation: u64, priority: i32) -> Request {
+        Request {
+            id: "r".into(),
+            tenant: tenant.into(),
+            prompt_tokens: prompt,
+            max_generation_tokens: generation,
+            priority,
+        }
+    }
+    fn admitted(decision: Admission) -> u64 {
+        match decision {
+            Admission::Admitted { reservation_id } => reservation_id,
+            other => panic!("expected admission, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforces_context_budget_and_priority_capacity() {
+        let c = controller(100, QueuePolicy::Reject);
+        assert_eq!(
+            c.admit(req("small", 6, 5, 0)),
+            Admission::Rejected {
+                reason: "context_limit".into()
+            }
+        );
+        assert_eq!(
+            c.admit(req("missing", 1, 1, 0)),
+            Admission::Rejected {
+                reason: "unknown_tenant".into()
+            }
+        );
+
+        let c = controller(100, QueuePolicy::Reject);
+        let _normal = admitted(c.admit(req("t", 80, 0, 0)));
+        assert_eq!(
+            c.admit(req("t", 20, 0, 1)),
+            Admission::Admitted { reservation_id: 2 }
+        );
+        assert_eq!(
+            c.admit(req("t", 1, 0, 0)),
+            Admission::Rejected {
+                reason: "capacity_unavailable".into()
+            }
+        );
+        assert!(c.cancel(1));
+        assert_eq!(
+            c.admit(req("t", 1, 0, 0)),
+            Admission::Admitted { reservation_id: 3 }
+        );
+    }
+
+    #[test]
+    fn completion_and_cancellation_are_idempotent_and_counted() {
+        let c = controller(100, QueuePolicy::Reject);
+        let completed = admitted(c.admit(req("t", 20, 30, 0)));
+        let cancelled = admitted(c.admit(req("t", 10, 5, 0)));
+        assert!(c.complete(completed, 7));
+        assert!(!c.complete(completed, 7));
+        assert!(!c.cancel(completed));
+        assert!(c.cancel(cancelled));
+        assert!(!c.cancel(cancelled));
+        assert!(!c.complete(cancelled, 0));
+        assert_eq!(c.state(completed), Some(State::Completed));
+        assert_eq!(c.state(cancelled), Some(State::Cancelled));
+        assert_eq!(
+            c.utilization(),
+            Utilization {
+                reserved_tokens: 27,
+                peak_reserved_tokens: 65,
+                active_reservations: 0,
+                completed_reservations: 1,
+                cancelled_reservations: 1,
+                queued_requests: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn concurrent_admission_never_oversubscribes() {
+        let c = controller(100, QueuePolicy::Reject);
+        let workers: Vec<_> = (0..20)
+            .map(|_| {
+                let c = c.clone();
+                thread::spawn(move || c.admit(req("t", 10, 0, 0)))
+            })
+            .collect();
+        let admitted_count = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|result| matches!(result, Admission::Admitted { .. }))
+            .count();
+        let usage = c.utilization();
+        assert_eq!(admitted_count, 10);
+        assert_eq!(usage.reserved_tokens, 100);
+        assert_eq!(usage.active_reservations, 10);
+        assert_eq!(usage.peak_reserved_tokens, 100);
+    }
 }
