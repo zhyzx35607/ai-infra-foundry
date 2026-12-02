@@ -1,0 +1,17 @@
+[package]
+name = "http-cache-policy-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Offline HTTP cache freshness and validation policy evaluator"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[lib]
+name = "http_cache_policy_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "http-cache-policy-engine"
+path = "src/main.rs"
