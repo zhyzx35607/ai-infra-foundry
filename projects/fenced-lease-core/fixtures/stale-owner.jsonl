@@ -1,0 +1,5 @@
+{"event":"acquire","at":0,"owner":"owner-a","ttl":5}
+{"event":"write","at":1,"token":1,"key":"account","value":"before-pause"}
+{"event":"acquire","at":6,"owner":"owner-b","ttl":5}
+{"event":"write","at":7,"token":1,"key":"account","value":"delayed-stale-write"}
+{"event":"write","at":8,"token":2,"key":"account","value":"current-owner-write"}
