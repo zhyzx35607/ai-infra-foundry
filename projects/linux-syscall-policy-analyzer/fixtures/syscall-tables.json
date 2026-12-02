@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "architectures": {
+    "x86_64": { "0": "read", "1": "write", "2": "open", "3": "close", "60": "exit" },
+    "aarch64": { "56": "openat", "63": "read", "64": "write", "93": "exit" }
+  }
+}

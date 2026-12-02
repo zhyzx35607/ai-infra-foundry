@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "architectures": [
+    { "architecture": "x86_64", "allowed": [0, 1, 3, 60, 999], "denied": [2] },
+    { "architecture": "aarch64", "allowed": [63, 64, 93, 999], "denied": [56] }
+  ]
+}
