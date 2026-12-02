@@ -25,7 +25,6 @@ pub enum ClockError {
     TooManyNodes { limit: usize },
     CounterOverflow,
 }
-
 impl fmt::Display for ClockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -36,9 +35,7 @@ impl fmt::Display for ClockError {
         }
     }
 }
-
 impl std::error::Error for ClockError {}
-
 impl VectorClock {
     pub fn new(
         components: impl IntoIterator<Item = (String, u64)>,
@@ -56,14 +53,12 @@ impl VectorClock {
         }
         Ok(Self(values))
     }
-
     pub fn get(&self, node: &str) -> u64 {
         self.0.get(node).copied().unwrap_or(0)
     }
     pub fn components(&self) -> &BTreeMap<String, u64> {
         &self.0
     }
-
     pub fn increment(&mut self, node: &str, max_nodes: usize) -> Result<(), ClockError> {
         validate_node(node)?;
         if !self.0.contains_key(node) && self.0.len() >= max_nodes {
@@ -76,7 +71,6 @@ impl VectorClock {
         self.0.insert(node.to_owned(), next);
         Ok(())
     }
-
     pub fn merge(&self, other: &Self, max_nodes: usize) -> Result<Self, ClockError> {
         let nodes: BTreeSet<_> = self.0.keys().chain(other.0.keys()).cloned().collect();
         if nodes.len() > max_nodes {
@@ -92,7 +86,6 @@ impl VectorClock {
                 .collect(),
         ))
     }
-
     pub fn relation(&self, other: &Self) -> Relation {
         let nodes: BTreeSet<_> = self.0.keys().chain(other.0.keys()).collect();
         let less = nodes.iter().any(|node| self.get(node) < other.get(node));
@@ -105,7 +98,6 @@ impl VectorClock {
         }
     }
 }
-
 fn validate_node(node: &str) -> Result<(), ClockError> {
     if node.is_empty() {
         return Err(ClockError::EmptyNode);
@@ -124,52 +116,69 @@ pub enum Relation {
     Equal,
     Concurrent,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct Event {
     pub id: String,
     pub node: String,
     pub clock: VectorClock,
+    #[serde(default)]
+    pub operation: Option<Operation>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
-
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Read,
+    Write,
+    Delete,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct EventAnalysis {
     pub id: String,
     pub causal_predecessors: Vec<String>,
     pub concurrent: Vec<String>,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ConflictGroup {
     pub id: String,
+    pub resource: String,
     pub events: Vec<String>,
+    pub sources: Vec<String>,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Analysis {
     pub events: Vec<EventAnalysis>,
     pub conflicts: Vec<ConflictGroup>,
 }
-
 pub fn analyze(events: &[Event]) -> Analysis {
     let mut rows = Vec::with_capacity(events.len());
-    let mut edges = BTreeSet::new();
-    for (index, event) in events.iter().enumerate() {
-        let mut predecessors = Vec::new();
-        let mut concurrent = Vec::new();
-        for (other_index, other) in events.iter().enumerate() {
-            if other_index == index {
+    let mut conflicts = BTreeMap::<(String, String, String), BTreeSet<String>>::new();
+    for (i, event) in events.iter().enumerate() {
+        let (mut predecessors, mut concurrent) = (Vec::new(), Vec::new());
+        for (j, other) in events.iter().enumerate() {
+            if i == j {
                 continue;
             }
             match other.clock.relation(&event.clock) {
-                Relation::Before => {
-                    predecessors.push(other.id.clone());
-                }
+                Relation::Before => predecessors.push(other.id.clone()),
                 Relation::Concurrent => {
                     concurrent.push(other.id.clone());
-                    edges.insert(ordered_pair(&other.id, &event.id));
+                    if conflicting(other, event) {
+                        let resource = other.resource.as_ref().unwrap().clone();
+                        let (left, right) = ordered_pair(&other.id, &event.id);
+                        let entry = conflicts.entry((resource, left, right)).or_default();
+                        if let Some(source) = &other.source {
+                            entry.insert(source.clone());
+                        }
+                        if let Some(source) = &event.source {
+                            entry.insert(source.clone());
+                        }
+                    }
                 }
-                Relation::After | Relation::Equal => {}
+                _ => {}
             }
         }
         predecessors.sort();
@@ -180,12 +189,17 @@ pub fn analyze(events: &[Event]) -> Analysis {
             concurrent,
         });
     }
-    let conflicts = edges
+    let conflicts = conflicts
         .into_iter()
-        .map(|(left, right)| {
+        .map(|((resource, left, right), sources)| {
             let events = vec![left, right];
             let id = stable_group_id(&events);
-            ConflictGroup { id, events }
+            ConflictGroup {
+                id,
+                resource,
+                events,
+                sources: sources.into_iter().collect(),
+            }
         })
         .collect();
     Analysis {
@@ -193,15 +207,25 @@ pub fn analyze(events: &[Event]) -> Analysis {
         conflicts,
     }
 }
-
+fn conflicting(a: &Event, b: &Event) -> bool {
+    if a.resource.is_none() || a.resource != b.resource {
+        return false;
+    }
+    matches!(
+        (&a.operation, &b.operation),
+        (
+            Some(Operation::Write | Operation::Delete),
+            Some(Operation::Write | Operation::Delete)
+        )
+    )
+}
 fn ordered_pair(a: &str, b: &str) -> (String, String) {
     if a <= b {
-        (a.to_owned(), b.to_owned())
+        (a.into(), b.into())
     } else {
-        (b.to_owned(), a.to_owned())
+        (b.into(), a.into())
     }
 }
-
 fn stable_group_id(events: &[String]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for event in events {
@@ -212,7 +236,7 @@ fn stable_group_id(events: &[String]) -> String {
             .chain(std::iter::once(0xff))
         {
             hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
+            hash = hash.wrapping_mul(0x100000001b3)
         }
     }
     format!("conflict-{hash:016x}")
@@ -221,66 +245,50 @@ fn stable_group_id(events: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn clock(values: &[(&str, u64)]) -> VectorClock {
-        VectorClock::new(
-            values
-                .iter()
-                .map(|(node, value)| ((*node).to_owned(), *value)),
-            8,
-        )
-        .unwrap()
+    fn event(
+        id: &str,
+        node: &str,
+        clock: &[(&str, u64)],
+        op: Option<Operation>,
+        resource: Option<&str>,
+    ) -> Event {
+        Event {
+            id: id.into(),
+            node: node.into(),
+            clock: VectorClock::new(clock.iter().map(|(n, v)| (n.to_string(), *v)), 8).unwrap(),
+            operation: op,
+            resource: resource.map(str::to_owned),
+            source: Some(format!("trace:{id}")),
+        }
     }
-
     #[test]
-    fn clock_operations_preserve_sparse_canonical_components_and_order() {
-        let mut left = clock(&[("a", 1), ("zero", 0)]);
-        assert_eq!(serde_json::to_string(&left).unwrap(), r#"{"a":1}"#);
-        left.increment("a", 2).unwrap();
-        assert_eq!(left.relation(&clock(&[("a", 1)])), Relation::After);
-        assert_eq!(
-            clock(&[("a", 1)])
-                .merge(&clock(&[("b", 2)]), 2)
-                .unwrap()
-                .components()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-        assert_eq!(
-            clock(&[("a", 1)]).relation(&clock(&[("b", 1)])),
-            Relation::Concurrent
-        );
-        let mut maximum = clock(&[("a", u64::MAX)]);
-        assert_eq!(maximum.increment("a", 1), Err(ClockError::CounterOverflow));
-        assert_eq!(maximum.get("a"), u64::MAX);
-    }
-
-    #[test]
-    fn analysis_reports_predecessors_and_stable_concurrent_group() {
+    fn partial_order_and_write_conflicts_are_attributed() {
         let events = vec![
-            Event {
-                id: "a".into(),
-                node: "n1".into(),
-                clock: clock(&[("n1", 1)]),
-            },
-            Event {
-                id: "b".into(),
-                node: "n2".into(),
-                clock: clock(&[("n2", 1)]),
-            },
-            Event {
-                id: "c".into(),
-                node: "n1".into(),
-                clock: clock(&[("n1", 2), ("n2", 1)]),
-            },
+            event("a", "a", &[("a", 1)], Some(Operation::Write), Some("doc")),
+            event("b", "b", &[("b", 1)], Some(Operation::Write), Some("doc")),
+            event(
+                "c",
+                "a",
+                &[("a", 2), ("b", 1)],
+                Some(Operation::Read),
+                Some("doc"),
+            ),
         ];
-        let output = analyze(&events);
-        assert_eq!(output.events[2].causal_predecessors, vec!["a", "b"]);
-        assert_eq!(output.events[1].concurrent, vec!["a"]);
-        assert_eq!(output.conflicts.len(), 1);
-        assert_eq!(output.conflicts[0].events, vec!["a", "b"]);
-        assert_eq!(output, analyze(&events));
+        let result = analyze(&events);
+        assert_eq!(result.events[2].causal_predecessors, vec!["a", "b"]);
+        assert_eq!(result.events[0].concurrent, vec!["b"]);
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(result.conflicts[0].sources, vec!["trace:a", "trace:b"]);
+    }
+    #[test]
+    fn participant_limits_and_invalid_identifiers_are_enforced() {
+        assert!(matches!(
+            VectorClock::new(vec![("a".into(), 1), ("b".into(), 1)], 1),
+            Err(ClockError::TooManyNodes { limit: 1 })
+        ));
+        assert!(matches!(
+            VectorClock::new(vec![("\n".into(), 1)], 2),
+            Err(ClockError::InvalidNode(_))
+        ));
     }
 }

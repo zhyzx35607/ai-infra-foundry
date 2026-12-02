@@ -1,0 +1,4 @@
+{"id":"ok","node":"a","clock":{"a":1}}
+{"id":"bad-clock","node":"b","clock":{"b":"one"}}
+{"id":"participant-overflow","node":"c","clock":{"a":1,"b":1,"c":1}}
+{"id":"also-ok","node":"a","clock":{"a":2}}
