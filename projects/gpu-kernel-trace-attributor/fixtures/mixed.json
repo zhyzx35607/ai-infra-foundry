@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "device": {"name":"Example GPU","peak_flops":10000000000000,"peak_bandwidth_bytes_per_s":1000000000000,"sm_count":80,"registers_per_sm":65536,"shared_memory_bytes_per_sm":98304,"max_threads_per_sm":2048,"launch_overhead_us":5,"units":"SI"},
+  "trace": {"kernels":[
+    {"name":"memory_copy","duration_us":100,"flops":1000000,"dram_read_bytes":80000000,"dram_write_bytes":80000000,"registers_per_thread":16,"shared_memory_bytes_per_block":0,"threads_per_block":256},
+    {"name":"matrix_math","duration_us":150,"flops":2000000000,"dram_read_bytes":1000000,"dram_write_bytes":1000000,"registers_per_thread":64,"shared_memory_bytes_per_block":16384,"threads_per_block":256}
+  ]}
+}
