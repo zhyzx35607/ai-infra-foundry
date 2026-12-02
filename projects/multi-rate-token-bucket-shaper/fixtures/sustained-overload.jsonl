@@ -1,0 +1,11 @@
+{"type":"config","name":"sustained-overload","seed":23,"policy":"fifo","queue_capacity":3,"overflow":"drop_oldest","buckets":[{"name":"global","scope":"global","rate_tokens":2,"period_ns":1000000000,"capacity":2},{"name":"tenant","scope":"tenant","rate_tokens":2,"period_ns":1000000000,"capacity":2}]}
+{"type":"request","id":"s1","at":0,"tenant":"a","cost":1}
+{"type":"request","id":"s2","at":0,"tenant":"b","cost":1}
+{"type":"request","id":"s3","at":100000000,"tenant":"a","cost":1}
+{"type":"request","id":"s4","at":200000000,"tenant":"b","cost":1}
+{"type":"request","id":"s5","at":300000000,"tenant":"a","cost":1}
+{"type":"request","id":"s6","at":400000000,"tenant":"b","cost":1}
+{"type":"request","id":"s7","at":500000000,"tenant":"a","cost":1}
+{"type":"request","id":"s8","at":600000000,"tenant":"b","cost":1}
+{"type":"request","id":"s9","at":700000000,"tenant":"a","cost":1}
+{"type":"request","id":"s10","at":800000000,"tenant":"b","cost":1}

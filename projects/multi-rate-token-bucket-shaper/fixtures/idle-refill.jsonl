@@ -1,0 +1,5 @@
+{"type":"config","name":"idle-refill","seed":37,"policy":"fifo","queue_capacity":2,"overflow":"drop_newest","buckets":[{"name":"global","scope":"global","rate_tokens":1,"period_ns":1000000000,"capacity":3}]}
+{"type":"request","id":"i1","at":0,"tenant":"a","cost":2}
+{"type":"request","id":"i2","at":500000000,"tenant":"a","cost":2}
+{"type":"request","id":"i3","at":2000000000,"tenant":"a","cost":2}
+{"type":"request","id":"i4","at":5000000000,"tenant":"a","cost":3}

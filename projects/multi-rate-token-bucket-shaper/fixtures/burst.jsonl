@@ -1,0 +1,6 @@
+{"type":"config","name":"burst","seed":11,"policy":"fifo","queue_capacity":2,"overflow":"drop_newest","buckets":[{"name":"global","scope":"global","rate_tokens":1,"period_ns":1000000000,"capacity":2}]}
+{"type":"request","id":"b1","at":0,"tenant":"a","cost":1}
+{"type":"request","id":"b2","at":0,"tenant":"a","cost":1}
+{"type":"request","id":"b3","at":0,"tenant":"a","cost":1}
+{"type":"request","id":"b4","at":0,"tenant":"a","cost":1}
+{"type":"request","id":"b5","at":0,"tenant":"a","cost":1}

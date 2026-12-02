@@ -1,0 +1,8 @@
+{"type":"config","name":"multi-tenant","seed":53,"policy":"deadline","queue_capacity":4,"overflow":"drop_newest","buckets":[{"name":"global","scope":"global","rate_tokens":3,"period_ns":1000000000,"capacity":3},{"name":"tenant","scope":"tenant","rate_tokens":2,"period_ns":1000000000,"capacity":2}]}
+{"type":"request","id":"m1","at":0,"tenant":"alpha","cost":1,"deadline":900000000}
+{"type":"request","id":"m2","at":0,"tenant":"beta","cost":1,"deadline":700000000}
+{"type":"request","id":"m3","at":0,"tenant":"alpha","cost":1,"deadline":1200000000}
+{"type":"request","id":"m4","at":100000000,"tenant":"beta","cost":1,"deadline":800000000}
+{"type":"request","id":"m5","at":200000000,"tenant":"gamma","cost":1,"deadline":1100000000}
+{"type":"request","id":"m6","at":300000000,"tenant":"alpha","cost":1,"deadline":1500000000}
+{"type":"request","id":"m7","at":400000000,"tenant":"beta","cost":1,"deadline":1300000000}
