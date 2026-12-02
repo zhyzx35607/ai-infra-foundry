@@ -1,0 +1,1 @@
+{"format":"python-heap-snapshot-v1","roots":["root"],"objects":[{"id":"root","type":"builtins.dict","size":64},{"id":"payload","type":"app.Item","size":128}],"references":[{"from":"root","to":"payload"}],"truncated":false,"allocations":{"app.Item":5},"frees":{"app.Item":4}}
