@@ -1,0 +1,23 @@
+{
+  "tensors": [
+    {"name":"W_sparse","shape":[4,4],"dtype":"float32"},
+    {"name":"W_dense","shape":[2,2],"dtype":"float16"},
+    {"name":"x","shape":[4,4],"dtype":"float32"},
+    {"name":"mid","shape":[4,4],"dtype":"float32"},
+    {"name":"out","shape":[4,4],"dtype":"float32"},
+    {"name":"qout","shape":[4,4],"dtype":"int8"}
+    ,{"name":"gemm_out","shape":[4,4],"dtype":"float32"}
+    ,{"name":"gemm_next","shape":[4,4],"dtype":"float32"}
+  ],
+  "initializers": [
+    {"tensor":"W_sparse","encoding":"csr","nnz":4,"index_bytes":4},
+    {"tensor":"W_dense","encoding":"dense","nnz":4}
+  ],
+  "nodes": [
+    {"name":"relu1","op":"Relu","inputs":["x"],"output":"mid"},
+    {"name":"relu2","op":"Relu","inputs":["mid"],"output":"out"},
+    {"name":"q","op":"QuantizeLinear","inputs":["out"],"output":"qout","quantization":{"scale":0.25,"zero_point":0,"axis":null}},
+    {"name":"matmul","op":"MatMul","inputs":["x","W_dense"],"output":"gemm_out"},
+    {"name":"relu3","op":"Relu","inputs":["gemm_out"],"output":"gemm_next"}
+  ]
+}
