@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
-use vector_clock_analyzer::{analyze, Event, VectorClock, DEFAULT_MAX_NODES};
+use vector_clock_analyzer::{
+    analyze, Event, VectorClock, DEFAULT_MAX_NODES, DEFAULT_MAX_NODE_ID_BYTES,
+};
 #[derive(Serialize)]
 struct Output<'a> {
     analysis: &'a vector_clock_analyzer::Analysis,
@@ -18,6 +20,7 @@ struct Limits {
     events: usize,
     nodes: usize,
     bytes: usize,
+    record_bytes: usize,
 }
 #[derive(Deserialize)]
 struct InputEvent {
@@ -47,10 +50,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("input exceeds byte limit {}", limits.bytes).into());
     }
     let text = std::str::from_utf8(&input)?;
+    let limits = Limits {
+        events: limits.events.min(2_000),
+        ..limits
+    };
     let (mut events, mut diagnostics) = (Vec::new(), Vec::new());
     let (mut ids, mut nodes) = (BTreeSet::new(), BTreeSet::new());
     for (line_number, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > limits.record_bytes {
+            diagnostics.push(diag(
+                line_number + 1,
+                "record_limit",
+                format!("record exceeds byte limit {}", limits.record_bytes),
+            ));
             continue;
         }
         if events.len() + diagnostics.len() >= limits.events {
@@ -83,8 +98,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ));
             continue;
         }
-        if parsed.node.is_empty() || parsed.node.chars().any(char::is_control) {
+        if parsed.node.is_empty()
+            || parsed.node.len() > DEFAULT_MAX_NODE_ID_BYTES
+            || parsed.node.chars().any(char::is_control)
+        {
             diagnostics.push(diag(line_number + 1, "invalid_node", "invalid event node"));
+            continue;
+        }
+        if parsed
+            .clock
+            .keys()
+            .any(|node| node.len() > DEFAULT_MAX_NODE_ID_BYTES)
+        {
+            diagnostics.push(diag(
+                line_number + 1,
+                "invalid_clock",
+                format!("clock node identifier exceeds byte limit {DEFAULT_MAX_NODE_ID_BYTES}"),
+            ));
             continue;
         }
         if ids.contains(&parsed.id) {
@@ -92,6 +122,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 line_number + 1,
                 "duplicate_id",
                 format!("duplicate event id {:?}", parsed.id),
+            ));
+            continue;
+        }
+        if parsed.clock.get(&parsed.node).copied().unwrap_or(0) == 0 {
+            diagnostics.push(diag(
+                line_number + 1,
+                "inconsistent_clock",
+                format!(
+                    "clock has no positive component for event node {:?}",
+                    parsed.node
+                ),
             ));
             continue;
         }
@@ -147,6 +188,7 @@ fn parse_limits() -> Result<Limits, Box<dyn std::error::Error>> {
         events: 100_000,
         nodes: DEFAULT_MAX_NODES,
         bytes: 64 * 1024 * 1024,
+        record_bytes: 1024 * 1024,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -163,6 +205,7 @@ fn parse_limits() -> Result<Limits, Box<dyn std::error::Error>> {
             "--max-events" => limits.events = value,
             "--max-nodes" => limits.nodes = value,
             "--max-bytes" => limits.bytes = value,
+            "--max-record-bytes" => limits.record_bytes = value,
             _ => return Err(format!("unknown argument {arg:?}").into()),
         }
     }

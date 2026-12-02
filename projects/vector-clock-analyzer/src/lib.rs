@@ -3,10 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const DEFAULT_MAX_NODES: usize = 256;
+pub const DEFAULT_MAX_NODE_ID_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct VectorClock(BTreeMap<String, u64>);
+impl VectorClock {
+    pub fn from_json_with_limit(input: &str, max_nodes: usize) -> Result<Self, String> {
+        let values: BTreeMap<String, u64> =
+            serde_json::from_str(input).map_err(|e| e.to_string())?;
+        Self::new(values, max_nodes).map_err(|e| e.to_string())
+    }
+}
 
 impl<'de> Deserialize<'de> for VectorClock {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -23,6 +31,7 @@ pub enum ClockError {
     EmptyNode,
     InvalidNode(String),
     TooManyNodes { limit: usize },
+    NodeIdTooLong { limit: usize },
     CounterOverflow,
 }
 impl fmt::Display for ClockError {
@@ -31,6 +40,9 @@ impl fmt::Display for ClockError {
             Self::EmptyNode => write!(f, "node identifier must not be empty"),
             Self::InvalidNode(node) => write!(f, "invalid node identifier {node:?}"),
             Self::TooManyNodes { limit } => write!(f, "clock exceeds node limit {limit}"),
+            Self::NodeIdTooLong { limit } => {
+                write!(f, "node identifier exceeds byte limit {limit}")
+            }
             Self::CounterOverflow => write!(f, "vector clock counter overflow"),
         }
     }
@@ -43,7 +55,7 @@ impl VectorClock {
     ) -> Result<Self, ClockError> {
         let mut values = BTreeMap::new();
         for (node, value) in components {
-            validate_node(&node)?;
+            validate_node(&node, DEFAULT_MAX_NODE_ID_BYTES)?;
             if value > 0 {
                 values.insert(node, value);
             }
@@ -60,7 +72,7 @@ impl VectorClock {
         &self.0
     }
     pub fn increment(&mut self, node: &str, max_nodes: usize) -> Result<(), ClockError> {
-        validate_node(node)?;
+        validate_node(node, DEFAULT_MAX_NODE_ID_BYTES)?;
         if !self.0.contains_key(node) && self.0.len() >= max_nodes {
             return Err(ClockError::TooManyNodes { limit: max_nodes });
         }
@@ -98,12 +110,15 @@ impl VectorClock {
         }
     }
 }
-fn validate_node(node: &str) -> Result<(), ClockError> {
+fn validate_node(node: &str, max_bytes: usize) -> Result<(), ClockError> {
     if node.is_empty() {
         return Err(ClockError::EmptyNode);
     }
     if node.chars().any(char::is_control) {
         return Err(ClockError::InvalidNode(node.to_owned()));
+    }
+    if node.len() > max_bytes {
+        return Err(ClockError::NodeIdTooLong { limit: max_bytes });
     }
     Ok(())
 }
@@ -154,10 +169,20 @@ pub struct Analysis {
     pub conflicts: Vec<ConflictGroup>,
     pub frontier: Vec<String>,
     pub causal_chains: Vec<Vec<String>>,
+    pub pairs: Vec<PairAnalysis>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PairAnalysis {
+    pub left: String,
+    pub right: String,
+    pub relation: Relation,
+    pub merged_clock: VectorClock,
+    pub conflict: bool,
 }
 pub fn analyze(events: &[Event]) -> Analysis {
     let mut rows = Vec::with_capacity(events.len());
     let mut conflicts = BTreeMap::<(String, String, String), BTreeSet<String>>::new();
+    let mut pairs = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let (mut predecessors, mut concurrent) = (Vec::new(), Vec::new());
         for (j, other) in events.iter().enumerate() {
@@ -191,6 +216,23 @@ pub fn analyze(events: &[Event]) -> Analysis {
             concurrent,
         });
     }
+    for i in 0..events.len() {
+        for j in (i + 1)..events.len() {
+            let left = &events[i];
+            let right = &events[j];
+            pairs.push(PairAnalysis {
+                left: left.id.clone(),
+                right: right.id.clone(),
+                relation: left.clock.relation(&right.clock),
+                merged_clock: left
+                    .clock
+                    .merge(&right.clock, usize::MAX)
+                    .expect("union is bounded by input clocks"),
+                conflict: conflicting(left, right)
+                    && left.clock.relation(&right.clock) == Relation::Concurrent,
+            });
+        }
+    }
     let conflicts = conflicts
         .into_iter()
         .map(|((resource, left, right), sources)| {
@@ -204,22 +246,46 @@ pub fn analyze(events: &[Event]) -> Analysis {
             }
         })
         .collect();
-    let frontier: Vec<String> = events.iter().filter(|event| !events.iter().any(|other| other.id != event.id && event.clock.relation(&other.clock) == Relation::Before)).map(|event| event.id.clone()).collect();
+    let frontier: Vec<String> = events
+        .iter()
+        .filter(|event| {
+            !events.iter().any(|other| {
+                other.id != event.id && event.clock.relation(&other.clock) == Relation::Before
+            })
+        })
+        .map(|event| event.id.clone())
+        .collect();
     let mut ordered: Vec<_> = events.iter().collect();
-    ordered.sort_by(|a,b| match a.clock.relation(&b.clock) { Relation::Before => std::cmp::Ordering::Less, Relation::After => std::cmp::Ordering::Greater, _ => a.id.cmp(&b.id) });
+    ordered.sort_by(|a, b| match a.clock.relation(&b.clock) {
+        Relation::Before => std::cmp::Ordering::Less,
+        Relation::After => std::cmp::Ordering::Greater,
+        _ => a.id.cmp(&b.id),
+    });
     // A deterministic longest predecessor chain summarizes the stream's causal depth.
     let mut chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for event in ordered {
-        let best = events.iter().filter(|other| other.clock.relation(&event.clock) == Relation::Before)
-            .filter_map(|other| chains.get(&other.id)).max_by(|a,b| a.len().cmp(&b.len()).then_with(|| b.cmp(a))).cloned().unwrap_or_default();
-        let mut chain = best; chain.push(event.id.clone()); chains.insert(event.id.clone(), chain);
+        let best = events
+            .iter()
+            .filter(|other| other.clock.relation(&event.clock) == Relation::Before)
+            .filter_map(|other| chains.get(&other.id))
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
+            .cloned()
+            .unwrap_or_default();
+        let mut chain = best;
+        chain.push(event.id.clone());
+        chains.insert(event.id.clone(), chain);
     }
-    let causal_chains = chains.values().filter(|chain| frontier.iter().any(|id| id == chain.last().unwrap())).cloned().collect();
+    let causal_chains = chains
+        .values()
+        .filter(|chain| frontier.iter().any(|id| id == chain.last().unwrap()))
+        .cloned()
+        .collect();
     Analysis {
         events: rows,
         conflicts,
         frontier,
         causal_chains,
+        pairs,
     }
 }
 fn conflicting(a: &Event, b: &Event) -> bool {
@@ -305,5 +371,28 @@ mod tests {
             VectorClock::new(vec![("\n".into(), 1)], 2),
             Err(ClockError::InvalidNode(_))
         ));
+        assert!(VectorClock::from_json_with_limit(r#"{"a":1,"b":1}"#, 1).is_err());
+    }
+    #[test]
+    fn pair_summary_classifies_concurrency_and_merges_clocks() {
+        let left = event(
+            "left",
+            "a",
+            &[("a", 1)],
+            Some(Operation::Write),
+            Some("doc"),
+        );
+        let right = event(
+            "right",
+            "b",
+            &[("b", 2)],
+            Some(Operation::Write),
+            Some("doc"),
+        );
+        let pair = &analyze(&[left, right]).pairs[0];
+        assert_eq!(pair.relation, Relation::Concurrent);
+        assert!(pair.conflict);
+        assert_eq!(pair.merged_clock.get("a"), 1);
+        assert_eq!(pair.merged_clock.get("b"), 2);
     }
 }
