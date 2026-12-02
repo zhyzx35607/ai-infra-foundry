@@ -1,0 +1,5 @@
+{"time":1.0,"name":"transport:packet_sent","data":{"packet_number_space":"application_data","packet_number":10,"bytes":1200}}
+{"time":1.2,"name":"recovery:packet_lost","data":{"packet_number_space":"application_data","packet_number":10}}
+{"time":1.3,"name":"transport:packet_sent","data":{"packet_number_space":"application_data","packet_number":11,"bytes":1200}}
+{"time":1.4,"name":"recovery:packet_retransmitted","data":{"packet_number_space":"application_data","packet_number":11,"old_packet_number":10}}
+{"time":2.0,"name":"transport:packet_acked","data":{"packet_number_space":"application_data","packet_number":11}}
