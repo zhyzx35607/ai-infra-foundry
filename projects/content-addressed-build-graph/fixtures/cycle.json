@@ -1,0 +1,1 @@
+{"tasks":[{"id":"a","command":"a","dependencies":["b"]},{"id":"b","command":"b","dependencies":["a"]}],"snapshot":{},"previous":{}}

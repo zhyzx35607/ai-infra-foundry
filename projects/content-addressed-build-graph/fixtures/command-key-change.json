@@ -1,0 +1,1 @@
+{"tasks":[{"id":"compile","command":"compiler src --release","inputs":["src"]},{"id":"package","command":"pack app","dependencies":["compile"]}],"snapshot":{"src":"one"},"previous":{"compile":"sha256:bc959bd443805c269a8b335891e25b52ba4ec7aff196453282cfdab5d3dd6604","package":"sha256:28c4c4e8c2de54e7bb19ad61325febd72a422d2b79742924768a683ef80a1579"}}
