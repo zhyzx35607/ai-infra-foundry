@@ -20,6 +20,13 @@ enum Command {
         #[arg(long, default_value = "0,0.05,0.1,0.2,0.4,0.6,0.8")]
         failures: String,
     },
+    /// Sweep offered load as a multiple of the configured arrival rate.
+    LoadSweep {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "0.5,0.75,1,1.25,1.5,2")]
+        multipliers: String,
+    },
 }
 fn config(path: Option<PathBuf>) -> anyhow::Result<Config> {
     match path {
@@ -40,6 +47,34 @@ fn main() -> anyhow::Result<()> {
                 .map(|v| v.parse::<f64>().context("parse failure probability"))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             serde_json::to_value(sweep(&config(path)?, &p)?)?
+        }
+        Command::LoadSweep {
+            config: path,
+            multipliers,
+        } => {
+            let base = config(path)?;
+            let values = multipliers
+                .split(',')
+                .map(|v| v.parse::<f64>().context("parse load multiplier"))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut points = Vec::with_capacity(values.len());
+            for multiplier in values {
+                if !multiplier.is_finite() || multiplier <= 0.0 {
+                    anyhow::bail!("load multipliers must be finite and positive");
+                }
+                let mut candidate = base.clone();
+                candidate.arrival_interval_seconds /= multiplier;
+                let metrics = simulate(&candidate)?;
+                let retry_storm_threshold =
+                    metrics.amplification > candidate.max_attempts as f64 * 0.75;
+                points.push(serde_json::json!({
+                    "load_multiplier": multiplier,
+                    "metrics": metrics,
+                    "overload_threshold": metrics.overload,
+                    "retry_storm_threshold": retry_storm_threshold,
+                }));
+            }
+            serde_json::to_value(points)?
         }
     };
     println!("{}", serde_json::to_string(&report)?);
