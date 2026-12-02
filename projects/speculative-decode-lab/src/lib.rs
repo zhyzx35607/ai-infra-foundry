@@ -133,8 +133,16 @@ pub fn simulate(config: &Config, acceptance: &AcceptanceTrace) -> anyhow::Result
         let proposed = config.draft_length.min(config.max_tokens - emitted);
         let mut accepted = 0usize;
         for index in 0..proposed {
-            let probability = match config.sampling {
-                SamplingMode::Greedy | SamplingMode::Stochastic => acceptance.probability(index),
+            let probability = if config.draft_length == 1 {
+                // A one-token window represents the sequential baseline: no
+                // draft model or acceptance decision is involved.
+                1.0
+            } else {
+                match config.sampling {
+                    SamplingMode::Greedy | SamplingMode::Stochastic => {
+                        acceptance.probability(index)
+                    }
+                }
             };
             if rng.unit() < probability {
                 accepted += 1;
@@ -251,6 +259,20 @@ mod tests {
             full.verifier_calls
         );
         assert_eq!(full.accepted_rounds, full.verifier_calls);
+    }
+
+    #[test]
+    fn one_token_window_is_the_sequential_baseline() {
+        let mut cfg = config();
+        cfg.draft_length = 1;
+        cfg.max_tokens = 4;
+        let metrics = simulate(&cfg, &AcceptanceTrace::constant(0.0)).unwrap();
+
+        assert_eq!(metrics.emitted_tokens, 4);
+        assert_eq!(metrics.accepted_prefixes, 4);
+        assert_eq!(metrics.correction_tokens, 0);
+        assert_eq!(metrics.wasted_draft_tokens, 0);
+        assert_eq!(metrics.modeled_latency_ms, metrics.baseline_latency_ms);
     }
 
     #[test]
