@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vector-pq-codebook-trainer"
+version = "0.1.0"
+description = "Deterministic offline product-quantization codebook trainer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+vector-pq = "vector_pq.cli:main"
+
+[tool.setuptools]
+packages = ["vector_pq"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
