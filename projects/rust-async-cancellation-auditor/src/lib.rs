@@ -36,6 +36,7 @@ pub struct Finding {
     pub message: String,
     pub await_span: Span,
     pub resource_span: Option<Span>,
+    pub flow_location: usize,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
@@ -43,6 +44,22 @@ pub struct Report {
     pub files_analyzed: usize,
     pub nodes_visited: usize,
     pub findings: Vec<Finding>,
+}
+
+/// A compact event in an async function's bounded, source-ordered control-flow model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowEvent {
+    Await(Span),
+    AcquireGuard {
+        name: String,
+        span: Span,
+        scope: usize,
+    },
+    Mutation {
+        name: String,
+        span: Span,
+    },
+    ScopeEnd(usize),
 }
 #[derive(Debug)]
 pub enum Error {
@@ -112,31 +129,78 @@ fn is_mutation(e: &Expr) -> bool {
 struct Analyzer<'a> {
     file: &'a str,
     function: String,
-    findings: Vec<Finding>,
+    events: Vec<FlowEvent>,
     nodes: usize,
     max: usize,
-    guards: Vec<(String, Span)>,
-    pending: Vec<(String, Span)>,
+    exceeded: bool,
+    max_events: usize,
+    next_scope: usize,
+    scopes: Vec<usize>,
 }
 impl Analyzer<'_> {
     fn tick(&mut self) -> Result<(), Error> {
         self.nodes += 1;
         if self.nodes > self.max {
+            self.exceeded = true;
             Err(Error::NodeLimit(self.max))
         } else {
             Ok(())
         }
     }
-    fn add(&mut self, rule: &str, confidence: &str, msg: String, at: Span, resource: Option<Span>) {
-        self.findings.push(Finding {
+    fn record(&mut self, event: FlowEvent) {
+        if self.events.len() < self.max_events {
+            self.events.push(event);
+        }
+    }
+    fn findings(&self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        let mut guards: Vec<(String, Span, usize)> = Vec::new();
+        let mut mutations: Vec<(String, Span)> = Vec::new();
+        for (location, event) in self.events.iter().enumerate() {
+            match event {
+                FlowEvent::Await(at) => {
+                    for (name, source, _) in &guards {
+                        findings.push(self.make_finding(
+                            "ASYNC001",
+                            "high",
+                            format!("synchronous guard `{name}` is live across an await"),
+                            at.clone(),
+                            Some(source.clone()),
+                            location,
+                        ));
+                    }
+                    for (name, source) in &mutations {
+                        findings.push(self.make_finding("ASYNC002", "medium", format!("side effect `{name}` may be partially complete when this future is cancelled"), at.clone(), Some(source.clone()), location));
+                    }
+                }
+                FlowEvent::AcquireGuard { name, span, scope } => {
+                    guards.push((name.clone(), span.clone(), *scope))
+                }
+                FlowEvent::Mutation { name, span } => mutations.push((name.clone(), span.clone())),
+                FlowEvent::ScopeEnd(scope) => guards.retain(|(_, _, active)| active != scope),
+            }
+        }
+        findings
+    }
+    fn make_finding(
+        &self,
+        rule: &str,
+        confidence: &str,
+        message: String,
+        at: Span,
+        resource: Option<Span>,
+        location: usize,
+    ) -> Finding {
+        Finding {
             rule: rule.into(),
             confidence: confidence.into(),
             file: self.file.into(),
             function: self.function.clone(),
-            message: msg,
+            message,
             await_span: at,
             resource_span: resource,
-        });
+            flow_location: location,
+        }
     }
 }
 impl<'ast> Visit<'ast> for Analyzer<'_> {
@@ -147,37 +211,35 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     fn visit_expr(&mut self, e: &'ast Expr) {
         let _ = self.tick();
         if let Expr::Await(a) = e {
-            let at = span(a);
-            for (name, sp) in self.guards.clone() {
-                self.add(
-                    "ASYNC001",
-                    "high",
-                    format!("synchronous guard `{name}` is live across an await"),
-                    at.clone(),
-                    Some(sp),
-                );
-            }
-            for (what, sp) in self.pending.clone() {
-                self.add("ASYNC002","medium",format!("side effect `{what}` may be partially complete when this future is cancelled"),at.clone(),Some(sp));
-            }
+            self.record(FlowEvent::Await(span(a)));
         }
         if is_mutation(e) {
             let name = expr_text(e);
-            self.pending.push((name, span(e)));
+            self.record(FlowEvent::Mutation {
+                name,
+                span: span(e),
+            });
         }
         visit::visit_expr(self, e)
     }
     fn visit_block(&mut self, b: &'ast syn::Block) {
-        let old = self.guards.len();
+        let scope = self.next_scope;
+        self.next_scope += 1;
+        self.scopes.push(scope);
         visit::visit_block(self, b);
-        self.guards.truncate(old);
+        self.scopes.pop();
+        self.record(FlowEvent::ScopeEnd(scope));
     }
     fn visit_local(&mut self, l: &'ast syn::Local) {
         let _ = self.tick();
         if let (Some(_init), syn::Pat::Type(p)) = (&l.init, &l.pat) {
             let ty = p.ty.to_token_stream().to_string();
             if is_sync_guard(&ty) {
-                self.guards.push((ty, span(l)));
+                self.record(FlowEvent::AcquireGuard {
+                    name: ty,
+                    span: span(l),
+                    scope: *self.scopes.last().unwrap_or(&0),
+                });
             }
         } else if let Some(init) = &l.init {
             let text = init.expr.to_token_stream().to_string();
@@ -185,7 +247,11 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
                 .iter()
                 .any(|x| text.contains(x))
             {
-                self.guards.push((text, span(l)));
+                self.record(FlowEvent::AcquireGuard {
+                    name: text,
+                    span: span(l),
+                    scope: *self.scopes.last().unwrap_or(&0),
+                });
             }
         }
         visit::visit_local(self, l)
@@ -227,24 +293,29 @@ pub fn analyze_path(path: &Path, limits: Limits) -> Result<Report, Error> {
         let mut a = Analyzer {
             file: &label,
             function: String::new(),
-            findings: Vec::new(),
+            events: Vec::new(),
             nodes: 0,
             max: limits.max_nodes.saturating_sub(nodes),
-            guards: Vec::new(),
-            pending: Vec::new(),
+            exceeded: false,
+            max_events: limits.max_nodes.saturating_sub(nodes),
+            next_scope: 1,
+            scopes: Vec::new(),
         };
         for item in &syntax.items {
             if let Item::Fn(fun) = item {
                 if fun.sig.asyncness.is_some() {
                     a.function = fun.sig.ident.to_string();
-                    a.pending.clear();
-                    a.guards.clear();
+                    a.events.clear();
+                    a.next_scope = 1;
                     a.visit_block(&fun.block);
+                    findings.extend(a.findings());
                 }
             }
         }
+        if a.exceeded {
+            return Err(Error::NodeLimit(limits.max_nodes));
+        }
         nodes += a.nodes;
-        findings.extend(a.findings);
     }
     findings.sort_by(|a, b| {
         (&a.file, &a.function, a.await_span.start, &a.rule).cmp(&(
@@ -272,5 +343,30 @@ mod tests {
         let _ = fs::remove_file(p);
         assert!(r.findings.iter().any(|x| x.rule == "ASYNC001"));
         assert!(r.findings.iter().any(|x| x.rule == "ASYNC002"));
+    }
+
+    #[test]
+    fn flow_locations_respect_guard_scope_and_node_bound() {
+        let p = std::env::temp_dir().join(format!("flow-{}.rs", std::process::id()));
+        fs::write(&p, "async fn f(m: &std::sync::Mutex<u8>) { { let g: std::sync::MutexGuard<'_, u8> = m.lock().unwrap(); wait().await; } wait().await; } async fn wait() {}").unwrap();
+        let report = analyze_path(&p, Limits::default()).unwrap();
+        let guards: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "ASYNC001")
+            .collect();
+        assert_eq!(guards.len(), 1);
+        assert!(guards[0].flow_location > 0);
+        assert!(matches!(
+            analyze_path(
+                &p,
+                Limits {
+                    max_files: 2,
+                    max_nodes: 1
+                }
+            ),
+            Err(Error::NodeLimit(1))
+        ));
+        let _ = fs::remove_file(p);
     }
 }
