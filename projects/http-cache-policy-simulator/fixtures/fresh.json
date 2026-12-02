@@ -1,0 +1,4 @@
+{
+  "response": {"stored_at": 100, "date": 100, "age": 0, "directives": {"max_age": 30}, "expires_at": null, "etag": "tag-a", "last_modified": null},
+  "requests": [{"at": 110, "directives": {}}]
+}
