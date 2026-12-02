@@ -92,3 +92,35 @@ func TestCheckedInCaptureFixtures(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreMessageDecoders(t *testing.T) {
+	limits := DefaultLimits()
+	command, err := ParseCommand(bytesField(nil, 1, []byte("query")), limits)
+	if err != nil || command.Bytes != 5 {
+		t.Fatalf("command=%+v err=%v", command, err)
+	}
+	ticket, err := ParseTicket(bytesField(nil, 1, []byte("opaque")), limits)
+	if err != nil || ticket.Bytes != 6 {
+		t.Fatalf("ticket=%+v err=%v", ticket, err)
+	}
+	infoData := bytesField(nil, 2, bytesField(nil, 1, []byte{1}))
+	infoData = bytesField(infoData, 3, []byte("endpoint"))
+	infoData = append(infoData, putVarint(nil, 4<<3)...)
+	infoData = append(infoData, putVarint(nil, 9)...)
+	info, err := ParseFlightInfo(infoData, limits)
+	if err != nil || info.EndpointCount != 1 || info.TotalRecords != 9 || info.Descriptor.Type != "path" {
+		t.Fatalf("info=%+v err=%v", info, err)
+	}
+	result, err := ParseResult(bytesField(nil, 1, []byte("ignored")), limits)
+	if err != nil || result.BodyBytes != 7 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestMalformedIPCDoesNotPanic(t *testing.T) {
+	for _, payload := range [][]byte{{0, 0, 0, 0, 1, 0, 0, 0}, {0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0}} {
+		if _, err := ParseIPCMessage(payload, DefaultLimits()); err == nil {
+			t.Fatalf("malformed metadata accepted: %x", payload)
+		}
+	}
+}

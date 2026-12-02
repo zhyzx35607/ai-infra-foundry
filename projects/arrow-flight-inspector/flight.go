@@ -35,11 +35,11 @@ func fields(b []byte, max int) ([]Field, error) {
 		if n <= 0 {
 			return nil, errors.New("malformed protobuf field key")
 		}
+		if key>>3 == 0 || key>>3 > (1<<29)-1 {
+			return nil, errors.New("invalid protobuf field number")
+		}
 		b = b[n:]
 		f := Field{Number: int(key >> 3), Wire: int(key & 7)}
-		if f.Number == 0 {
-			return nil, errors.New("protobuf field number is zero")
-		}
 		switch f.Wire {
 		case 0:
 			v, n := binary.Uvarint(b)
@@ -110,6 +110,98 @@ type IPCMessage struct {
 	RecordBatchLength int64  `json:"record_batch_length,omitempty"`
 }
 
+// Command reports the size of an opaque Flight command.
+type Command struct {
+	Bytes int `json:"bytes"`
+}
+
+// PutResult reports the size of the opaque upload ticket.
+type PutResult struct {
+	TicketBytes int `json:"ticket_bytes"`
+}
+
+// Action reports an action type and opaque body size.
+type Action struct {
+	Type      string `json:"type,omitempty"`
+	BodyBytes int    `json:"body_bytes"`
+}
+
+// Result reports the size of an opaque action result body.
+type Result struct {
+	BodyBytes int `json:"body_bytes"`
+}
+
+func ParseCommand(b []byte, l Limits) (Command, error) {
+	fs, e := fields(b, l.MaxFrameBytes)
+	if e != nil {
+		return Command{}, e
+	}
+	var x Command
+	for _, f := range fs {
+		if f.Number == 1 {
+			if f.Wire != 2 {
+				return x, errors.New("command has wrong wire type")
+			}
+			x.Bytes = len(f.Bytes)
+		}
+	}
+	return x, nil
+}
+func ParsePutResult(b []byte, l Limits) (PutResult, error) {
+	fs, e := fields(b, l.MaxFrameBytes)
+	if e != nil {
+		return PutResult{}, e
+	}
+	var x PutResult
+	for _, f := range fs {
+		if f.Number == 1 {
+			if f.Wire != 2 {
+				return x, errors.New("PutResult ticket has wrong wire type")
+			}
+			x.TicketBytes = len(f.Bytes)
+		}
+	}
+	return x, nil
+}
+func ParseAction(b []byte, l Limits) (Action, error) {
+	fs, e := fields(b, l.MaxFrameBytes)
+	if e != nil {
+		return Action{}, e
+	}
+	var x Action
+	for _, f := range fs {
+		switch f.Number {
+		case 1:
+			if f.Wire != 2 {
+				return x, errors.New("Action type has wrong wire type")
+			}
+			x.Type = string(f.Bytes)
+		case 2:
+			if f.Wire != 2 {
+				return x, errors.New("Action body has wrong wire type")
+			}
+			x.BodyBytes = len(f.Bytes)
+		}
+	}
+	return x, nil
+}
+func ParseResult(b []byte, l Limits) (Result, error) {
+	fs, e := fields(b, l.MaxFrameBytes)
+	if e != nil {
+		return Result{}, e
+	}
+	var x Result
+	for _, f := range fs {
+		if f.Number == 1 {
+			if f.Wire != 2 {
+				return x, errors.New("Result body has wrong wire type")
+			}
+			x.BodyBytes = len(f.Bytes)
+		}
+	}
+	return x, nil
+}
+
 func ParseDescriptor(b []byte, l Limits) (Descriptor, error) {
 	fs, e := fields(b, l.MaxFrameBytes)
 	if e != nil {
@@ -141,7 +233,10 @@ func ParseDescriptor(b []byte, l Limits) (Descriptor, error) {
 				return d, fmt.Errorf("descriptor path: %w", err)
 			}
 			for _, part := range p {
-				if part.Number == 1 && part.Wire == 2 {
+				if part.Number == 1 {
+					if part.Wire != 2 {
+						return d, errors.New("descriptor path component has wrong wire type")
+					}
 					d.Path = append(d.Path, string(part.Bytes))
 				}
 			}
@@ -253,10 +348,12 @@ func ParseFlightData(b []byte, l Limits) (FlightData, error) {
 		}
 	}
 	if x.DataHeaderBytes > 0 {
-		ipc, err := ParseIPCMessage(boundedHeaderFromFlight(b, l), l)
-		if err == nil {
-			x.IPC = &ipc
+		header := boundedHeaderFromFlight(b, l)
+		ipc, err := ParseIPCMessage(header, l)
+		if err != nil {
+			return x, fmt.Errorf("malformed Arrow IPC data_header: %w", err)
 		}
+		x.IPC = &ipc
 	}
 	return x, nil
 }

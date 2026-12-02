@@ -82,7 +82,7 @@ func ParseIPCMessage(b []byte, l Limits) (IPCMessage, error) {
 	}
 	table := root
 	vtabOffset := table - int(int32(binary.LittleEndian.Uint32(meta[root:root+4])))
-	if table < 0 || table+4 > len(meta) || vtabOffset < 0 {
+	if table < 0 || table+4 > len(meta) || vtabOffset < 0 || vtabOffset+4 > len(meta) {
 		return m, errors.New("malformed Arrow IPC FlatBuffer table")
 	}
 	vlen := int(binary.LittleEndian.Uint16(meta[vtabOffset : vtabOffset+2]))
@@ -126,6 +126,9 @@ func ParseIPCMessage(b []byte, l Limits) (IPCMessage, error) {
 	}
 	if kind == 3 {
 		if p, ok := field(2); ok {
+			if p+4 > len(meta) {
+				return m, errors.New("malformed Arrow IPC record-batch header")
+			}
 			rel := int(binary.LittleEndian.Uint32(meta[p : p+4]))
 			vec := p + rel
 			if vec+4 <= len(meta) {
@@ -138,11 +141,17 @@ func ParseIPCMessage(b []byte, l Limits) (IPCMessage, error) {
 	}
 	if kind == 1 { // Schema fields vector is field 1 of Schema table, reached through Message.header.
 		if p, ok := field(2); ok {
+			if p+4 > len(meta) {
+				return m, errors.New("malformed Arrow IPC schema header")
+			}
 			rel := int(binary.LittleEndian.Uint32(meta[p : p+4]))
 			st := p + rel
 			if st+8 <= len(meta) {
 				vrel := int(binary.LittleEndian.Uint32(meta[st : st+4]))
 				sv := st + vrel
+				if sv < 0 || sv+8 > len(meta) {
+					return m, errors.New("malformed Arrow IPC schema fields vector")
+				}
 				slot := sv + 4 + 2*1
 				if slot+2 <= len(meta) {
 					vo := int(binary.LittleEndian.Uint16(meta[slot : slot+2]))
