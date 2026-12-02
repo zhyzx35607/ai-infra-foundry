@@ -36,11 +36,10 @@ impl Workload {
 }
 fn eligible<'a>(p:&str, cs:&'a [Consumer])->Vec<&'a Consumer>{cs.iter().filter(|c|c.subscriptions.is_empty()||c.subscriptions.iter().any(|s|s=="*"||s==p)).collect()}
 pub fn simulate(w:&Workload,strategy:Strategy)->Result<Report,String>{
- w.validate()?; let mut cs=w.consumers.clone(); let mut own=w.prior_ownership.clone(); let mut snapshots=Vec::new(); let mut total=0;
- let mut steps=Vec::new(); steps.push(("initial".to_string(),cs.clone()));
- for (i,e) in w.events.iter().enumerate(){match e.action {EventAction::Join=>{if cs.iter().any(|c|c.id==e.consumer.id){return Err("joining existing consumer".into())} cs.push(e.consumer.clone())},EventAction::Leave=>{if !cs.iter().any(|c|c.id==e.consumer.id){return Err("leaving unknown consumer".into())} cs.retain(|c|c.id!=e.consumer.id);own.retain(|_,v|v!=&e.consumer.id)}} steps.push((format!("event_{}",i+1),cs.clone()));}
- own=w.prior_ownership.clone();
- for (step,(label,members)) in steps.iter().enumerate(){let next=assign(&w.partitions,members,&own,strategy); let moved=next.iter().filter(|(p,c)|own.get(*p).is_some_and(|old|old!=*c)).count(); total+=moved; let gaps=w.partitions.iter().filter(|p|!next.contains_key(*p)).cloned().collect(); let mut loads=BTreeMap::new(); for c in members {loads.insert(c.id.clone(),0);} for c in next.values(){*loads.entry(c.clone()).or_insert(0)+=1;} snapshots.push(Snapshot{step,event:label.clone(),ownership:next.clone(),moved,gaps,loads}); own=next; }
+ w.validate()?; let mut cs=w.consumers.clone(); let own=w.prior_ownership.clone(); let mut snapshots=Vec::new(); let mut total=0;
+ let mut steps=Vec::new(); steps.push(("initial".to_string(),cs.clone(), own.clone()));
+ for (i,e) in w.events.iter().enumerate(){match e.action {EventAction::Join=>{if cs.iter().any(|c|c.id==e.consumer.id){return Err("joining existing consumer".into())} cs.push(e.consumer.clone())},EventAction::Leave=>{if !cs.iter().any(|c|c.id==e.consumer.id){return Err("leaving unknown consumer".into())} cs.retain(|c|c.id!=e.consumer.id);own.retain(|_,v|v!=&e.consumer.id)}} steps.push((format!("event_{}",i+1),cs.clone(), own.clone()));}
+ for (step,(label,members,previous)) in steps.iter().enumerate(){let next=assign(&w.partitions,members,previous,strategy); let moved=next.iter().filter(|(p,c)|previous.get(*p).is_some_and(|old|old!=*c)).count(); total+=moved; let gaps=w.partitions.iter().filter(|p|!next.contains_key(*p)).cloned().collect(); let mut loads=BTreeMap::new(); for c in members {loads.insert(c.id.clone(),0);} for c in next.values(){*loads.entry(c.clone()).or_insert(0)+=1;} snapshots.push(Snapshot{step,event:label.clone(),ownership:next.clone(),moved,gaps,loads}); }
  Ok(Report{schema_version:1,strategy,snapshots, total_movement:total,convergence_steps:steps.len()})
 }
 fn assign(parts:&[String],cs:&[Consumer],prior:&BTreeMap<String,String>,s:Strategy)->BTreeMap<String,String>{
