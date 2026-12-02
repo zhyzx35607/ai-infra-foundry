@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conversation-budget-planner"
+version = "0.1.0"
+description = "Deterministic conversation context selection under token budgets"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+conversation-budget-plan = "conversation_budget_planner.__main__:main"
+
+[tool.setuptools]
+packages = ["conversation_budget_planner"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"

@@ -1,0 +1,8 @@
+{
+  "context_tokens": 5,
+  "whole_turns": false,
+  "segments": [
+    {"id": "system", "role": "system", "text": "rules", "tokens": 2},
+    {"id": "answer", "role": "assistant", "text": "reply", "tokens": 3}
+  ]
+}

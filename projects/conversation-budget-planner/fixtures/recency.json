@@ -1,0 +1,10 @@
+{
+  "context_tokens": 4,
+  "recency_turns": 1,
+  "whole_turns": false,
+  "segments": [
+    {"id": "old", "turn": 0, "text": "historic", "tokens": 4, "priority": 50},
+    {"id": "recent-a", "turn": 2, "text": "latest question", "tokens": 2},
+    {"id": "recent-b", "turn": 2, "text": "latest answer", "tokens": 2}
+  ]
+}
