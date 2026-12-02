@@ -1,8 +1,11 @@
 use std::{env, fs, path::PathBuf};
 
 fn fixture(header: &str, payload: &[u8]) -> Vec<u8> {
-    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    let padding = (8 - header.len() % 8) % 8;
+    let header_bytes = header.len() + padding;
+    let mut out = (header_bytes as u64).to_le_bytes().to_vec();
     out.extend_from_slice(header.as_bytes());
+    out.extend(std::iter::repeat_n(b' ', padding));
     out.extend_from_slice(payload);
     out
 }

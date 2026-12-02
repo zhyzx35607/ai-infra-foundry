@@ -220,6 +220,12 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
             ),
         ));
     }
+    if header_bytes % 8 != 0 {
+        return Err(fail(
+            "invalid_header_alignment",
+            format!("header length {header_bytes} is not aligned to 8 bytes"),
+        ));
+    }
     if header_bytes > file_size - 8 {
         return Err(fail(
             "truncated_header",
@@ -472,6 +478,9 @@ pub fn inspect<R: Read + Seek>(mut source: R, limits: &Limits) -> Result<Report,
     if limits.checksums {
         let mut chunk = vec![0u8; limits.checksum_chunk_bytes];
         for tensor in &mut tensors {
+            if tensor.end > payload_len || tensor.end - tensor.start != tensor.byte_length {
+                continue;
+            }
             source.seek(SeekFrom::Start(8 + header_bytes + tensor.start))?;
             let mut remaining = tensor.byte_length;
             let mut hash = 0xcbf29ce484222325u64;

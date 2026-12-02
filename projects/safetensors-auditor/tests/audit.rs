@@ -29,8 +29,11 @@ impl std::io::Seek for Guarded {
 }
 
 fn file(header: &str, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    let padding = (8 - header.len() % 8) % 8;
+    let header_bytes = header.len() + padding;
+    let mut bytes = (header_bytes as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(header.as_bytes());
+    bytes.extend(std::iter::repeat_n(b' ', padding));
     bytes.extend_from_slice(payload);
     bytes
 }
@@ -88,6 +91,34 @@ fn enforces_header_limit_before_allocation() {
         inspect(Cursor::new(bytes), &limits).unwrap_err().0.code,
         "header_limit"
     );
+}
+
+#[test]
+fn rejects_unaligned_header_length_and_skips_checksum_for_truncated_payload() {
+    let mut unaligned = 1u64.to_le_bytes().to_vec();
+    unaligned.push(b'{');
+    assert_eq!(
+        inspect(Cursor::new(unaligned), &Limits::default())
+            .unwrap_err()
+            .0
+            .code,
+        "invalid_header_alignment"
+    );
+
+    let truncated = file(
+        r#"{"w":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+        &[0, 0],
+    );
+    let report = inspect(
+        Cursor::new(truncated),
+        &Limits {
+            checksums: true,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.diagnostics[0].code, "out_of_file_range");
+    assert_eq!(report.tensors[0].checksum_fnv1a64, None);
 }
 
 #[test]
