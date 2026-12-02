@@ -1,0 +1,1 @@
+{"workload":{"sequence":4,"head_dim":2,"batch":1,"heads":1,"bytes_per_element":2},"blocks":[[0,0],[1,1]],"candidates":[1,2,4],"model":{"compute_flops_per_second":1000000000000.0,"memory_bytes_per_second":1000000000000.0,"launch_microseconds":5.0,"mask_ops_per_block":4,"latency_weight":1.0,"memory_weight":0.000000001,"max_temporary_bytes":128}}
