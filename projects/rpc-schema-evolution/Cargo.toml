@@ -1,0 +1,13 @@
+[package]
+name = "rpc-schema-evolution"
+version = "0.1.0"
+edition = "2021"
+description = "Protocol-neutral RPC schema evolution and wire-risk analyzer"
+
+[[bin]]
+name = "rpc-schema-evolution"
+path = "src/main.rs"
+
+[lib]
+name = "rpc_schema_evolution"
+path = "src/lib.rs"
