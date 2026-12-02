@@ -138,18 +138,6 @@ def _valid_value(s: dict[str, Any], rng: random.Random, depth: int = 0) -> Any:
     return {"boolean": False, "null": None}[kind]
 
 
-def _matches_type(kind: str, value: Any) -> bool:
-    return {
-        "object": isinstance(value, dict),
-        "array": isinstance(value, list),
-        "string": isinstance(value, str),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
-        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-        "boolean": isinstance(value, bool),
-        "null": value is None,
-    }[kind]
-
-
 def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -> Iterator[tuple[str, str, Any]]:
     """Yield (category, path, mutated document) in stable schema order."""
     if depth > 64 or "const" in s or "enum" in s:
@@ -211,11 +199,41 @@ def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -
                 yield cat, subpath, [changed, *value[1:]]
 
 
+def _valid_boundaries(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -> Iterator[tuple[str, str, Any]]:
+    """Yield valid boundary replacements while preserving the rest of the document."""
+    if depth > 64 or "const" in s or "enum" in s:
+        return
+    kind = s["type"]
+    if kind == "object" and isinstance(value, dict):
+        for key, child in s.get("properties", {}).items():
+            if key in value:
+                for category, subpath, changed in _valid_boundaries(child, value[key], f"{path}.{key}", depth + 1):
+                    yield category, subpath, {**value, key: changed}
+    elif kind == "array" and isinstance(value, list):
+        item = _valid_value(s["items"], random.Random(0), depth + 1)
+        lengths = [s.get("minItems", 0)]
+        if "maxItems" in s:
+            lengths.append(s["maxItems"])
+        for length in dict.fromkeys(lengths):
+            yield "valid_boundary", path, [item for _ in range(length)]
+        for index, child_value in enumerate(value):
+            for category, subpath, changed in _valid_boundaries(s["items"], child_value, f"{path}[{index}]", depth + 1):
+                yield category, subpath, value[:index] + [changed] + value[index + 1:]
+    elif kind == "string":
+        for length in dict.fromkeys([s.get("minLength", 0), *([s["maxLength"]] if "maxLength" in s else [])]):
+            yield "valid_boundary", path, "x" * length
+    elif kind in {"integer", "number"}:
+        low, high = _number_bounds(s, kind == "integer")
+        for boundary in dict.fromkeys(v for v in (low, high) if v is not None):
+            yield "valid_boundary", path, boundary
+
+
 def generate(schema: dict[str, Any], seed: int) -> list[dict[str, Any]]:
     validate_schema(schema)
     rng = random.Random(seed)
     base = _valid_value(schema, rng)
     candidates: list[tuple[str, str, Any]] = [("valid_baseline", "$", base)]
+    candidates.extend(_valid_boundaries(schema, base))
     candidates.extend(_mutations(schema, base))
     records = []
     seen: set[str] = set()

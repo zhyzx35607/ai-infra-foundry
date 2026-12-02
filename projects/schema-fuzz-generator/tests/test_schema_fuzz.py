@@ -58,11 +58,20 @@ def test_cli_jsonl_and_reducer(tmp_path):
     subprocess.run([*cmd, "--output", str(two)], check=True)
     assert one.read_bytes() == two.read_bytes()
     baseline = json.loads(one.read_text().splitlines()[0])
+    cases = [json.loads(line) for line in one.read_text().splitlines()]
     body_path, reduced_path = tmp_path / "body.json", tmp_path / "reduced.json"
     body_path.write_text(json.dumps({"account": "alpha", "count": 5, "labels": ["ok"], "options": {"enabled": True}}))
     subprocess.run([sys.executable, str(ROOT / "schema_fuzz.py"), "reduce", str(body_path), "--predicate", "count >= 3", "--schema", str(schema_path), "--output", str(reduced_path)], check=True)
     reduced = json.loads(reduced_path.read_text())
     assert baseline["version"] == fuzz.VERSION and fuzz.is_valid(SCHEMA, baseline["body"])
+    assert len({case["case_id"] for case in cases}) == len(cases)
+    assert all(case["seed"] == 42 and case["provenance"]["ordinal"] == i
+               for i, case in enumerate(cases))
+    assert all(case["valid"] == fuzz.is_valid(SCHEMA, case["body"]) for case in cases)
+    assert any(case["valid"] and case["mutation"] != "valid_baseline" for case in cases)
+    assert any(case["mutation"] == "valid_boundary" and case["valid"] for case in cases)
+    assert any(case["mutation"] in {"numeric_boundary", "string_limit", "array_boundary"} for case in cases)
+    assert any(not case["valid"] for case in cases)
     assert reduced == {"account": "xx", "count": 3}
 
 
