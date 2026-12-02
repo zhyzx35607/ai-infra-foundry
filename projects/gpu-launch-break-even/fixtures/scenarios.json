@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "device": { "name": "fixture-gpu", "launch_us": 20.0, "sync_us": 2.0, "peak_tflops": 40.0, "bandwidth_gbs": 1000.0 },
+  "graphs": [
+    { "id": "launch-bound", "batch_size": 1, "ops": [
+      { "id": "scale", "kind": "elementwise", "elements": 4096, "flops_per_element": 2, "bytes_per_element": 8, "fusible_with_next": true, "fusion_extra_bytes": 0 },
+      { "id": "bias", "kind": "elementwise", "elements": 4096, "flops_per_element": 2, "bytes_per_element": 8 }
+    ]},
+    { "id": "memory-bound", "batch_size": 1, "ops": [
+      { "id": "read-a", "kind": "elementwise", "elements": 100000000, "flops_per_element": 1, "bytes_per_element": 64, "fusible_with_next": true, "fusion_extra_bytes": 1000000000 },
+      { "id": "read-b", "kind": "elementwise", "elements": 100000000, "flops_per_element": 1, "bytes_per_element": 64 }
+    ]}
+  ]
+}
