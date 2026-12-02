@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-async-resource-lifetime"
+version = "0.1.0"
+description = "Path-sensitive static analysis for async resource lifetimes"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+async-resource-lifetime = "async_resource_lifetime.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
