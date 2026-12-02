@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heap-trace-lifetime"
+version = "0.1.0"
+description = "Streaming allocation lifetime analysis for JSONL traces"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+heap-trace-lifetime = "heap_trace_lifetime.cli:main"
+
+[tool.setuptools]
+packages = ["heap_trace_lifetime"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+pythonpath = ["."]
