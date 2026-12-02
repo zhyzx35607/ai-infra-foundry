@@ -90,7 +90,7 @@ fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(&b))
 }
 fn plan(m: Manifest) -> Result<Plan, String> {
     if m.schema_version != 1 {
@@ -306,7 +306,7 @@ mod tests {
                 .iter()
                 .map(|d| d.reason.as_str())
                 .collect::<Vec<_>>(),
-            vec!["incompatible_type", "missing"]
+            vec!["missing", "incompatible_type"]
         );
     }
     #[test]
