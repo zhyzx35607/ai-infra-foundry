@@ -1,0 +1,14 @@
+[package]
+name = "elf-relocation-inspector"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded ELF section, symbol, and relocation inspector"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "elf-relocation-inspector"
+path = "src/main.rs"
