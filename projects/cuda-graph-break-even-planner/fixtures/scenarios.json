@@ -1,0 +1,4 @@
+[
+  {"schema_version":1,"name":"many-small-kernels","node_count":12,"replay_count":1000,"launch_overhead_us":5.0,"capture_cost_us":80.0,"instantiate_cost_us":20.0,"graph_launch_overhead_us":2.0,"update":{"kind":"static"},"uncertainty_fraction":0.15},
+  {"schema_version":1,"name":"dynamic-topology","node_count":8,"replay_count":500,"launch_overhead_us":4.0,"capture_cost_us":60.0,"instantiate_cost_us":15.0,"graph_launch_overhead_us":1.5,"update":{"kind":"topology_changes","compatible":false,"reason":"per-request node topology differs"}}
+]

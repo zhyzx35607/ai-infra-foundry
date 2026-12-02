@@ -1,0 +1,9 @@
+# CUDA Graph Break-Even Planner
+
+Offline, deterministic planner for deciding whether repeated GPU work is likely to amortize CUDA graph capture and instantiation. It does not need CUDA or a GPU.
+
+Workload schema version 1 requires a positive `node_count`; nonnegative `launch_overhead_us`, `capture_cost_us`, `instantiate_cost_us`, and `graph_launch_overhead_us`; `replay_count`; and an update behavior. `update` is one of `{"kind":"static"}`, `{"kind":"node_parameters","mode":"invariant|updateable|recapture","updates_per_replay":N,"update_cost_us":X}`, or `{"kind":"topology_changes","compatible":BOOL,"reason":"..."}`. Optional `uncertainty_fraction` defaults to 0.10 and must be in [0,1]. Unknown fields are rejected.
+
+Eager cost is `R * N * launch_overhead`. Graph cost is one-time capture plus instantiation plus `R * graph replay cost`. Break-even is `ceil(one_time_cost / (eager_per_replay - graph_per_replay))`; it is unavailable when graph replay does not save per-use overhead. `recapture` adds capture cost for each replay after the first. Incompatible topology and invariant parameters that change make graph replay infeasible. Sensitivity ranges scale each total uniformly by the stated fraction; this is a planning range, not a statistical interval. The model assumes additive costs, one capture lifetime, and no overlap or GPU execution cost.
+
+Run locally with `cargo run --offline --manifest-path projects/cuda-graph-break-even-planner/Cargo.toml -- projects/cuda-graph-break-even-planner/fixtures/scenarios.json`; add `--table` before the path for a tabular report. Omit the path to read a JSON object from stdin. Check with `cargo test --offline --manifest-path projects/cuda-graph-break-even-planner/Cargo.toml` and `cargo clippy --offline --manifest-path projects/cuda-graph-break-even-planner/Cargo.toml --all-targets -- -D warnings`.
