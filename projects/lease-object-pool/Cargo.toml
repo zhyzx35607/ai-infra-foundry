@@ -1,0 +1,13 @@
+[package]
+name = "lease-object-pool"
+version = "0.1.0"
+edition = "2021"
+description = "A bounded, lease-based generic object pool"
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bench]]
+name = "contention"
+harness = false
