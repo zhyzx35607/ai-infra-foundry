@@ -6,6 +6,8 @@ pub struct Limits {
     pub max_depth: usize,
     pub max_fields: usize,
     pub max_payload_bytes: usize,
+    pub recursive: bool,
+    pub max_summary_bytes: usize,
 }
 
 impl Default for Limits {
@@ -15,6 +17,8 @@ impl Default for Limits {
             max_depth: 64,
             max_fields: 1_000_000,
             max_payload_bytes: 8 * 1024 * 1024,
+            recursive: false,
+            max_summary_bytes: 32,
         }
     }
 }
@@ -39,6 +43,9 @@ pub enum Value {
     Bytes {
         length: usize,
         hex: String,
+        omitted_bytes: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fields: Option<Vec<Field>>,
         span: Span,
     },
     Group {
@@ -221,17 +228,44 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     let payload_start = self.pos;
-                    let Some(bytes) = self.data.get(self.pos..self.pos.saturating_add(len)) else {
+                    let Some(payload_end) = self.pos.checked_add(len) else {
+                        return Err(self.error(
+                            "invalid_length",
+                            len_offset,
+                            "payload end overflows",
+                        ));
+                    };
+                    let Some(bytes) = self.data.get(self.pos..payload_end) else {
                         return Err(self.error(
                             "invalid_length",
                             len_offset,
                             "declared payload extends beyond input",
                         ));
                     };
-                    self.pos += len;
+                    let summary_len = len.min(self.limits.max_summary_bytes);
+                    let hex = bytes[..summary_len]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let fields = if self.limits.recursive {
+                        let mut nested = Parser {
+                            data: bytes,
+                            pos: 0,
+                            limits: self.limits,
+                            fields: self.fields,
+                        };
+                        let parsed = nested.fields(0, None)?;
+                        self.fields = nested.fields;
+                        Some(parsed)
+                    } else {
+                        None
+                    };
+                    self.pos = payload_end;
                     Value::Bytes {
                         length: len,
-                        hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                        hex,
+                        omitted_bytes: len - summary_len,
+                        fields,
                         span: Span {
                             start: payload_start,
                             end: self.pos,

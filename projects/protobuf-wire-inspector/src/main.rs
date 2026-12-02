@@ -1,14 +1,16 @@
 use protobuf_wire_inspector::{inspect, InspectError, Limits};
 use std::io::{self, BufRead, Read};
 
-fn parse_args(args: &[String]) -> Result<(Limits, bool, bool), String> {
+fn parse_args(args: &[String]) -> Result<(Limits, bool, bool, Option<String>), String> {
     let mut limits = Limits::default();
-    let (mut jsonl, mut hex) = (false, false);
+    let (mut jsonl, mut hex, mut file) = (false, false, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--jsonl" => jsonl = true,
             "--hex" => hex = true,
+            "--recursive" => limits.recursive = true,
+            value if !value.starts_with('-') && file.is_none() => file = Some(value.to_owned()),
             flag @ ("--max-bytes" | "--max-depth" | "--max-fields" | "--max-payload") => {
                 i += 1;
                 let value = args
@@ -27,7 +29,7 @@ fn parse_args(args: &[String]) -> Result<(Limits, bool, bool), String> {
         }
         i += 1;
     }
-    Ok((limits, jsonl, hex))
+    Ok((limits, jsonl, hex, file))
 }
 
 fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
@@ -62,7 +64,7 @@ fn error_json(error: InspectError) -> serde_json::Value {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (limits, jsonl, hex) = match parse_args(&args) {
+    let (limits, jsonl, hex, file) = match parse_args(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -70,7 +72,12 @@ fn main() {
         }
     };
     let mut input = Vec::new();
-    if let Err(e) = io::stdin().read_to_end(&mut input) {
+    let read = if let Some(path) = file {
+        std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut input))
+    } else {
+        io::stdin().read_to_end(&mut input)
+    };
+    if let Err(e) = read {
         eprintln!("stdin: {e}");
         std::process::exit(1);
     }
@@ -146,7 +153,12 @@ fn main() {
         };
         println!("{result}");
         if !result["ok"].as_bool().unwrap_or(false) {
-            std::process::exit(1);
+            let kind = result["error"]["kind"].as_str().unwrap_or("");
+            std::process::exit(if kind.ends_with("_limit") || kind == "nesting_limit" {
+                3
+            } else {
+                1
+            });
         }
     }
 }
