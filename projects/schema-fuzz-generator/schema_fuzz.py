@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import random
 import sys
 from collections.abc import Callable, Iterator
@@ -38,7 +39,9 @@ def validate_schema(schema: Any, path: str = "$", *, root: bool = True) -> None:
         raise SchemaError(f"{path}: enum values must match the declared type")
     if "const" in schema:
         if not _matches_type(kind, schema["const"]):
-            raise SchemaError(f"{path}: const must match the declared type")
+            raise SchemaError(f"{path}: const does not match type")
+        if "enum" in schema and schema["const"] not in schema["enum"]:
+            raise SchemaError(f"{path}: const is not in enum")
         return
     if kind == "object":
         props = schema.get("properties", {})
@@ -94,14 +97,13 @@ def _check_bounds(schema: dict[str, Any], path: str, low: str, high: str) -> Non
 
 
 def _number_bounds(s: dict[str, Any], integer: bool) -> tuple[int | float | None, int | float | None]:
-    lo = s.get("minimum", s.get("exclusiveMinimum"))
-    hi = s.get("maximum", s.get("exclusiveMaximum"))
+    lo = s.get("minimum")
+    hi = s.get("maximum")
     if "exclusiveMinimum" in s:
         lo = s["exclusiveMinimum"] + (1 if integer else max(abs(s["exclusiveMinimum"]), 1) * 1e-9)
     if "exclusiveMaximum" in s:
         hi = s["exclusiveMaximum"] - (1 if integer else max(abs(s["exclusiveMaximum"]), 1) * 1e-9)
     if integer:
-        import math
         lo = math.ceil(lo) if lo is not None else None
         hi = math.floor(hi) if hi is not None else None
     if lo is not None and hi is not None and lo > hi:
@@ -136,6 +138,18 @@ def _valid_value(s: dict[str, Any], rng: random.Random, depth: int = 0) -> Any:
     return {"boolean": False, "null": None}[kind]
 
 
+def _matches_type(kind: str, value: Any) -> bool:
+    return {
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "string": isinstance(value, str),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "null": value is None,
+    }[kind]
+
+
 def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -> Iterator[tuple[str, str, Any]]:
     """Yield (category, path, mutated document) in stable schema order."""
     if depth > 64 or "const" in s or "enum" in s:
@@ -146,7 +160,8 @@ def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -
             if key in value:
                 out = dict(value)
                 del out[key]
-                yield "missing_field", f"{path}.{key}", out
+                if key in s.get("required", []):
+                    yield "missing_field", f"{path}.{key}", out
                 for cat, subpath, changed in _mutations(child, value[key], f"{path}.{key}", depth + 1):
                     out = dict(value)
                     out[key] = changed
@@ -154,7 +169,6 @@ def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -
     elif kind == "string":
         lo, hi = s.get("minLength", 0), s.get("maxLength")
         yield "type_substitution", path, 7
-        yield "string_limit", path, "" if lo else "x" * ((hi or 0) + 1)
         if hi is not None:
             yield "string_limit", path, "x" * (hi + 1)
         if lo:
@@ -162,16 +176,26 @@ def _mutations(s: dict[str, Any], value: Any, path: str = "$", depth: int = 0) -
     elif kind in {"integer", "number"}:
         integer = kind == "integer"
         lo, hi = _number_bounds(s, integer)
-        for v in (lo, hi):
-            if v is not None:
-                yield "numeric_boundary", path, v
-        if lo is not None:
-            yield "numeric_boundary", path, lo - 1
-        if hi is not None:
-            yield "numeric_boundary", path, hi + 1
+        raw_lo = s.get("minimum", s.get("exclusiveMinimum"))
+        raw_hi = s.get("maximum", s.get("exclusiveMaximum"))
+        if raw_lo is not None:
+            if "exclusiveMinimum" not in s and not integer:
+                yield "numeric_boundary", path, lo
+            if "minimum" in s or integer:
+                yield "numeric_boundary", path, math.floor(raw_lo) - 1
+            else:
+                yield "numeric_boundary", path, raw_lo
+        if raw_hi is not None:
+            if "exclusiveMaximum" not in s and not integer:
+                yield "numeric_boundary", path, hi
+            if "maximum" in s or integer:
+                yield "numeric_boundary", path, math.ceil(raw_hi) + 1
+            else:
+                yield "numeric_boundary", path, raw_hi
         yield "type_substitution", path, "invalid"
     elif kind == "boolean":
         yield "type_substitution", path, "false"
+        yield "type_substitution", path, "true"
         yield "type_substitution", path, 1
     elif kind == "null":
         yield "type_substitution", path, "null"
@@ -216,6 +240,8 @@ def is_valid(schema: dict[str, Any], value: Any) -> bool:
     if "enum" in schema and value not in schema["enum"]:
         return False
     kind = schema["type"]
+    if not _matches_type(kind, value):
+        return False
     if kind == "object":
         if not isinstance(value, dict) or any(k not in value for k in schema.get("required", [])):
             return False
@@ -260,49 +286,16 @@ def reduce_case(value: Any, predicate: Callable[[Any], bool], *, schema: dict[st
     changed = True
     while changed:
         changed = False
-        if isinstance(current, dict):
-            if schema is None:
-                for key in list(current):
-                    candidate = dict(current)
-                    del candidate[key]
-                    if attempt(candidate):
-                        changed = True
-                        break
-            else:
-                keys = list(schema.get("properties", {}))
-                for key in keys:
-                    if schema["properties"][key].get("type") not in {"integer", "number"}:
-                        continue
-                    if key not in current:
-                        continue
-                    for _, candidate in _schema_simplifications(current, schema["properties"][key], key):
-                        if attempt(candidate):
-                            changed = True
-                            break
-                    if changed:
-                        break
-                if not changed:
-                    for key in keys:
-                        if schema["properties"][key].get("type") in {"integer", "number"} or key not in current:
-                            continue
-                        for _, candidate in _schema_simplifications(current, schema["properties"][key], key):
-                            if attempt(candidate):
-                                changed = True
-                                break
-                        if changed:
-                            break
-                if not changed:
-                    for key in list(current):
-                        if key in schema.get("required", []):
-                            continue
-                        candidate = dict(current)
-                        del candidate[key]
-                        if attempt(candidate):
-                            changed = True
-                            break
-        elif isinstance(current, list):
-            for i in range(len(current)):
-                candidate = current[:i] + current[i + 1:]
+        if schema is None and isinstance(current, dict):
+            for key in list(current):
+                candidate = dict(current)
+                del candidate[key]
+                if attempt(candidate):
+                    changed = True
+                    break
+        elif schema is None and isinstance(current, list):
+            for index in range(len(current)):
+                candidate = current[:index] + current[index + 1:]
                 if attempt(candidate):
                     changed = True
                     break
@@ -338,7 +331,7 @@ def _schema_reductions(value: Any, schema: dict[str, Any]) -> Iterator[Any]:
     elif schema["type"] == "array" and isinstance(value, list):
         minimum = schema.get("minItems", 0)
         if len(value) > minimum:
-            yield value[:-1]
+            yield value[:minimum]
         for index, item in enumerate(value):
             for nested in _schema_reductions(item, schema["items"]):
                 yield value[:index] + [nested] + value[index + 1:]

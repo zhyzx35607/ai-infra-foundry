@@ -64,3 +64,30 @@ def test_cli_jsonl_and_reducer(tmp_path):
     reduced = json.loads(reduced_path.read_text())
     assert baseline["version"] == fuzz.VERSION and fuzz.is_valid(SCHEMA, baseline["body"])
     assert reduced == {"account": "xx", "count": 3}
+
+
+def test_generated_mutations_are_invalid_and_boolean_type_substitution_is_real():
+    cases = fuzz.generate(SCHEMA, 3)
+    assert all(case["valid"] == fuzz.is_valid(SCHEMA, case["body"]) for case in cases)
+    boolean_schema = {"type": "object", "properties": {"flag": {"type": "boolean"}}}
+    boolean_cases = fuzz.generate(boolean_schema, 0)
+    substitutions = [case for case in boolean_cases if case["mutation"] == "type_substitution"]
+    assert substitutions
+    assert all(not fuzz.is_valid(boolean_schema, case["body"]) for case in substitutions)
+
+
+def test_reducer_simplifies_nested_schema_values():
+    nested_schema = {
+        "type": "object",
+        "required": ["settings"],
+        "properties": {
+            "settings": {
+                "type": "object",
+                "required": ["limit"],
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 9}},
+            }
+        },
+    }
+    initial = {"settings": {"limit": 8}}
+    reduced = fuzz.reduce_case(initial, lambda value: value["settings"]["limit"] >= 4, schema=nested_schema)
+    assert reduced == {"settings": {"limit": 8}}
