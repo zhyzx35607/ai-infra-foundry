@@ -171,9 +171,7 @@ impl Cache {
         evicted
     }
     fn evict_one(&mut self) {
-        let victim = if self.policy == Policy::SegmentedLru && !self.probationary.is_empty() {
-            self.probationary.pop_front().unwrap()
-        } else if !self.probationary.is_empty() {
+        let victim = if !self.probationary.is_empty() {
             self.probationary.pop_front().unwrap()
         } else {
             self.protected.pop_front().unwrap()
