@@ -1,0 +1,11 @@
+{
+  "limits": {
+    "fuel": 1000000,
+    "memory_bytes": 67108864,
+    "input_bytes": 1048576,
+    "deadline_ms": 5000,
+    "max_host_calls": 128,
+    "max_metadata_bytes": 4096
+  },
+  "capabilities": ["clock.read"]
+}

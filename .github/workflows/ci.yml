@@ -27,3 +27,15 @@ jobs:
           workspaces: projects/astra-gateway
       - run: cargo test --manifest-path projects/astra-gateway/Cargo.toml
       - run: cargo clippy --manifest-path projects/astra-gateway/Cargo.toml --all-targets -- -D warnings
+  wasm-component-execution-harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/wasm-component-execution-harness
+      - run: cargo test --locked --manifest-path projects/wasm-component-execution-harness/Cargo.toml
+      - run: cargo clippy --locked --manifest-path projects/wasm-component-execution-harness/Cargo.toml --all-targets -- -D warnings

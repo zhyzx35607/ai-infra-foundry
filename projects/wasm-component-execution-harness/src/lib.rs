@@ -16,6 +16,7 @@ use wasmtime::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limits {
     pub fuel: u64,
     pub memory_bytes: usize,
@@ -193,18 +194,18 @@ pub fn execute(path: &Path, input: &str, config: &ConfigFile) -> Result<Outcome,
     let result = (|| {
         let instance = linker
             .instantiate(&mut store, &component)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:#}"))?;
         let function = instance
             .get_typed_func::<(String,), (String,)>(&mut store, "run")
             .map_err(|error| error.to_string())?;
         let result = function
             .call(&mut store, (encoded,))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:#}"))?;
         function
             .post_return(&mut store)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:#}"))?;
         serde_json::from_str::<serde_json::Value>(&result.0)
-            .map_err(|error| format!("guest returned invalid JSON ({:?}): {error}", result.0))
+            .map_err(|error| format!("guest returned invalid JSON: {error}"))
     })();
     let _ = cancel.send(());
     let _ = timer.join();
@@ -246,7 +247,7 @@ pub fn execute(path: &Path, input: &str, config: &ConfigFile) -> Result<Outcome,
             Ok(outcome(
                 kind,
                 None,
-                Some(error),
+                Some(bound_error(error, config.limits.max_metadata_bytes)),
                 config,
                 input.len(),
                 started.elapsed(),
@@ -287,6 +288,23 @@ fn truncate_metadata(value: serde_json::Value, maximum: usize) -> serde_json::Va
         value
     } else {
         serde_json::json!({"truncated": true, "bytes": text.len(), "preview": text.chars().take(maximum / 4).collect::<String>()})
+    }
+}
+
+fn bound_error(error: String, maximum: usize) -> String {
+    if error.len() <= maximum {
+        error
+    } else {
+        let suffix = if maximum >= '…'.len_utf8() {
+            "…"
+        } else {
+            ""
+        };
+        let mut end = maximum.saturating_sub(suffix.len()).min(error.len());
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{}", &error[..end], suffix)
     }
 }
 

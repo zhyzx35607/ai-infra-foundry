@@ -15,6 +15,7 @@ wasmtime = { version = "30", features = ["component-model"] }
 
 [dev-dependencies]
 tempfile = "3"
+wat = "1"
 
 [[bin]]
 name = "wasm-component-execution-harness"
