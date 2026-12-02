@@ -1,0 +1,7 @@
+{"resourceSpans":[{"scopeSpans":[{"spans":[
+{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000001","name":"request","startTimeUnixNano":"0","endTimeUnixNano":"10"},
+{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000002","parentSpanId":"0000000000000001","name":"dispatch","startTimeUnixNano":"3000000","endTimeUnixNano":"5000000"},
+{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000003","name":"async-worker","startTimeUnixNano":"6000000","endTimeUnixNano":"12000000","links":[{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000002"}]},
+{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000004","parentSpanId":"00000000000000ff","name":"truncated-child","startTimeUnixNano":"13000000","endTimeUnixNano":"14000000"},
+{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"0000000000000005","parentSpanId":"0000000000000003","name":"clock-skewed","startTimeUnixNano":"8000000","endTimeUnixNano":"15000000"}
+]}]}]}
