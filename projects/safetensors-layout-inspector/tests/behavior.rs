@@ -70,6 +70,34 @@ fn oversized_metadata_reported() {
             .valid
     );
 }
+
+#[test]
+fn tensor_and_shape_limits_are_enforced() {
+    let b = make(
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        &[0; 2],
+    );
+    let limits = Limits {
+        max_tensors: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        inspect_reader(&mut Cursor::new(&b), b.len() as u64, limits),
+        Err(safetensors_layout_inspector::InspectError::TooManyTensors)
+    ));
+
+    let b = make(
+        r#"{"x":{"dtype":"U8","shape":[1,-1],"data_offsets":[0,1]}}"#,
+        &[0],
+    );
+    let report = inspect_reader(&mut Cursor::new(&b), b.len() as u64, Limits::default()).unwrap();
+    assert!(!report.valid);
+    assert!(report.tensors[0]
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.contains("invalid shape")));
+}
+
 struct Probe {
     inner: Cursor<Vec<u8>>,
     furthest: usize,

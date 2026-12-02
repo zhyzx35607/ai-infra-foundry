@@ -1,10 +1,52 @@
-use serde::Serialize;
+use serde::{
+    de::{MapAccess, Visitor},
+    Serialize,
+};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
+
+struct BoundedHeader {
+    entries: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> BoundedHeader {
+    fn read<D: serde::Deserializer<'de>>(
+        deserializer: D,
+        max_tensors: usize,
+    ) -> Result<Self, D::Error> {
+        struct HeaderVisitor(usize);
+
+        impl<'de> Visitor<'de> for HeaderVisitor {
+            type Value = BoundedHeader;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a safetensors header object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = BTreeMap::new();
+                let mut tensor_count = 0;
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if key != "__metadata__" {
+                        tensor_count += 1;
+                        if tensor_count > self.0 {
+                            return Err(serde::de::Error::custom("tensor count limit exceeded"));
+                        }
+                    }
+                    entries.insert(key, value);
+                }
+                Ok(BoundedHeader { entries })
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor(max_tensors))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -110,22 +152,26 @@ pub fn inspect_reader<R: Read + Seek>(
     let mut hb = vec![0; hlen as usize];
     r.read_exact(&mut hb)
         .map_err(|_| InspectError::TruncatedHeader)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&hb).map_err(|e| InspectError::InvalidHeader(e.to_string()))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| InspectError::InvalidHeader("top level must be an object".into()))?;
+    let mut deserializer = serde_json::Deserializer::from_slice(&hb);
+    let header = BoundedHeader::read(&mut deserializer, limits.max_tensors).map_err(|e| {
+        if e.to_string().contains("tensor count limit exceeded") {
+            InspectError::TooManyTensors
+        } else {
+            InspectError::InvalidHeader(e.to_string())
+        }
+    })?;
+    deserializer
+        .end()
+        .map_err(|e| InspectError::InvalidHeader(e.to_string()))?;
+    let obj = header.entries;
     let mut diagnostics = Vec::new();
     let mut tensors = Vec::new();
     let mut ranges = Vec::new();
     let mut metadata_size = 0usize;
     for (name, v) in obj {
         if name == "__metadata__" {
-            metadata_size = serde_json::to_vec(v).unwrap_or_default().len();
+            metadata_size = serde_json::to_vec(&v).unwrap_or_default().len();
             continue;
-        }
-        if tensors.len() >= limits.max_tensors {
-            return Err(InspectError::TooManyTensors);
         }
         let mut d = Vec::new();
         if name.len() > limits.max_name_bytes {
@@ -136,11 +182,13 @@ pub fn inspect_reader<R: Read + Seek>(
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let shape = v
-            .get("shape")
-            .and_then(|x| x.as_array())
+        let shape_value = v.get("shape").and_then(|x| x.as_array());
+        let shape = shape_value
             .map(|a| a.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>())
             .unwrap_or_default();
+        if shape_value.is_none_or(|dimensions| shape.len() != dimensions.len()) {
+            d.push("invalid shape dimensions".into());
+        }
         let offsets = v.get("data_offsets").and_then(|x| x.as_array());
         let (start, end) = if let Some(a) = offsets.filter(|a| a.len() == 2) {
             (
@@ -218,7 +266,7 @@ pub fn inspect_reader<R: Read + Seek>(
         }
     }
     let valid = diagnostics.is_empty() && tensors.iter().all(|t| t.valid);
-    if limits.strict && !valid { /* report retains structured evidence */ }
+    let _strict = limits.strict;
     Ok(Report {
         file_size,
         header_bytes: hlen,
