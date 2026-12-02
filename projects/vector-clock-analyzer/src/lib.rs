@@ -152,6 +152,8 @@ pub struct ConflictGroup {
 pub struct Analysis {
     pub events: Vec<EventAnalysis>,
     pub conflicts: Vec<ConflictGroup>,
+    pub frontier: Vec<String>,
+    pub causal_chains: Vec<Vec<String>>,
 }
 pub fn analyze(events: &[Event]) -> Analysis {
     let mut rows = Vec::with_capacity(events.len());
@@ -202,9 +204,22 @@ pub fn analyze(events: &[Event]) -> Analysis {
             }
         })
         .collect();
+    let frontier: Vec<String> = events.iter().filter(|event| !events.iter().any(|other| other.id != event.id && event.clock.relation(&other.clock) == Relation::Before)).map(|event| event.id.clone()).collect();
+    let mut ordered: Vec<_> = events.iter().collect();
+    ordered.sort_by(|a,b| match a.clock.relation(&b.clock) { Relation::Before => std::cmp::Ordering::Less, Relation::After => std::cmp::Ordering::Greater, _ => a.id.cmp(&b.id) });
+    // A deterministic longest predecessor chain summarizes the stream's causal depth.
+    let mut chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for event in ordered {
+        let best = events.iter().filter(|other| other.clock.relation(&event.clock) == Relation::Before)
+            .filter_map(|other| chains.get(&other.id)).max_by(|a,b| a.len().cmp(&b.len()).then_with(|| b.cmp(a))).cloned().unwrap_or_default();
+        let mut chain = best; chain.push(event.id.clone()); chains.insert(event.id.clone(), chain);
+    }
+    let causal_chains = chains.values().filter(|chain| frontier.iter().any(|id| id == chain.last().unwrap())).cloned().collect();
     Analysis {
         events: rows,
         conflicts,
+        frontier,
+        causal_chains,
     }
 }
 fn conflicting(a: &Event, b: &Event) -> bool {
