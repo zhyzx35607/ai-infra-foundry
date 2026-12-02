@@ -18,6 +18,9 @@ pub struct ResultEntry {
     pub score: Option<f64>,
 }
 
+/// A source's ranked retrieval output. Ranks may tie, and input order has no
+/// influence on fusion or evidence ordering.
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ResultList {
@@ -111,15 +114,26 @@ pub fn validate(s: &Scenario) -> Result<(), String> {
 
 pub fn fuse(s: &Scenario) -> Result<FusionResult, String> {
     validate(s)?;
+    // Normalize against the deepest rank actually present in each source.
+    // Empty sources have no evidence, so their normalization value is unused.
     let maxima: BTreeMap<_, _> = s.lists.iter().map(|list| (list.source.as_str(), list.results.iter().map(|r| r.rank).max().unwrap_or(1))).collect();
     let mut documents: BTreeMap<String, Vec<Evidence>> = BTreeMap::new();
     for list in &s.lists {
+        // Duplicate identity rows from one source represent one source vote.
+        // Preserve the best (lowest) rank as its contribution, while retaining
+        // every supplied row as evidence for auditability.
+        let mut best_rank_by_document = BTreeMap::<&str, u32>::new();
+        for item in &list.results {
+            best_rank_by_document.entry(&item.document_id)
+                .and_modify(|rank| *rank = (*rank).min(item.rank))
+                .or_insert(item.rank);
+        }
         for item in &list.results {
             let contribution = match &s.strategy {
-                Strategy::ReciprocalRank { k } => 1.0 / (k + f64::from(item.rank)),
+                Strategy::ReciprocalRank { k } => 1.0 / (k + f64::from(best_rank_by_document[item.document_id.as_str()])),
                 Strategy::WeightedRank { weights } => {
                     let max_rank = f64::from(maxima[list.source.as_str()]);
-                    weights[&list.source] * (max_rank - f64::from(item.rank) + 1.0) / max_rank
+                    weights[&list.source] * (max_rank - f64::from(best_rank_by_document[item.document_id.as_str()]) + 1.0) / max_rank
                 }
             };
             documents.entry(item.document_id.clone()).or_default().push(Evidence { source: list.source.clone(), rank: item.rank, score: item.score, contribution });
@@ -127,7 +141,13 @@ pub fn fuse(s: &Scenario) -> Result<FusionResult, String> {
     }
     let mut fused: Vec<_> = documents.into_iter().map(|(document_id, mut evidence)| {
         evidence.sort_by(|a, b| a.source.cmp(&b.source).then(a.rank.cmp(&b.rank)).then(a.score.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.score.unwrap_or(f64::NEG_INFINITY))));
-        let fused_score = evidence.iter().map(|item| item.contribution).sum();
+        // Repeated evidence from one source shares its single source vote.
+        let fused_score = evidence.iter().fold(BTreeMap::<&str, f64>::new(), |mut contributions, item| {
+            contributions.entry(&item.source)
+                .and_modify(|value| *value = item.contribution)
+                .or_insert(item.contribution);
+            contributions
+        }).values().sum();
         FusedDocument { document_id, fused_score, evidence }
     }).collect();
     fused.sort_by(|a, b| b.fused_score.total_cmp(&a.fused_score).then(a.document_id.cmp(&b.document_id)));
@@ -162,5 +182,42 @@ mod tests {
         assert_eq!(result.documents[0].document_id, "last");
         let invalid = Scenario { strategy: Strategy::ReciprocalRank { k: 0.0 }, ..scenario };
         assert!(fuse(&invalid).is_err());
+    }
+
+    #[test]
+    fn duplicate_rows_keep_a_single_best_rank_vote_and_all_evidence() {
+        let scenario = Scenario {
+            id: "duplicates".into(),
+            strategy: Strategy::ReciprocalRank { k: 1.0 },
+            lists: vec![list("lexical", &[("same", 4), ("same", 1)])],
+            limit: 10,
+        };
+        let result = fuse(&scenario).unwrap();
+        assert_eq!(result.documents.len(), 1);
+        assert_eq!(result.documents[0].evidence.len(), 2);
+        assert_eq!(result.documents[0].fused_score, 0.5);
+        assert!(result.documents[0].evidence.iter().all(|row| row.contribution == 0.5));
+    }
+
+    #[test]
+    fn weighted_rank_is_deterministic_with_ties_missing_rows_and_reversed_sources() {
+        let lists = vec![
+            list("lexical", &[("shared", 1), ("lex-a", 2), ("lex-b", 2)]),
+            list("vector", &[("shared", 1), ("vec-a", 3)]),
+        ];
+        let scenario = Scenario {
+            id: "ordering".into(),
+            strategy: Strategy::WeightedRank { weights: [("lexical".into(), 1.0), ("vector".into(), 1.0)].into() },
+            lists: lists.clone(),
+            limit: 10,
+        };
+        let mut reversed = scenario.clone();
+        reversed.lists.reverse();
+        let result = fuse(&scenario).unwrap();
+        assert_eq!(fuse(&reversed).unwrap(), result);
+        assert_eq!(result.documents[0].document_id, "shared");
+        assert_eq!(result.documents[1].document_id, "lex-a");
+        assert_eq!(result.documents[2].document_id, "lex-b");
+        assert_eq!(result.documents[1].fused_score, result.documents[2].fused_score);
     }
 }
