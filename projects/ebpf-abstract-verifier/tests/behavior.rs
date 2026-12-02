@@ -1,4 +1,4 @@
-use ebpf_abstract_verifier::{verify, INSN_SIZE};
+use ebpf_abstract_verifier::{parse_json_program, verify, verify_with_limit, INSN_SIZE};
 fn insn(code: u8, regs: u8, off: i16, imm: i32) -> [u8; 8] {
     let mut b = [0; 8];
     b[0] = code;
@@ -49,4 +49,27 @@ fn nonterminating_cycle_is_rejected() {
     let r = verify(&insn(0x05, 0, -1, 0));
     assert!(!r.accepted);
     assert_eq!(r.pc, Some(0));
+}
+
+#[test]
+fn json_program_and_limits_have_stable_witnesses() {
+    let safe = parse_json_program(r#"[{"op":"mov","dst":1,"imm":7},{"op":"store","src":1,"off":-8},{"op":"load","dst":2,"off":-8},{"op":"exit"}]"#).unwrap();
+    assert!(verify(&safe).accepted);
+
+    let unsafe_stack =
+        parse_json_program(r#"[{"op":"load","dst":0,"off":-8},{"op":"exit"}]"#).unwrap();
+    let first = verify(&unsafe_stack);
+    let second = verify(&unsafe_stack);
+    assert!(!first.accepted);
+    assert_eq!(first.pc, Some(0));
+    assert_eq!(first.message, second.message);
+
+    let out_of_bounds =
+        parse_json_program(r#"[{"op":"store","src":0,"off":0},{"op":"exit"}]"#).unwrap();
+    assert_eq!(verify(&out_of_bounds).pc, Some(0));
+
+    let bounded = insn(0x95, 0, 0, 0);
+    let limited = verify_with_limit(&bounded, 0);
+    assert!(!limited.accepted);
+    assert_eq!(limited.pc, None);
 }

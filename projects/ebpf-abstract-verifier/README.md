@@ -1,20 +1,30 @@
 # Bounded eBPF Abstract-Interpretation Verifier
 
-An offline verifier for a deliberately small, documented subset of eBPF. Input is a raw byte stream of 8-byte eBPF instructions. The CLI reports a deterministic JSON proof summary and exits 0 for accepted programs, 1 for rejected programs, and 2 for input/usage errors.
+This standalone verifier checks a documented eBPF instruction subset without a kernel. It accepts a JSON array of instruction objects, constructs and validates control flow, then analyzes register intervals, stack initialization, and reachable paths. Rejections carry a stable instruction index when the fault belongs to a decoded instruction.
 
-## Supported bytecode
+## JSON input
 
-The decoder supports `MOV64_IMM`, `ADD64_IMM`, `SUB64_IMM`, `LDXDW` from `r10` stack, `STXDW` to `r10` stack, unconditional `JA`, signed immediate conditional `JEQ/JNE/JGT/JGE/JLT/JLE/JSGT/JSGE/JSLT/JSLE`, and `EXIT`. Registers are `r0`–`r10`; `r10` is the read-only frame pointer. Stack size is exactly 512 bytes. All other opcodes, nonzero instruction padding, invalid register nibbles, and non-stack memory operations are rejected.
-
-Conditional jumps compare the destination register against the signed 32-bit immediate. Jump offsets are relative to the next instruction. Every target must be in range. The CFG must be reachable from instruction 0 and every reachable path must terminate at EXIT. Cycles are accepted only if they are a canonical decrementing bounded loop: a conditional `JGT/JGE/JNE` against an immediate with a finite known counter range, its taken edge goes backward to the loop header, and the loop body has exactly one decrement of that counter before the branch. The verifier accounts for at most 1,000,000 iterations. Other cycles are rejected.
-
-Register values use signed 64-bit intervals. Joins widen by interval hull; arithmetic overflow becomes unknown. Loads/stores require an exact stack offset based on r10, 8-byte alignment, and a fully in-bounds 8-byte access. Stack slots retain intervals; uninitialized loads are rejected. This is a teaching verifier for the documented subset, not a kernel verifier or a general eBPF security boundary.
-
-## Usage
-
-```sh
-cargo run --offline -- fixtures/bounded-loop.bin
-cargo run --offline -- --json fixtures/bounded-loop.bin
+```json
+[
+  {"op":"mov","dst":1,"imm":7},
+  {"op":"store","src":1,"off":-8},
+  {"op":"load","dst":2,"off":-8},
+  {"op":"exit"}
+]
 ```
 
-A fixture may also be provided as whitespace-separated hex using `--hex`; malformed bytecode has a stable instruction index and reason in the report.
+Supported forms are `mov`, `add`, and `sub` with `dst` and signed 32-bit `imm`; `load` with `dst` and signed 16-bit `off`; `store` with `src` and `off`; `ja` with `off`; `branch` with `cond`, `dst`, `imm`, and `off`; and `exit`. Branch conditions are `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `sgt`, `sge`, `slt`, and `sle`. Jump offsets are relative to the next instruction. Operands are range-checked and unknown operations are rejected.
+
+The decoder implements `MOV64_IMM`, `ADD64_IMM`, `SUB64_IMM`, 8-byte `LDXDW` and `STXDW` through `r10`, `JA`, signed-immediate conditional jumps, and `EXIT`. Other opcodes and malformed encodings are unsupported. `r10` is read-only. Stack accesses must be aligned, 8-byte accesses within `[-512, 0)`, and loads require a previously initialized slot on every incoming path.
+
+All instructions must be reachable from instruction zero, all jump targets must be in range, and reachable paths must terminate. The supported bounded loop form has an initialized nonnegative counter and a backward branch that decrements that counter by one. The worklist is bounded by `--max-states`, which defaults to 1,000,000 states. This is a teaching verifier for this subset, not a kernel verifier or a general eBPF security boundary.
+
+## CLI
+
+```sh
+cargo run --offline -- fixtures/program.json
+cargo run --offline -- --max-states 100 fixtures/program.json
+cargo run --offline -- --bytecode fixtures/bounded-loop.bin
+```
+
+The CLI emits one deterministic JSON report. Exit codes are 0 for accepted programs, 1 for rejected programs, and 2 for file or argument errors.

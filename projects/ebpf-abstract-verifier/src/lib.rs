@@ -3,7 +3,8 @@ use std::fmt;
 
 pub const INSN_SIZE: usize = 8;
 pub const STACK_SIZE: i32 = 512;
-pub const MAX_LOOP_ITERATIONS: u64 = 1_000_000;
+pub const DEFAULT_MAX_STATES: usize = 1_000_000;
+const MAX_LOOP_ITERATIONS: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyError {
@@ -80,7 +81,7 @@ pub enum Instruction {
     },
     Exit,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub accepted: bool,
     pub instruction_count: usize,
@@ -110,7 +111,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>, VerifyError> {
     let mut out = Vec::with_capacity(bytes.len() / INSN_SIZE);
     for (pc, b) in bytes.as_chunks::<INSN_SIZE>().0.iter().enumerate() {
         let code = b[0];
-        let dst = b[1] & 0x0f;
+        let dst = b[1] & 15;
         let src = b[1] >> 4;
         let off = i16::from_le_bytes([b[2], b[3]]);
         let imm = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
@@ -119,19 +120,16 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>, VerifyError> {
                 reg_ok(dst, pc)?;
                 Instruction::MovImm { dst, imm }
             }
-            0x07 if src == 0 && off == 0 => {
+            0x07 | 0x17 if src == 0 && off == 0 => {
                 reg_ok(dst, pc)?;
                 if dst == 10 {
                     return Err(VerifyError::at(pc, "r10 is read-only"));
                 }
-                Instruction::AddImm { dst, imm }
-            }
-            0x17 if src == 0 && off == 0 => {
-                reg_ok(dst, pc)?;
-                if dst == 10 {
-                    return Err(VerifyError::at(pc, "r10 is read-only"));
+                if code == 0x07 {
+                    Instruction::AddImm { dst, imm }
+                } else {
+                    Instruction::SubImm { dst, imm }
                 }
-                Instruction::SubImm { dst, imm }
             }
             0x79 if src == 10 && imm == 0 => {
                 reg_ok(dst, pc)?;
@@ -147,7 +145,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Instruction>, VerifyError> {
                 if dst == 10 {
                     return Err(VerifyError::at(
                         pc,
-                        "cannot compare read-only frame pointer in subset",
+                        "cannot compare read-only frame pointer",
                     ));
                 }
                 let cond = match code {
@@ -192,29 +190,26 @@ impl Range {
         lo: i64::MIN,
         hi: i64::MAX,
     };
-    fn exact(v: i64) -> Self {
-        Self { lo: v, hi: v }
+    fn exact(x: i64) -> Self {
+        Self { lo: x, hi: x }
     }
-    fn join(self, o: Self) -> Self {
+    fn join(self, x: Self) -> Self {
         Self {
-            lo: self.lo.min(o.lo),
-            hi: self.hi.max(o.hi),
+            lo: self.lo.min(x.lo),
+            hi: self.hi.max(x.hi),
         }
     }
-    fn add(self, v: i64) -> Self {
-        match (self.lo.checked_add(v), self.hi.checked_add(v)) {
+    fn add(self, x: i64) -> Self {
+        match (self.lo.checked_add(x), self.hi.checked_add(x)) {
             (Some(lo), Some(hi)) => Self { lo, hi },
             _ => Self::UNKNOWN,
         }
-    }
-    fn sub(self, v: i64) -> Self {
-        self.add(-v)
     }
 }
 #[derive(Clone, PartialEq, Eq)]
 struct State {
     regs: [Range; 11],
-    stack: BTreeMap<i16, Range>,
+    initialized: [bool; 64],
     steps: u64,
 }
 impl State {
@@ -224,29 +219,24 @@ impl State {
         regs[10] = Range::exact(0);
         Self {
             regs,
-            stack: BTreeMap::new(),
+            initialized: [false; 64],
             steps: 0,
         }
     }
-    fn merge(&mut self, o: &Self) {
+    fn merge(&mut self, x: &Self) {
         for i in 0..10 {
-            self.regs[i] = self.regs[i].join(o.regs[i]);
+            self.regs[i] = self.regs[i].join(x.regs[i]);
         }
-        self.stack.retain(|k, v| {
-            if let Some(other) = o.stack.get(k) {
-                *v = v.join(*other);
-                true
-            } else {
-                false
-            }
-        });
-        self.steps = self.steps.max(o.steps);
+        for i in 0..64 {
+            self.initialized[i] &= x.initialized[i];
+        }
+        self.steps = self.steps.max(x.steps);
     }
 }
 fn successors(insns: &[Instruction], pc: usize) -> Result<Vec<usize>, VerifyError> {
-    let next = pc + 1;
     let n = insns.len();
-    let target = |off: i16| -> Result<usize, VerifyError> {
+    let next = pc + 1;
+    let target = |off: i16| {
         let t = next as i64 + i64::from(off);
         if t < 0 || t >= n as i64 {
             Err(VerifyError::at(
@@ -260,182 +250,28 @@ fn successors(insns: &[Instruction], pc: usize) -> Result<Vec<usize>, VerifyErro
     match insns[pc] {
         Instruction::Exit => Ok(vec![]),
         Instruction::Jump { off } => Ok(vec![target(off)?]),
-        Instruction::Branch { off, .. } => Ok(vec![next_if_valid(next, n, pc)?, target(off)?]),
-        _ => Ok(vec![next_if_valid(next, n, pc)?]),
-    }
-}
-fn next_if_valid(next: usize, n: usize, pc: usize) -> Result<usize, VerifyError> {
-    if next >= n {
-        Err(VerifyError::at(
-            pc,
-            "reachable path falls off end without EXIT",
-        ))
-    } else {
-        Ok(next)
-    }
-}
-fn branch_possible(cond: Cond, r: Range, v: i64) -> (bool, bool) {
-    let (t, f) = match cond {
-        Cond::Eq => (r.lo <= v && v <= r.hi, r.lo != v || r.hi != v),
-        Cond::Ne => (r.lo != v || r.hi != v, r.lo <= v && v <= r.hi),
-        Cond::Gt => (r.hi > v, r.lo <= v),
-        Cond::Ge => (r.hi >= v, r.lo < v),
-        Cond::Lt => (r.lo < v, r.hi >= v),
-        Cond::Le => (r.lo <= v, r.hi > v),
-        Cond::Sgt => (r.hi > v, r.lo <= v),
-        Cond::Sge => (r.hi >= v, r.lo < v),
-        Cond::Slt => (r.lo < v, r.hi >= v),
-        Cond::Sle => (r.lo <= v, r.hi > v),
-    };
-    (t, f)
-}
-pub fn verify(bytes: &[u8]) -> Report {
-    match decode(bytes).and_then(|insns| verify_instructions(&insns)) {
-        Ok((states, steps)) => Report {
-            accepted: true,
-            instruction_count: states.0,
-            explored_states: states.1,
-            max_steps: steps,
-            message: "all reachable paths terminate; register and stack accesses are safe".into(),
-            pc: None,
-        },
-        Err(e) => Report {
-            accepted: false,
-            instruction_count: bytes.len() / 8,
-            explored_states: 0,
-            max_steps: 0,
-            message: e.reason,
-            pc: e.pc,
-        },
-    }
-}
-fn verify_instructions(insns: &[Instruction]) -> Result<((usize, usize), u64), VerifyError> {
-    let n = insns.len();
-    let mut graph = Vec::with_capacity(n);
-    for pc in 0..n {
-        graph.push(successors(insns, pc)?);
-    }
-    let mut reachable = vec![false; n];
-    let mut walk = vec![0usize];
-    while let Some(pc) = walk.pop() {
-        if reachable[pc] {
-            continue;
-        }
-        reachable[pc] = true;
-        walk.extend(graph[pc].iter().copied());
-    }
-    if let Some(pc) = reachable.iter().position(|v| !*v) {
-        return Err(VerifyError::at(pc, "unreachable instruction"));
-    }
-    for pc in 0..n {
-        if graph[pc].iter().any(|to| *to <= pc) && reachable[pc] {
-            validate_loop(insns, pc)?;
-        }
-    }
-    let mut states: Vec<Option<State>> = vec![None; n];
-    states[0] = Some(State::initial());
-    let mut q = VecDeque::from([0usize]);
-    let mut processed = vec![0u8; n];
-    let mut max_steps = 0u64;
-    let loop_headers: Vec<usize> = (0..n)
-        .filter(|pc| graph[*pc].iter().any(|to| *to <= *pc))
-        .map(|pc| {
-            (pc as i64
-                + 1
-                + match insns[pc] {
-                    Instruction::Branch { off, .. } => i64::from(off),
-                    _ => 0,
-                }) as usize
-        })
-        .collect();
-    while let Some(pc) = q.pop_front() {
-        processed[pc] = processed[pc].saturating_add(1);
-        if processed[pc] > 64 {
-            return Err(VerifyError::at(
-                pc,
-                "analysis did not converge within 64 state updates",
-            ));
-        }
-        let mut s = states[pc].clone().expect("queued state");
-        if loop_headers.contains(&pc) && processed[pc] > 1 {
-            continue;
-        }
-        s.steps = s.steps.saturating_add(1);
-        max_steps = max_steps.max(s.steps);
-        if s.steps > MAX_LOOP_ITERATIONS {
-            return Err(VerifyError::at(pc, "execution exceeds iteration bound"));
-        }
-        match insns[pc] {
-            Instruction::MovImm { dst, imm } => s.regs[dst as usize] = Range::exact(i64::from(imm)),
-            Instruction::AddImm { dst, imm } => {
-                s.regs[dst as usize] = s.regs[dst as usize].add(i64::from(imm))
+        Instruction::Branch { off, .. } => {
+            if next >= n {
+                return Err(VerifyError::at(
+                    pc,
+                    "reachable path falls off end without EXIT",
+                ));
             }
-            Instruction::SubImm { dst, imm } => {
-                s.regs[dst as usize] = s.regs[dst as usize].sub(i64::from(imm))
-            }
-            Instruction::LoadStack { dst, off } => {
-                check_stack(pc, off)?;
-                s.regs[dst as usize] = *s.stack.get(&off).ok_or_else(|| {
-                    VerifyError::at(
-                        pc,
-                        format!("load from uninitialized stack slot at offset {off}"),
-                    )
-                })?;
-            }
-            Instruction::StoreStack { src, off } => {
-                check_stack(pc, off)?;
-                s.stack.insert(off, s.regs[src as usize]);
-            }
-            _ => (),
+            Ok(vec![next, target(off)?])
         }
-        if let Instruction::Branch {
-            cond,
-            dst,
-            imm,
-            off,
-        } = insns[pc]
-        {
-            let (take, fall) = branch_possible(cond, s.regs[dst as usize], i64::from(imm));
-            let t = (pc as i64 + 1 + i64::from(off)) as usize;
-            if take {
-                propagate(t, &s, &mut states, &mut q);
+        _ => {
+            if next >= n {
+                Err(VerifyError::at(
+                    pc,
+                    "reachable path falls off end without EXIT",
+                ))
+            } else {
+                Ok(vec![next])
             }
-            if fall {
-                if pc + 1 >= n {
-                    return Err(VerifyError::at(
-                        pc,
-                        "reachable path falls off end without EXIT",
-                    ));
-                }
-                propagate(pc + 1, &s, &mut states, &mut q);
-            }
-        } else {
-            for &to in &graph[pc] {
-                propagate(to, &s, &mut states, &mut q);
-            }
-        }
-    }
-    Ok((
-        (n, states.iter().filter(|s| s.is_some()).count()),
-        max_steps,
-    ))
-}
-fn propagate(pc: usize, s: &State, states: &mut [Option<State>], q: &mut VecDeque<usize>) {
-    match &mut states[pc] {
-        Some(old) => {
-            let prior = old.clone();
-            old.merge(s);
-            if *old != prior {
-                q.push_back(pc);
-            }
-        }
-        None => {
-            states[pc] = Some(s.clone());
-            q.push_back(pc);
         }
     }
 }
-fn check_stack(pc: usize, off: i16) -> Result<(), VerifyError> {
+fn check_stack(pc: usize, off: i16) -> Result<usize, VerifyError> {
     let start = i32::from(off);
     if start % 8 != 0 {
         return Err(VerifyError::at(
@@ -452,71 +288,474 @@ fn check_stack(pc: usize, off: i16) -> Result<(), VerifyError> {
             ),
         ));
     }
-    Ok(())
+    Ok(((-start - 8) / 8) as usize)
 }
-fn validate_loop(insns: &[Instruction], pc: usize) -> Result<(), VerifyError> {
-    let Instruction::Branch {
-        cond,
-        dst,
-        imm,
-        off,
-    } = insns[pc]
-    else {
-        return Err(VerifyError::at(
-            pc,
-            "backward edge is not a conditional bounded loop",
-        ));
-    };
-    let target = (pc as i64 + 1 + i64::from(off)) as usize;
-    if target > pc {
-        return Ok(());
+fn branch(cond: Cond, r: Range, v: i64) -> (bool, bool) {
+    match cond {
+        Cond::Eq => (r.lo <= v && v <= r.hi, r.lo != v || r.hi != v),
+        Cond::Ne => (r.lo != v || r.hi != v, r.lo <= v && v <= r.hi),
+        Cond::Gt | Cond::Sgt => (r.hi > v, r.lo <= v),
+        Cond::Ge | Cond::Sge => (r.hi >= v, r.lo < v),
+        Cond::Lt | Cond::Slt => (r.lo < v, r.hi >= v),
+        Cond::Le | Cond::Sle => (r.lo <= v, r.hi > v),
     }
-    let init = match target.checked_sub(1).and_then(|i| insns.get(i)) {
-        Some(Instruction::MovImm { dst: d, imm: v }) if *d == dst => i64::from(*v),
-        _ => {
-            return Err(VerifyError::at(
-                pc,
-                "bounded loop counter must be initialized immediately before loop header",
-            ))
+}
+fn propagate(pc: usize, s: &State, states: &mut [Option<State>], q: &mut VecDeque<usize>) {
+    if let Some(old) = &mut states[pc] {
+        let prior = old.clone();
+        old.merge(s);
+        if *old != prior {
+            q.push_back(pc);
         }
-    };
-    let mut decrements = 0;
-    for insn in &insns[target..pc] {
-        if let Instruction::SubImm { dst: d, imm: v } = *insn {
-            if d == dst && v > 0 {
-                decrements += 1;
+    } else {
+        states[pc] = Some(s.clone());
+        q.push_back(pc);
+    }
+}
+fn verify_insns(insns: &[Instruction], limit: usize) -> Result<(usize, u64), VerifyError> {
+    let n = insns.len();
+    if n > limit {
+        return Err(VerifyError::global(
+            "instruction count exceeds configured state limit",
+        ));
+    }
+    let mut graph = Vec::with_capacity(n);
+    for pc in 0..n {
+        graph.push(successors(insns, pc)?);
+    }
+    let mut reachable = vec![false; n];
+    let mut walk = vec![0];
+    while let Some(pc) = walk.pop() {
+        if !reachable[pc] {
+            reachable[pc] = true;
+            walk.extend(graph[pc].iter().copied());
+        }
+    }
+    if let Some(pc) = reachable.iter().position(|x| !*x) {
+        return Err(VerifyError::at(pc, "unreachable instruction"));
+    }
+    let loops = validate_loops(insns)?;
+    let mut states = vec![None; n];
+    states[0] = Some(State::initial());
+    let mut q = VecDeque::from([0]);
+    let mut updates = 0usize;
+    let mut max_steps = 0;
+    while let Some(pc) = q.pop_front() {
+        updates += 1;
+        if updates > limit {
+            return Err(VerifyError::at(pc, "analysis state limit exceeded"));
+        }
+        let mut s = states[pc].clone().expect("queued state");
+        s.steps = s.steps.saturating_add(1);
+        max_steps = max_steps.max(s.steps);
+        match insns[pc] {
+            Instruction::MovImm { dst, imm } => s.regs[dst as usize] = Range::exact(i64::from(imm)),
+            Instruction::AddImm { dst, imm } => {
+                s.regs[dst as usize] = s.regs[dst as usize].add(i64::from(imm))
+            }
+            Instruction::SubImm { dst, imm } => {
+                s.regs[dst as usize] = s.regs[dst as usize].add(-i64::from(imm))
+            }
+            Instruction::LoadStack { dst, off } => {
+                let slot = check_stack(pc, off)?;
+                if !s.initialized[slot] {
+                    return Err(VerifyError::at(
+                        pc,
+                        format!("load from uninitialized stack slot at offset {off}"),
+                    ));
+                }
+                s.regs[dst as usize] = Range::UNKNOWN;
+            }
+            Instruction::StoreStack { src: _, off } => {
+                let slot = check_stack(pc, off)?;
+                s.initialized[slot] = true;
+            }
+            _ => (),
+        }
+        if let Instruction::Branch {
+            cond,
+            dst,
+            imm,
+            off,
+        } = insns[pc]
+        {
+            let (take, fall) = branch(cond, s.regs[dst as usize], i64::from(imm));
+            if let Some((_header, iterations)) = loops.get(&pc).copied() {
+                if s.regs[dst as usize].hi <= 0 {
+                    if fall {
+                        propagate(pc + 1, &s, &mut states, &mut q);
+                    }
+                } else {
+                    if s.regs[dst as usize].hi > iterations as i64 {
+                        return Err(VerifyError::at(
+                            pc,
+                            "loop execution exceeds iteration bound",
+                        ));
+                    }
+                    let mut exit = s.clone();
+                    exit.regs[dst as usize] = Range {
+                        lo: 0,
+                        hi: s.regs[dst as usize].hi,
+                    };
+                    propagate(pc + 1, &exit, &mut states, &mut q);
+                }
+            } else {
+                if take {
+                    propagate(
+                        (pc as i64 + 1 + i64::from(off)) as usize,
+                        &s,
+                        &mut states,
+                        &mut q,
+                    );
+                }
+                if fall {
+                    propagate(pc + 1, &s, &mut states, &mut q);
+                }
+            }
+        } else if let Instruction::Jump { off } = insns[pc] {
+            let target = (pc as i64 + 1 + i64::from(off)) as usize;
+            if target < pc && loops.values().any(|(header, _)| *header == target) {
+                continue;
+            }
+            propagate(target, &s, &mut states, &mut q);
+        } else {
+            for &to in &graph[pc] {
+                propagate(to, &s, &mut states, &mut q);
             }
         }
     }
-    if insns[target..pc].iter().any(|i| matches!(i, Instruction::MovImm { dst: d, .. } | Instruction::AddImm { dst: d, .. } if *d == dst)) {
-        return Err(VerifyError::at(pc, "loop counter may only be changed by its single decrement"));
+    Ok((states.iter().filter(|s| s.is_some()).count(), max_steps))
+}
+fn validate_loops(insns: &[Instruction]) -> Result<BTreeMap<usize, (usize, u64)>, VerifyError> {
+    let mut loops = BTreeMap::new();
+    for (pc, insn) in insns.iter().enumerate() {
+        let Instruction::Branch {
+            cond: Cond::Gt,
+            dst,
+            imm: 0,
+            off,
+        } = insn
+        else {
+            continue;
+        };
+        let target = (pc as i64 + 1 + i64::from(*off)) as usize;
+        if target >= pc {
+            continue;
+        }
+        if target == 0
+            || !matches!(insns[target - 1], Instruction::MovImm { dst: d, .. } if d == *dst)
+        {
+            continue;
+        }
+        let init = match target.checked_sub(1).and_then(|i| insns.get(i)) {
+            Some(Instruction::MovImm { dst: d, imm }) if d == dst && *imm >= 0 => *imm as u64,
+            _ => {
+                return Err(VerifyError::at(
+                    pc,
+                    "loop counter must be initialized before loop header",
+                ))
+            }
+        };
+        let decs = insns[target..pc]
+            .iter()
+            .filter(|i| matches!(i,Instruction::SubImm{dst:d,imm:1}if d==dst))
+            .count();
+        if decs != 1
+            || insns[target..pc].iter().any(|i| {
+                matches!(
+                    i,
+                    Instruction::Branch { .. } | Instruction::Jump { .. } | Instruction::Exit
+                )
+            })
+        {
+            return Err(VerifyError::at(
+                pc,
+                "loop must be straight-line with one decrement of its initialized counter",
+            ));
+        }
+        if init > MAX_LOOP_ITERATIONS {
+            return Err(VerifyError::at(
+                pc,
+                "loop iteration bound exceeds configured limit",
+            ));
+        }
+        loops.insert(pc, (target, init));
     }
-    if decrements != 1 {
-        return Err(VerifyError::at(
-            pc,
-            "bounded loop must decrement its counter exactly once per iteration",
-        ));
+    Ok(loops)
+}
+pub fn verify_with_limit(bytes: &[u8], max_states: usize) -> Report {
+    let result = decode(bytes).and_then(|i| verify_insns(&i, max_states));
+    match result {
+        Ok((count, steps)) => Report {
+            accepted: true,
+            instruction_count: bytes.len() / 8,
+            explored_states: count,
+            max_steps: steps,
+            message: "all reachable paths terminate; register and stack accesses are safe".into(),
+            pc: None,
+        },
+        Err(e) => Report {
+            accepted: false,
+            instruction_count: bytes.len() / 8,
+            explored_states: 0,
+            max_steps: 0,
+            message: e.reason,
+            pc: e.pc,
+        },
     }
-    if insns[target..pc].iter().any(|i| {
-        matches!(
-            i,
-            Instruction::Jump { .. } | Instruction::Branch { .. } | Instruction::Exit
-        )
-    }) {
-        return Err(VerifyError::at(
-            pc,
-            "bounded loop body must be straight-line",
-        ));
-    }
-    let max = match cond {
-        Cond::Gt if imm == 0 && init >= 0 => init as u64,
-        _ => return Err(VerifyError::at(pc, "loop branch must use JGT counter, 0")),
+}
+pub fn verify(bytes: &[u8]) -> Report {
+    verify_with_limit(bytes, DEFAULT_MAX_STATES)
+}
+
+/// Decode an explicitly encoded JSON instruction array. Each instruction is an object with `op` and
+/// operands: `mov/add/sub {dst,imm}`, `load {dst,off}`, `store {src,off}`, `ja {off}`,
+/// `branch {cond,dst,imm,off}`, or `exit`.
+pub fn parse_json_program(input: &str) -> Result<Vec<u8>, VerifyError> {
+    let value = JsonParser::new(input).parse()?;
+    let items = match value {
+        Json::Array(v) => v,
+        _ => return Err(VerifyError::global("JSON program must be an array")),
     };
-    if max > MAX_LOOP_ITERATIONS {
-        return Err(VerifyError::at(
-            pc,
-            "loop iteration bound exceeds configured limit",
-        ));
+    if items.is_empty() {
+        return Err(VerifyError::global("program is empty"));
     }
-    Ok(())
+    if items.len() > 1_000_000 {
+        return Err(VerifyError::global("instruction count exceeds input bound"));
+    }
+    let mut bytes = Vec::with_capacity(items.len() * 8);
+    for (pc, item) in items.iter().enumerate() {
+        let obj = match item {
+            Json::Object(m) => m,
+            _ => return Err(VerifyError::at(pc, "instruction must be an object")),
+        };
+        let op = get_str(obj, "op", pc)?;
+        let (code, regs, off, imm) = match op {
+            "mov" => (0xb7, get_u8(obj, "dst", pc)?, 0, get_i32(obj, "imm", pc)?),
+            "add" => (0x07, get_u8(obj, "dst", pc)?, 0, get_i32(obj, "imm", pc)?),
+            "sub" => (0x17, get_u8(obj, "dst", pc)?, 0, get_i32(obj, "imm", pc)?),
+            "load" => (
+                0x79,
+                get_u8(obj, "dst", pc)? | 0xa0,
+                get_i16(obj, "off", pc)?,
+                0,
+            ),
+            "store" => (
+                0x7b,
+                (get_u8(obj, "src", pc)? << 4) | 10,
+                get_i16(obj, "off", pc)?,
+                0,
+            ),
+            "ja" => (0x05, 0, get_i16(obj, "off", pc)?, 0),
+            "exit" => (0x95, 0, 0, 0),
+            "branch" => {
+                let cond = get_str(obj, "cond", pc)?;
+                let code = match cond {
+                    "eq" => 0x15,
+                    "ne" => 0x55,
+                    "gt" => 0x25,
+                    "ge" => 0x35,
+                    "lt" => 0xa5,
+                    "le" => 0xb5,
+                    "sgt" => 0x65,
+                    "sge" => 0x75,
+                    "slt" => 0xc5,
+                    "sle" => 0xd5,
+                    _ => return Err(VerifyError::at(pc, "unknown branch condition")),
+                };
+                (
+                    code,
+                    get_u8(obj, "dst", pc)?,
+                    get_i16(obj, "off", pc)?,
+                    get_i32(obj, "imm", pc)?,
+                )
+            }
+            _ => return Err(VerifyError::at(pc, format!("unsupported operation {op}"))),
+        };
+        bytes.push(code);
+        bytes.push(regs);
+        bytes.extend(off.to_le_bytes());
+        bytes.extend(imm.to_le_bytes());
+    }
+    Ok(bytes)
+}
+fn get_str<'a>(o: &'a BTreeMap<String, Json>, k: &str, pc: usize) -> Result<&'a str, VerifyError> {
+    match o.get(k) {
+        Some(Json::String(s)) => Ok(s),
+        _ => Err(VerifyError::at(pc, format!("{k} must be a string"))),
+    }
+}
+fn get_num(o: &BTreeMap<String, Json>, k: &str, pc: usize) -> Result<i64, VerifyError> {
+    match o.get(k) {
+        Some(Json::Number(n)) => Ok(*n),
+        _ => Err(VerifyError::at(pc, format!("{k} must be an integer"))),
+    }
+}
+fn get_i32(o: &BTreeMap<String, Json>, k: &str, pc: usize) -> Result<i32, VerifyError> {
+    i32::try_from(get_num(o, k, pc)?)
+        .map_err(|_| VerifyError::at(pc, format!("{k} is outside i32 range")))
+}
+fn get_i16(o: &BTreeMap<String, Json>, k: &str, pc: usize) -> Result<i16, VerifyError> {
+    i16::try_from(get_num(o, k, pc)?)
+        .map_err(|_| VerifyError::at(pc, format!("{k} is outside i16 range")))
+}
+fn get_u8(o: &BTreeMap<String, Json>, k: &str, pc: usize) -> Result<u8, VerifyError> {
+    u8::try_from(get_num(o, k, pc)?)
+        .map_err(|_| VerifyError::at(pc, format!("{k} is outside u8 range")))
+}
+#[derive(Debug)]
+enum Json {
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+    String(String),
+    Number(i64),
+    Other,
+}
+struct JsonParser<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            b: s.as_bytes(),
+            p: 0,
+        }
+    }
+    fn ws(&mut self) {
+        while self.b.get(self.p).is_some_and(u8::is_ascii_whitespace) {
+            self.p += 1;
+        }
+    }
+    fn parse(mut self) -> Result<Json, VerifyError> {
+        let v = self.value()?;
+        self.ws();
+        if self.p != self.b.len() {
+            return Err(VerifyError::global("trailing JSON data"));
+        }
+        Ok(v)
+    }
+    fn value(&mut self) -> Result<Json, VerifyError> {
+        self.ws();
+        match self.b.get(self.p) {
+            Some(b'[') => self.array(),
+            Some(b'{') => self.object(),
+            Some(b'"') => self.string().map(Json::String),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b't') => {
+                self.literal(b"true")?;
+                Ok(Json::Other)
+            }
+            Some(b'f') => {
+                self.literal(b"false")?;
+                Ok(Json::Other)
+            }
+            Some(b'n') => {
+                self.literal(b"null")?;
+                Ok(Json::Other)
+            }
+            _ => Err(VerifyError::global("invalid JSON value")),
+        }
+    }
+    fn literal(&mut self, s: &[u8]) -> Result<(), VerifyError> {
+        if self.b.get(self.p..self.p + s.len()) == Some(s) {
+            self.p += s.len();
+            Ok(())
+        } else {
+            Err(VerifyError::global("invalid JSON literal"))
+        }
+    }
+    fn array(&mut self) -> Result<Json, VerifyError> {
+        self.p += 1;
+        let mut a = Vec::new();
+        self.ws();
+        if self.b.get(self.p) == Some(&b']') {
+            self.p += 1;
+            return Ok(Json::Array(a));
+        }
+        loop {
+            a.push(self.value()?);
+            self.ws();
+            match self.b.get(self.p) {
+                Some(b',') => self.p += 1,
+                Some(b']') => {
+                    self.p += 1;
+                    break;
+                }
+                _ => return Err(VerifyError::global("invalid JSON array")),
+            }
+        }
+        Ok(Json::Array(a))
+    }
+    fn object(&mut self) -> Result<Json, VerifyError> {
+        self.p += 1;
+        let mut m = BTreeMap::new();
+        self.ws();
+        if self.b.get(self.p) == Some(&b'}') {
+            self.p += 1;
+            return Ok(Json::Object(m));
+        }
+        loop {
+            self.ws();
+            let k = self.string()?;
+            self.ws();
+            if self.b.get(self.p) != Some(&b':') {
+                return Err(VerifyError::global("invalid JSON object"));
+            }
+            self.p += 1;
+            let v = self.value()?;
+            if m.insert(k, v).is_some() {
+                return Err(VerifyError::global("duplicate JSON object key"));
+            }
+            self.ws();
+            match self.b.get(self.p) {
+                Some(b',') => self.p += 1,
+                Some(b'}') => {
+                    self.p += 1;
+                    break;
+                }
+                _ => return Err(VerifyError::global("invalid JSON object")),
+            }
+        }
+        Ok(Json::Object(m))
+    }
+    fn string(&mut self) -> Result<String, VerifyError> {
+        if self.b.get(self.p) != Some(&b'"') {
+            return Err(VerifyError::global("expected JSON string"));
+        }
+        self.p += 1;
+        let start = self.p;
+        while let Some(c) = self.b.get(self.p) {
+            if *c == b'"' {
+                let s = std::str::from_utf8(&self.b[start..self.p])
+                    .map_err(|_| VerifyError::global("invalid UTF-8 string"))?;
+                if s.contains('\\') {
+                    return Err(VerifyError::global("escaped JSON strings are unsupported"));
+                }
+                self.p += 1;
+                return Ok(s.to_string());
+            }
+            if *c == b'\\' || *c < 0x20 {
+                return Err(VerifyError::global(
+                    "escaped or control character in JSON string",
+                ));
+            }
+            self.p += 1;
+        }
+        Err(VerifyError::global("unterminated JSON string"))
+    }
+    fn number(&mut self) -> Result<Json, VerifyError> {
+        let start = self.p;
+        if self.b.get(self.p) == Some(&b'-') {
+            self.p += 1;
+        }
+        while self.b.get(self.p).is_some_and(u8::is_ascii_digit) {
+            self.p += 1;
+        }
+        let s = std::str::from_utf8(&self.b[start..self.p]).unwrap_or("");
+        let n = s
+            .parse()
+            .map_err(|_| VerifyError::global("JSON number must be a signed integer"))?;
+        Ok(Json::Number(n))
+    }
 }

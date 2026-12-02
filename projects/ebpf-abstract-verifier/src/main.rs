@@ -1,63 +1,86 @@
-use ebpf_abstract_verifier::verify;
-use std::{env, fs, process};
-fn main() {
-    let args = env::args().skip(1);
-    let mut json = false;
-    let mut hex = false;
+use ebpf_abstract_verifier::{parse_json_program, verify, verify_with_limit, DEFAULT_MAX_STATES};
+use std::{env, fs, process::ExitCode};
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let mut max_states = DEFAULT_MAX_STATES;
+    let mut bytecode = false;
     let mut path = None;
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            "--hex" => hex = true,
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--max-states" => {
+                let Some(value) = args.next() else {
+                    eprintln!("--max-states requires a value");
+                    return ExitCode::from(2);
+                };
+                max_states = match value.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        eprintln!("invalid --max-states");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--bytecode" => bytecode = true,
             "-h" | "--help" => {
-                println!("usage: ebpf-abstract-verifier [--json] [--hex] <file-or-hex>");
-                return;
+                println!("usage: ebpf-abstract-verifier [--max-states N] [--bytecode] <input>");
+                return ExitCode::SUCCESS;
             }
-            _ if path.is_none() => path = Some(a),
+            _ if path.is_none() => path = Some(arg),
             _ => {
-                eprintln!("unexpected argument: {a}");
-                process::exit(2)
+                eprintln!("unexpected argument: {arg}");
+                return ExitCode::from(2);
             }
         }
     }
-    let Some(input) = path else {
-        eprintln!("missing input");
-        process::exit(2)
+    let Some(path) = path else {
+        eprintln!("missing JSON program path");
+        return ExitCode::from(2);
     };
-    let bytes = if hex {
-        let clean = input.split_whitespace().collect::<String>();
-        if clean.len() % 2 != 0 {
-            eprintln!("hex input must contain an even number of digits");
-            process::exit(2)
+    let bytes = if bytecode {
+        match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("read input: {e}");
+                return ExitCode::from(2);
+            }
         }
-        (0..clean.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&clean[i..i + 2], 16))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap_or_else(|_| {
-                eprintln!("invalid hex input");
-                process::exit(2)
-            })
     } else {
-        fs::read(input).unwrap_or_else(|e| {
-            eprintln!("read input: {e}");
-            process::exit(2)
+        let input = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("read input: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        match parse_json_program(&input) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("{{\"accepted\":false,\"instruction_count\":0,\"explored_states\":0,\"max_steps\":0,\"pc\":{},\"message\":\"{}\"}}",e.pc.map_or("null".into(),|pc|pc.to_string()),escape(&e.reason));
+                return ExitCode::from(1);
+            }
+        }
+    };
+    let r = if bytecode {
+        verify(&bytes)
+    } else {
+        verify_with_limit(&bytes, max_states)
+    };
+    println!("{{\"accepted\":{},\"instruction_count\":{},\"explored_states\":{},\"max_steps\":{},\"pc\":{},\"message\":\"{}\"}}",r.accepted,r.instruction_count,r.explored_states,r.max_steps,r.pc.map_or("null".into(),|pc|pc.to_string()),escape(&r.message));
+    if r.accepted {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+fn escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '"' => "\\\"".chars().collect::<Vec<_>>(),
+            '\\' => "\\\\".chars().collect(),
+            '\n' => "\\n".chars().collect(),
+            '\r' => "\\r".chars().collect(),
+            _ => vec![c],
         })
-    };
-    let report = verify(&bytes);
-    if json {
-        println!("{{\"accepted\":{},\"instruction_count\":{},\"explored_states\":{},\"max_steps\":{},\"pc\":{},\"message\":\"{}\"}}",report.accepted,report.instruction_count,report.explored_states,report.max_steps,report.pc.map_or("null".into(),|v|v.to_string()),report.message.replace('"',"\\\""));
-    } else {
-        println!(
-            "{}: {}",
-            if report.accepted { "ACCEPT" } else { "REJECT" },
-            report.message
-        );
-        if let Some(pc) = report.pc {
-            println!("instruction: {pc}");
-        }
-    }
-    if !report.accepted {
-        process::exit(1)
-    }
+        .collect()
 }
