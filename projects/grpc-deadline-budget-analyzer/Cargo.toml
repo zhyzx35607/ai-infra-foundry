@@ -1,0 +1,16 @@
+[package]
+name = "grpc-deadline-budget-analyzer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "grpc_deadline_budget_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grpc-deadline-budget-analyzer"
+path = "src/main.rs"
