@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-sql-effects-analyzer"
+version = "0.1.0"
+description = "Bounded static analysis of Python database effects and transaction boundaries"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+sql-effects-analyzer = "sql_effects_analyzer.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
