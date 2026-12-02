@@ -124,20 +124,50 @@ impl Ord for Completion { fn cmp(&self, o: &Self) -> Ordering { o.time.total_cmp
 
 /// Generates Poisson arrivals by inverse exponential inter-arrival sampling.
 pub fn generate_workload(w: &Workload) -> Result<Vec<Request>, String> {
+    if w.requests == 0 { return Err("requests must be positive".into()); }
     let mut rng = Rng(w.seed);
-    let mut at = 0.0;
     let mut out = Vec::with_capacity(w.requests);
-    for id in 0..w.requests {
-        let rate = match w.arrivals {
-            ArrivalProcess::Steady { rate_per_sec } => rate_per_sec,
-            ArrivalProcess::Burst { rate_per_sec, burst_rate_per_sec, burst_start_ms, burst_end_ms } => {
-                if at >= burst_start_ms && at < burst_end_ms { burst_rate_per_sec } else { rate_per_sec }
+    match w.arrivals {
+        ArrivalProcess::Steady { rate_per_sec } => {
+            valid_rate(rate_per_sec)?;
+            let mut at = 0.0;
+            for id in 0..w.requests {
+                at += exponential_gap(&mut rng, rate_per_sec);
+                out.push(Request { id, arrival_ms: at });
             }
-        };
-        at += -rng.unit().ln() * 1000.0 / rate;
-        out.push(Request { id, arrival_ms: at });
+        }
+        ArrivalProcess::Burst { rate_per_sec, burst_rate_per_sec, burst_start_ms, burst_end_ms } => {
+            valid_rate(rate_per_sec)?;
+            valid_rate(burst_rate_per_sec)?;
+            if !burst_start_ms.is_finite() || !burst_end_ms.is_finite() || burst_start_ms < 0.0 || burst_end_ms <= burst_start_ms {
+                return Err("burst interval must be finite, non-negative, and non-empty".into());
+            }
+            // A non-homogeneous Poisson process is sampled by carrying the same exponential
+            // hazard across each intensity boundary, rather than choosing a rate at an event.
+            let mut at = 0.0;
+            for id in 0..w.requests {
+                let mut hazard = -rng.unit().ln();
+                loop {
+                    let in_burst = at >= burst_start_ms && at < burst_end_ms;
+                    let rate = if in_burst { burst_rate_per_sec } else { rate_per_sec };
+                    let boundary = if at < burst_start_ms { burst_start_ms } else if at < burst_end_ms { burst_end_ms } else { f64::INFINITY };
+                    let available = (boundary - at) * rate / 1000.0;
+                    if hazard < available || !available.is_finite() {
+                        at += hazard * 1000.0 / rate;
+                        break;
+                    }
+                    hazard -= available;
+                    at = boundary;
+                }
+                out.push(Request { id, arrival_ms: at });
+            }
+        }
     }
     Ok(out)
+}
+
+fn exponential_gap(rng: &mut Rng, rate_per_sec: f64) -> f64 {
+    -rng.unit().ln() * 1000.0 / rate_per_sec
 }
 
 pub fn simulate(s: &Scenario) -> Result<Metrics, String> {
@@ -197,7 +227,7 @@ pub fn simulate(s: &Scenario) -> Result<Metrics, String> {
         p50_ms: percentile(&latencies, 0.50), p95_ms: percentile(&latencies, 0.95), p99_ms: percentile(&latencies, 0.99), outcomes,
         approximation: ApproximationMetadata { engine: "deterministic_discrete_event_v1".into(), arrival_model: arrival_model.into(), service_model: service_model.into(),
             assumptions: vec!["Single FCFS queue with work-conserving identical workers".into(), "Independent service draws from the configured distribution".into(), "Admission limit counts both running and waiting requests".into()],
-            limitations: vec![if burst { "Piecewise Poisson intensity changes only at arrivals; an interval crossed by an inter-arrival is sampled using the rate at the previous event." } else { "Poisson arrivals are assumed; correlated production traces are not represented." }.into(), "No batching, priorities, cancellations, retries, or time-varying worker capacity are modeled.".into(), "Percentiles describe this finite seeded sample, not a confidence interval or analytical guarantee.".into()] } })
+            limitations: vec![if burst { "Piecewise-constant Poisson intensity is an approximation to real burst shapes; arrivals remain independent conditional on the configured rate." } else { "Poisson arrivals are assumed; correlated production traces are not represented." }.into(), "No batching, priorities, cancellations, retries, or time-varying worker capacity are modeled.".into(), "Percentiles describe this finite seeded sample, not a confidence interval or analytical guarantee.".into()] } })
 }
 
 fn start(id: usize, now: f64, s: &Scenario, rng: &mut Rng, completions: &mut BinaryHeap<Completion>, outcomes: &mut [RequestResult]) {
@@ -237,5 +267,13 @@ mod tests {
         let burst = simulate(&scenario(2, true)).unwrap();
         assert!(burst.max_queue_depth > 0);
         assert!(burst.p95_ms.unwrap() > steady_four.p95_ms.unwrap());
+    }
+
+    #[test]
+    fn burst_generator_is_seeded_and_rejects_invalid_parameters() {
+        let workload = scenario(1, true).workload;
+        assert_eq!(serde_json::to_vec(&generate_workload(&workload).unwrap()).unwrap(), serde_json::to_vec(&generate_workload(&workload).unwrap()).unwrap());
+        let invalid = Workload { arrivals: ArrivalProcess::Burst { rate_per_sec: 1.0, burst_rate_per_sec: 2.0, burst_start_ms: 20.0, burst_end_ms: 10.0 }, requests: 4, seed: 3 };
+        assert!(generate_workload(&invalid).is_err());
     }
 }
