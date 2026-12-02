@@ -57,4 +57,81 @@ pub fn inspect(data: &[u8]) -> Report {
 }
 fn reloc_kind(machine:u16,ty:u32)->(&'static str,&'static str){match (machine,ty){(3,1)=> ("x86","R_386_32"),(3,2)=>("x86","R_386_PC32"),(3,6)=>("x86","R_386_GLOB_DAT"),(3,7)=>("x86","R_386_JUMP_SLOT"),(62,1)=>("x86_64","R_X86_64_64"),(62,2)=>("x86_64","R_X86_64_PC32"),(62,4)=>("x86_64","R_X86_64_PLT32"),(62,6)=>("x86_64","R_X86_64_GLOB_DAT"),(62,7)=>("x86_64","R_X86_64_JUMP_SLOT"),(62,8)=>("x86_64","R_X86_64_RELATIVE"),(183,257)=>("aarch64","R_AARCH64_ABS64"),(183,258)=>("aarch64","R_AARCH64_ABS32"),(183,260)=>("aarch64","R_AARCH64_PREL64"),(183,1025)=>("aarch64","R_AARCH64_GLOB_DAT"),(183,1026)=>("aarch64","R_AARCH64_JUMP_SLOT"),_=> ("unknown","unknown")}}
 
-#[cfg(test)] mod tests { use super::*; #[test] fn truncated_input_fails_bounded_and_structured(){let r=inspect(b"\x7fELF\x02\x01");assert_eq!(r.diagnostics[0].code,"truncated_header");} #[test] fn invalid_magic_is_diagnostic(){assert_eq!(inspect(b"hello").diagnostics[0].code,"invalid_magic");} }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put16(b: &mut [u8], p: usize, n: u16, be: bool) {
+        b[p..p + 2].copy_from_slice(&if be { n.to_be_bytes() } else { n.to_le_bytes() });
+    }
+    fn put32(b: &mut [u8], p: usize, n: u32, be: bool) {
+        b[p..p + 4].copy_from_slice(&if be { n.to_be_bytes() } else { n.to_le_bytes() });
+    }
+    fn put64(b: &mut [u8], p: usize, n: u64, be: bool) {
+        b[p..p + 8].copy_from_slice(&if be { n.to_be_bytes() } else { n.to_le_bytes() });
+    }
+
+    // Relocatable ELF with a section-name table, a named symbol, and one REL[A] record.
+    fn object(is64: bool, be: bool, machine: u16, ty: u32) -> Vec<u8> {
+        let (hdr, sh, sy, re) = if is64 { (64, 64, 24, 24) } else { (52, 40, 16, 8) };
+        let names = b"\0.shstrtab\0.strtab\0.symtab\0.reloc\0";
+        let strings = b"\0target\0";
+        let no = hdr;
+        let so = no + names.len();
+        let yo = so + strings.len();
+        let ro = yo + 2 * sy;
+        let sho = ro + re;
+        let mut b = vec![0; sho + 5 * sh];
+        b[..16].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        b[4] = if is64 { 2 } else { 1 };
+        b[5] = if be { 2 } else { 1 };
+        put16(&mut b, 16, 1, be); put16(&mut b, 18, machine, be); put32(&mut b, 20, 1, be);
+        if is64 { put64(&mut b, 40, sho as u64, be); put16(&mut b, 52, 64, be); put16(&mut b, 58, sh as u16, be); put16(&mut b, 60, 5, be); put16(&mut b, 62, 1, be); }
+        else { put32(&mut b, 32, sho as u32, be); put16(&mut b, 40, 52, be); put16(&mut b, 46, sh as u16, be); put16(&mut b, 48, 5, be); put16(&mut b, 50, 1, be); }
+        b[no..no + names.len()].copy_from_slice(names); b[so..so + strings.len()].copy_from_slice(strings);
+        let sym = yo + sy;
+        if is64 { put32(&mut b, sym, 1, be); b[sym + 4] = 0x12; put16(&mut b, sym + 6, 1, be); put64(&mut b, sym + 8, 0x1234, be); put64(&mut b, sym + 16, 8, be); put64(&mut b, ro, 0x20, be); put64(&mut b, ro + 8, (1u64 << 32) | u64::from(ty), be); }
+        else { put32(&mut b, sym, 1, be); put32(&mut b, sym + 4, 0x1234, be); put32(&mut b, sym + 8, 8, be); b[sym + 12] = 0x12; put16(&mut b, sym + 14, 1, be); put32(&mut b, ro, 0x20, be); put32(&mut b, ro + 4, (1 << 8) | ty, be); }
+        let sections = [(1, 3, no, names.len(), 0, 0, 0), (11, 3, so, strings.len(), 0, 0, 0), (19, 2, yo, 2 * sy, 2, 1, sy), (27, if is64 { 4 } else { 9 }, ro, re, 3, 1, re)];
+        for (i, (name, typ, off, size, link, info, ent)) in sections.into_iter().enumerate() {
+            let p = sho + (i + 1) * sh; put32(&mut b, p, name, be); put32(&mut b, p + 4, typ, be);
+            if is64 { put64(&mut b, p + 24, off as u64, be); put64(&mut b, p + 32, size as u64, be); put32(&mut b, p + 40, link, be); put32(&mut b, p + 44, info, be); put64(&mut b, p + 56, ent as u64, be); }
+            else { put32(&mut b, p + 16, off as u32, be); put32(&mut b, p + 20, size as u32, be); put32(&mut b, p + 24, link, be); put32(&mut b, p + 28, info, be); put32(&mut b, p + 36, ent as u32, be); }
+        }
+        b
+    }
+
+    #[test]
+    fn elf32_elf64_symbols_and_supported_relocations_decode() {
+        for (is64, be, machine, ty, kind) in [(false, false, 3, 2, "R_386_PC32"), (true, false, 62, 4, "R_X86_64_PLT32"), (true, true, 183, 257, "R_AARCH64_ABS64")] {
+            let r = inspect(&object(is64, be, machine, ty));
+            assert!(r.diagnostics.is_empty()); assert_eq!(r.class, if is64 { "ELF64" } else { "ELF32" });
+            assert_eq!(r.endian, if be { "big" } else { "little" }); assert_eq!(r.symbols[1].name, "target");
+            assert_eq!(r.symbols[1].value, 0x1234); assert_eq!(r.relocations.len(), 1);
+            assert_eq!(r.relocations[0].symbol.as_deref(), Some("target")); assert!(r.relocations[0].resolved);
+            assert_eq!(r.relocations[0].kind, kind); assert_eq!(r.relocations[0].offset, 0x20);
+        }
+    }
+
+    #[test]
+    fn unsupported_relocation_and_missing_symbol_are_diagnostics() {
+        let mut b = object(true, false, 62, 999); let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        let ro = u64::from_le_bytes(b[sho + 4 * 64 + 24..sho + 4 * 64 + 32].try_into().unwrap()) as usize;
+        put64(&mut b, ro + 8, (9u64 << 32) | 999, false); let r = inspect(&b);
+        assert_eq!(r.relocations[0].symbol_index, 9); assert!(!r.relocations[0].resolved);
+        assert_eq!(r.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), ["unresolved_symbol", "unsupported_relocation"]);
+        assert_eq!(r.diagnostics[0].section, Some(4)); assert_eq!(r.diagnostics[0].offset, Some(0x20));
+    }
+
+    #[test]
+    fn malformed_tables_and_truncated_headers_have_structured_codes() {
+        let mut b = object(true, false, 62, 1); put64(&mut b, 40, u64::MAX, false);
+        assert_eq!(inspect(&b).diagnostics[0].code, "invalid_section_table");
+        let mut b = object(true, false, 62, 1); let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        put64(&mut b, sho + 4 * 64 + 56, 0, false); let r = inspect(&b);
+        assert_eq!(r.diagnostics[0].code, "invalid_relocation_table"); assert_eq!(r.diagnostics[0].section, Some(4));
+        let r = inspect(b"\x7fELF\x02\x01"); assert_eq!(r.diagnostics[0].code, "truncated_header");
+        assert_eq!(r.diagnostics[0].offset, Some(6)); assert_eq!(inspect(b"hello").diagnostics[0].code, "invalid_magic");
+    }
+}
