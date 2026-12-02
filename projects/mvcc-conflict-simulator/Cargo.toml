@@ -1,0 +1,14 @@
+[package]
+name = "mvcc-conflict-simulator"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic snapshot-isolation transaction schedule simulator"
+license = "MIT"
+
+[lib]
+name = "mvcc_conflict_simulator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mvcc-sim"
+path = "src/main.rs"
