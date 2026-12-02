@@ -1,0 +1,1 @@
+{"initial":"new","states":["new","open","closed"],"messages":["hello","data","bye"],"transitions":[{"from":"new","message":"hello","to":"open","action":"allocate"},{"from":"open","message":"data","to":"open","guard":"authorized"},{"from":"open","message":"bye","to":"closed"}]}
