@@ -24,7 +24,72 @@ pub struct Workload {
     pub receiver_policy: ReceiverPolicy,
     #[serde(default)]
     pub scheduler: Scheduler,
+    #[serde(default)]
+    pub generated: Option<GeneratedWorkload>,
     pub actions: Vec<Action>,
+}
+
+/// Parameters for a reproducible workload. Generated actions are appended to
+/// explicitly listed actions and use odd client stream IDs starting at 1.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GeneratedWorkload {
+    pub stream_count: u32,
+    pub min_bytes: u64,
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub max_arrival_tick: u64,
+    #[serde(default)]
+    pub update_increment: u32,
+    #[serde(default)]
+    pub stall_count: u32,
+    #[serde(default = "default_stall_tick")]
+    pub max_stall_tick: u64,
+}
+
+const fn default_stall_tick() -> u64 {
+    20
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WorkloadConfig {
+    #[serde(default = "default_window")]
+    connection_window: i64,
+    #[serde(default = "default_window")]
+    stream_window: i64,
+    #[serde(default = "default_chunk")]
+    chunk_size: u32,
+    #[serde(default)]
+    starvation_after: u64,
+    #[serde(default)]
+    seed: u64,
+    #[serde(default)]
+    sender_policy: SenderPolicy,
+    #[serde(default)]
+    receiver_policy: ReceiverPolicy,
+    #[serde(default)]
+    scheduler: Scheduler,
+    #[serde(default)]
+    generated: Option<GeneratedWorkload>,
+}
+
+/// Parses the same JSON object shape used by the JSONL CLI header.
+pub fn workload_from_config(
+    config: &str,
+    actions: Vec<Action>,
+) -> Result<Workload, serde_json::Error> {
+    let config: WorkloadConfig = serde_json::from_str(config)?;
+    Ok(Workload {
+        connection_window: config.connection_window,
+        stream_window: config.stream_window,
+        chunk_size: config.chunk_size,
+        starvation_after: config.starvation_after,
+        seed: config.seed,
+        sender_policy: config.sender_policy,
+        receiver_policy: config.receiver_policy,
+        scheduler: config.scheduler,
+        generated: config.generated,
+        actions,
+    })
 }
 
 const fn default_window() -> i64 {
@@ -139,6 +204,7 @@ pub enum SimError {
         outstanding: u64,
     },
     TimeWentBackwards,
+    InvalidGeneratedWorkload,
 }
 impl std::fmt::Display for SimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -161,6 +227,44 @@ struct Stream {
 }
 
 impl Workload {
+    fn actions(&self) -> Vec<Action> {
+        let mut actions = self.actions.clone();
+        if let Some(generated) = &self.generated {
+            let mut rng = SeededRng(self.seed);
+            let streams = generated.stream_count.min(0x3fff_ffff);
+            for index in 0..streams {
+                let stream_id = index * 2 + 1;
+                let at = rng.range(generated.max_arrival_tick);
+                let bytes = generated.min_bytes.saturating_add(
+                    rng.range(generated.max_bytes.saturating_sub(generated.min_bytes)),
+                );
+                actions.push(Action::AddStream {
+                    stream_id,
+                    bytes,
+                    at,
+                });
+                for _ in 0..generated.stall_count {
+                    if generated.update_increment > 0 {
+                        let update_at = at
+                            .saturating_add(1)
+                            .saturating_add(rng.range(generated.max_stall_tick));
+                        actions.push(Action::WindowUpdate {
+                            stream_id: Some(stream_id),
+                            increment: generated.update_increment,
+                            at: update_at,
+                        });
+                        actions.push(Action::WindowUpdate {
+                            stream_id: None,
+                            increment: generated.update_increment,
+                            at: update_at,
+                        });
+                    }
+                }
+            }
+        }
+        actions
+    }
+
     pub fn validate(&self) -> Result<(), SimError> {
         if !(0..=MAX_WINDOW).contains(&self.connection_window) {
             return Err(SimError::InvalidWindow(self.connection_window));
@@ -170,6 +274,14 @@ impl Workload {
         }
         if self.chunk_size == 0 {
             return Err(SimError::ZeroIncrement);
+        }
+        if let Some(generated) = &self.generated {
+            if generated.min_bytes > generated.max_bytes || generated.stream_count > 0x3fff_ffff {
+                return Err(SimError::InvalidGeneratedWorkload);
+            }
+            if generated.stall_count > 0 && generated.update_increment == 0 {
+                return Err(SimError::ZeroIncrement);
+            }
         }
         for action in &self.actions {
             match action {
@@ -192,8 +304,8 @@ impl Workload {
     }
     pub fn simulate(&self) -> Result<Report, SimError> {
         self.validate()?;
-        let mut actions: Vec<(usize, &Action)> = self.actions.iter().enumerate().collect();
-        actions.sort_by_key(|(i, a)| (a.at(), *i));
+        let mut actions = self.actions();
+        actions.sort_by_key(Action::at);
         let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
         let mut connection = self.connection_window;
         let mut connection_capacity = self.connection_window as u64;
@@ -202,7 +314,7 @@ impl Workload {
         let mut now = 0u64;
         let mut cursor = 0usize;
         let mut events = Vec::new();
-        for (_, action) in actions {
+        for action in &actions {
             if action.at() < now {
                 return Err(SimError::TimeWentBackwards);
             }
@@ -457,6 +569,25 @@ impl Workload {
         })
     }
 }
+
+/// Small fixed algorithm so seeded traces remain stable across Rust versions.
+struct SeededRng(u64);
+impl SeededRng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+    fn range(&mut self, maximum: u64) -> u64 {
+        if maximum == u64::MAX {
+            self.next()
+        } else {
+            self.next() % (maximum + 1)
+        }
+    }
+}
 fn event(
     at: u64,
     kind: &str,
@@ -488,6 +619,7 @@ pub fn built_in_scenarios() -> BTreeMap<&'static str, Workload> {
             sender_policy: SenderPolicy::Greedy,
             receiver_policy: ReceiverPolicy::Manual,
             scheduler: Scheduler::RoundRobin,
+            generated: None,
             actions: vec![
                 Action::AddStream {
                     stream_id: 1,
@@ -543,6 +675,7 @@ pub fn built_in_scenarios() -> BTreeMap<&'static str, Workload> {
             sender_policy: SenderPolicy::Greedy,
             receiver_policy: ReceiverPolicy::Manual,
             scheduler: Scheduler::RoundRobin,
+            generated: None,
             actions: vec![
                 Action::AddStream {
                     stream_id: 1,
@@ -597,6 +730,7 @@ mod tests {
             sender_policy: SenderPolicy::default(),
             receiver_policy: ReceiverPolicy::default(),
             scheduler: Scheduler::default(),
+            generated: None,
             actions: vec![Action::WindowUpdate {
                 stream_id: None,
                 increment: 1,
@@ -604,5 +738,28 @@ mod tests {
             }],
         };
         assert_eq!(w.simulate().unwrap_err(), SimError::WindowOverflow);
+    }
+
+    #[test]
+    fn generated_traces_repeat_by_seed_and_vary_across_seeds() {
+        let config = r#"{"connection_window":10,"stream_window":10,"chunk_size":10,"seed":41,"generated":{"stream_count":3,"min_bytes":30,"max_bytes":50,"max_arrival_tick":4,"stall_count":2,"max_stall_tick":8,"update_increment":10}}"#;
+        let workload = workload_from_config(config, vec![]).unwrap();
+        let first = workload.simulate().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&workload.simulate().unwrap()).unwrap()
+        );
+        let other = workload_from_config(&config.replace("41", "42"), vec![])
+            .unwrap()
+            .simulate()
+            .unwrap();
+        assert_ne!(
+            serde_json::to_vec(&first.events).unwrap(),
+            serde_json::to_vec(&other.events).unwrap()
+        );
+        assert!(first
+            .events
+            .iter()
+            .any(|event| event.kind == "writer_blocked"));
     }
 }

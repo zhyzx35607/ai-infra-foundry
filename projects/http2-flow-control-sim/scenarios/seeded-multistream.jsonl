@@ -1,10 +1,1 @@
-{"connection_window":12000,"stream_window":6000,"chunk_size":1500,"starvation_after":6,"seed":20270105}
-{"type":"add_stream","stream_id":1,"bytes":18000,"at":0}
-{"type":"add_stream","stream_id":3,"bytes":15000,"at":0}
-{"type":"add_stream","stream_id":5,"bytes":12000,"at":1}
-{"type":"window_update","stream_id":1,"increment":3000,"at":4}
-{"type":"window_update","increment":6000,"at":4}
-{"type":"window_update","stream_id":3,"increment":3000,"at":7}
-{"type":"window_update","increment":6000,"at":7}
-{"type":"window_update","stream_id":5,"increment":3000,"at":10}
-{"type":"window_update","increment":6000,"at":10}
+{"connection_window":12000,"stream_window":6000,"chunk_size":1500,"starvation_after":6,"seed":20270105,"generated":{"stream_count":3,"min_bytes":12000,"max_bytes":18000,"max_arrival_tick":2,"stall_count":2,"max_stall_tick":8,"update_increment":3000}}

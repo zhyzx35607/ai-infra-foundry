@@ -20,26 +20,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let workload = scenarios.get(args[1].as_str()).ok_or("unknown scenario")?;
             print_report(workload.simulate()?);
         }
-        Some("run") if args.len() == 2 => {
-            let workload = read_jsonl(&args[1])?;
+        Some("run") if args.len() == 2 || args.len() == 4 && args[2] == "--seed" => {
+            let mut workload = read_jsonl(&args[1])?;
+            if args.len() == 4 {
+                workload.seed = args[3].parse()?;
+            }
             print_report(workload.simulate()?);
         }
         Some("sweep") if args.len() == 1 => run_sweep()?,
-        _ => return Err("usage: http2-flow-control-sim scenario <competing|starvation> | run <workload.jsonl> | sweep".into()),
+        _ => return Err("usage: http2-flow-control-sim scenario <competing|starvation> | run <workload.jsonl> [--seed <u64>] | sweep".into()),
     }
     Ok(())
 }
 
 fn read_jsonl(path: &str) -> Result<Workload, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
-    let mut connection_window = None;
-    let mut stream_window = None;
-    let mut chunk_size = None;
-    let mut starvation_after = 0;
-    let mut seed = 0;
-    let mut sender_policy = SenderPolicy::default();
-    let mut receiver_policy = ReceiverPolicy::default();
-    let mut scheduler = Scheduler::default();
+    let mut config = serde_json::Map::new();
     let mut actions = Vec::new();
     for (line_number, line) in BufReader::new(file).lines().enumerate() {
         let line = line?;
@@ -54,46 +50,19 @@ fn read_jsonl(path: &str) -> Result<Workload, Box<dyn std::error::Error>> {
                     .map_err(|error| format!("line {}: {error}", line_number + 1))?,
             );
         } else {
-            connection_window = value
-                .get("connection_window")
-                .and_then(|v| v.as_i64())
-                .or(connection_window);
-            stream_window = value
-                .get("stream_window")
-                .and_then(|v| v.as_i64())
-                .or(stream_window);
-            chunk_size = value
-                .get("chunk_size")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .or(chunk_size);
-            starvation_after = value
-                .get("starvation_after")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(starvation_after);
-            seed = value.get("seed").and_then(|v| v.as_u64()).unwrap_or(seed);
-            if let Some(policy) = value.get("sender_policy") {
-                sender_policy = serde_json::from_value(policy.clone())?;
-            }
-            if let Some(policy) = value.get("receiver_policy") {
-                receiver_policy = serde_json::from_value(policy.clone())?;
-            }
-            if let Some(policy) = value.get("scheduler") {
-                scheduler = serde_json::from_value(policy.clone())?;
+            if let Some(object) = value.as_object() {
+                config.extend(
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
             }
         }
     }
-    Ok(Workload {
-        connection_window: connection_window.unwrap_or(65_535),
-        stream_window: stream_window.unwrap_or(65_535),
-        chunk_size: chunk_size.unwrap_or(16_384),
-        starvation_after,
-        seed,
-        sender_policy,
-        receiver_policy,
-        scheduler,
+    Ok(http2_flow_control_sim::workload_from_config(
+        &serde_json::Value::Object(config).to_string(),
         actions,
-    })
+    )?)
 }
 
 fn print_report(report: http2_flow_control_sim::Report) {
@@ -122,6 +91,7 @@ fn run_sweep() -> Result<(), Box<dyn std::error::Error>> {
                 sender_policy: SenderPolicy::default(),
                 receiver_policy: ReceiverPolicy::default(),
                 scheduler: Scheduler::default(),
+                generated: None,
                 actions: vec![
                     Action::AddStream {
                         stream_id: 1,
