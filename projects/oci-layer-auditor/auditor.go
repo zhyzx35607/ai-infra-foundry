@@ -46,6 +46,15 @@ type Finding struct {
 	Message    string `json:"message"`
 }
 
+// PathEvent records a layer that introduced, replaced, or removed a path.
+type PathEvent struct {
+	Path     string `json:"path"`
+	Action   string `json:"action"`
+	Layer    int    `json:"layer"`
+	Previous int    `json:"previous_layer,omitempty"`
+	Digest   string `json:"digest,omitempty"`
+}
+
 type LayerReport struct {
 	Index     int    `json:"index"`
 	Digest    string `json:"digest"`
@@ -58,6 +67,7 @@ type Report struct {
 	Diagnostics    []Diagnostic  `json:"diagnostics"`
 	Layers         []LayerReport `json:"layers"`
 	Findings       []Finding     `json:"findings"`
+	Provenance     []PathEvent   `json:"provenance"`
 }
 type Diagnostic struct {
 	Code    string `json:"code"`
@@ -167,7 +177,7 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 	if _, err = readBlob(layoutDir, man.Config, limits.MaxBlobBytes); err != nil {
 		return Report{}, fmt.Errorf("config: %w", err)
 	}
-	report := Report{ManifestDigest: md.Digest, Layers: make([]LayerReport, 0, len(man.Layers)), Findings: []Finding{}, Diagnostics: []Diagnostic{}}
+	report := Report{ManifestDigest: md.Digest, Layers: make([]LayerReport, 0, len(man.Layers)), Findings: []Finding{}, Diagnostics: []Diagnostic{}, Provenance: []PathEvent{}}
 	state := map[string]fileState{}
 	for li, d := range man.Layers {
 		if d.MediaType != OCILayer && d.MediaType != OCIGzipLayer {
@@ -198,6 +208,13 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 		tr := tar.NewReader(counting)
 		type removal struct{ layer, previous int }
 		removed := make(map[string]removal)
+		opaqueDirs := make(map[string]bool)
+		whiteouts := make(map[string]bool)
+		layerFiles := make(map[string]fileState)
+		originalState := make(map[string]fileState, len(state))
+		for p, entry := range state {
+			originalState[p] = entry
+		}
 		for entries := 0; ; entries++ {
 			h, e := tr.Next()
 			if e == io.EOF {
@@ -246,21 +263,16 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 					return Report{}, fmt.Errorf("layer %d: invalid whiteout entry %q", li, h.Name)
 				}
 				if base == ".wh..wh..opq" {
-					for p := range state {
-						if p != dir && (dir == "." || strings.HasPrefix(p, dir+"/")) {
-							removed[p] = removal{layer: li, previous: state[p].layer}
-							delete(state, p)
-						}
-					}
+					opaqueDirs[dir] = true
 				} else {
 					target := path.Join(dir, strings.TrimPrefix(base, ".wh."))
 					if target == "." {
 						target = strings.TrimPrefix(base, ".wh.")
 					}
-					if old, exists := state[target]; exists {
-						removed[target] = removal{layer: li, previous: old.layer}
+					if _, unsafe := safePath(target); unsafe || path.Base(target) == "." || strings.HasPrefix(path.Base(target), ".wh.") {
+						return Report{}, fmt.Errorf("layer %d: invalid whiteout target in %q", li, h.Name)
 					}
-					delete(state, target)
+					whiteouts[target] = true
 				}
 				continue
 			}
@@ -278,9 +290,9 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 			if h.Size > limits.MaxFileBytes {
 				report.Findings = append(report.Findings, Finding{Kind: "oversized_file", Path: name, Layer: li, Size: h.Size, Message: "file exceeds configured per-file limit"})
 			}
-			old, exists := state[name]
-			if exists {
-				report.Findings = append(report.Findings, Finding{Kind: "overwritten_payload", Path: name, Layer: li, Size: h.Size, Previous: old.layer, Provenance: old.digest, Message: "file payload replaces an earlier layer payload"})
+			_, exists := state[name]
+			if _, repeated := layerFiles[name]; repeated {
+				exists = true
 			}
 			contentHash, er := hashTarFile(tr, h.Size, counting)
 			if er != nil {
@@ -298,7 +310,36 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 					}
 				}
 			}
-			state[name] = fileState{size: h.Size, layer: li, digest: contentHash}
+			layerFiles[name] = fileState{size: h.Size, layer: li, digest: contentHash}
+		}
+		// Whiteouts apply to the lower filesystem regardless of their tar order.
+		for p, old := range state {
+			remove := whiteouts[p]
+			if !remove {
+				for dir := range opaqueDirs {
+					if p != dir && (dir == "." || strings.HasPrefix(p, dir+"/")) {
+						remove = true
+						break
+					}
+				}
+			}
+			if remove {
+				removed[p] = removal{layer: li, previous: old.layer}
+				delete(state, p)
+			}
+		}
+		for p, current := range layerFiles {
+			if _, deleted := removed[p]; deleted {
+				delete(removed, p)
+			}
+			old, exists := originalState[p]
+			if exists {
+				report.Findings = append(report.Findings, Finding{Kind: "overwritten_payload", Path: p, Layer: li, Size: current.size, Previous: old.layer, Provenance: old.digest, Message: "file payload replaces an earlier layer payload"})
+				report.Provenance = append(report.Provenance, PathEvent{Path: p, Action: "replaced", Layer: li, Previous: old.layer, Digest: current.digest})
+			} else {
+				report.Provenance = append(report.Provenance, PathEvent{Path: p, Action: "introduced", Layer: li, Digest: current.digest})
+			}
+			state[p] = current
 		}
 		// Drain the stream so compressed and uncompressed truncation and size limits are observed.
 		if _, err = io.Copy(io.Discard, counting); err != nil {
@@ -316,6 +357,7 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 		}
 		for p, removal := range removed {
 			report.Findings = append(report.Findings, Finding{Kind: "path_removed", Path: p, Layer: removal.layer, Previous: removal.previous, Message: "whiteout removed a path from the effective filesystem"})
+			report.Provenance = append(report.Provenance, PathEvent{Path: p, Action: "deleted", Layer: removal.layer, Previous: removal.previous})
 		}
 		if err = f.Close(); err != nil {
 			return Report{}, err
@@ -350,6 +392,16 @@ func AuditWithOptions(layoutDir string, limits Limits, options AuditOptions) (Re
 			return a.Path < b.Path
 		}
 		return a.Kind < b.Kind
+	})
+	sort.Slice(report.Provenance, func(i, j int) bool {
+		a, b := report.Provenance[i], report.Provenance[j]
+		if a.Layer != b.Layer {
+			return a.Layer < b.Layer
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return a.Action < b.Action
 	})
 	return report, nil
 }

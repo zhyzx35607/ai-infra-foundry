@@ -46,6 +46,13 @@ func TestAuditWhiteoutsAndDeterministicFindings(t *testing.T) {
 			t.Fatalf("incorrect removal provenance: %+v", finding)
 		}
 	}
+	events := map[string]PathEvent{}
+	for _, event := range first.Provenance {
+		events[event.Action+":"+event.Path] = event
+	}
+	if events["introduced:same"].Layer != 0 || events["replaced:same"].Layer != 1 || events["deleted:gone"].Previous != 0 || events["deleted:dir/old"].Previous != 0 {
+		t.Fatalf("incorrect path provenance: %+v", first.Provenance)
+	}
 }
 
 func TestAuditRejectsTruncatedOrCorruptLayer(t *testing.T) {
@@ -262,5 +269,55 @@ func TestAuditRejectsOversizedMemberStream(t *testing.T) {
 	limits.MaxLayerBytes = 16
 	if _, err := Audit(root, limits); err == nil || !strings.Contains(err.Error(), "expanded layer") {
 		t.Fatalf("expected expanded layer limit failure, got %v", err)
+	}
+}
+
+func TestOpaqueWhiteoutAppliesRegardlessOfTarOrder(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	var idx fullIndex
+	if err := readJSON(filepath.Join(root, "index.json"), 1<<20, &idx); err != nil {
+		t.Fatal(err)
+	}
+	var man manifest
+	b, err := readBlob(root, idx.Manifests[0].descriptor, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(b, &man); err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err = gz.Write(tarBytes(t, []tarItem{{"dir/new", []byte("new"), tar.TypeReg}, {"dir/.wh..wh..opq", nil, tar.TypeReg}})); err != nil {
+		t.Fatal(err)
+	}
+	if err = gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d := putBlob(t, root, compressed.Bytes())
+	d.MediaType = OCIGzipLayer
+	man.Layers[1] = d
+	md := putBlob(t, root, mustJSON(t, man))
+	md.MediaType = OCIManifest
+	idx.Manifests[0].descriptor = md
+	if err = os.WriteFile(filepath.Join(root, "index.json"), mustJSON(t, idx), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Audit(root, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	removedOld, retainedNew := false, false
+	for _, finding := range report.Findings {
+		if finding.Kind == "path_removed" && finding.Path == "dir/old" {
+			removedOld = true
+		}
+		if finding.Kind == "layer_size_attribution" && finding.Path == "dir/new" {
+			retainedNew = true
+		}
+	}
+	if !removedOld || !retainedNew {
+		t.Fatalf("opaque directory result incorrect: %+v", report.Findings)
 	}
 }
