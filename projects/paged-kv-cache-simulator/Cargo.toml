@@ -1,0 +1,18 @@
+[package]
+name = "paged-kv-cache-simulator"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic paged KV-cache allocation simulator"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
