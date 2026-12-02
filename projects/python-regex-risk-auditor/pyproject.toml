@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-regex-complexity-auditor"
+version = "0.1.0"
+description = "Structural risk auditor for Python regular expressions"
+requires-python = ">=3.10"
+
+[project.scripts]
+regex-auditor = "regex_auditor.cli:main"
+
+[tool.setuptools]
+packages = ["regex_auditor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+"tests/fixtures/**/*.py" = ["F821", "I001"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
