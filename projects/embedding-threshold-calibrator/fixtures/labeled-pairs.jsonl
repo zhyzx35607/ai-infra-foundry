@@ -1,0 +1,8 @@
+{"score":0.95,"label":true,"segment":"retrieval"}
+{"score":0.90,"label":true,"segment":"deduplication"}
+{"score":0.85,"label":true,"segment":"retrieval"}
+{"score":0.80,"label":true,"segment":"deduplication"}
+{"score":0.75,"label":false,"segment":"retrieval"}
+{"score":0.70,"label":false,"segment":"deduplication"}
+{"score":0.65,"label":false,"segment":"retrieval"}
+{"score":0.60,"label":false,"segment":"deduplication"}
