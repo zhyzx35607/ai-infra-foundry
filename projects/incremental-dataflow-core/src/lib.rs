@@ -31,7 +31,8 @@ pub fn consolidate<K: Ord + Clone, V: Clone + Serialize>(
 ) -> Result<Vec<Diff<K, V>>, EngineError> {
     let mut totals = BTreeMap::<(K, String), (V, i64)>::new();
     for record in records {
-        let encoded = serde_json::to_string(&record.value).unwrap();
+        let encoded = serde_json::to_string(&record.value)
+            .map_err(|error| EngineError::Invalid(error.to_string()))?;
         let key = (record.key, encoded);
         let total = totals.entry(key).or_insert((record.value, 0));
         total.1 = total
@@ -159,8 +160,6 @@ impl Engine {
                         "sources are defined with an empty initial batch".into(),
                     ));
                 }
-                self.sources.insert(name.clone(), BTreeMap::new());
-                self.arrangements.insert(name.clone(), BTreeMap::new());
                 (name, Operator::Source { key })
             }
             Event::Map {
@@ -225,9 +224,10 @@ impl Engine {
                 "empty or duplicate operator {name}"
             )));
         }
-        if !matches!(op, Operator::Source { .. }) {
-            self.arrangements.insert(name.clone(), BTreeMap::new());
+        if matches!(op, Operator::Source { .. }) {
+            self.sources.insert(name.clone(), BTreeMap::new());
         }
+        self.arrangements.insert(name.clone(), BTreeMap::new());
         if matches!(op, Operator::GroupCount { .. }) {
             self.group_counts.insert(name.clone(), BTreeMap::new());
         }
@@ -342,7 +342,8 @@ impl Engine {
         for (source, deltas) in source_deltas {
             apply_arrangement(staged.arrangements.get_mut(&source).unwrap(), &deltas)?;
         }
-        staged.step += 1;
+        staged.step = staged.step.checked_add(1)
+            .ok_or_else(|| EngineError::Overflow("step counter".into()))?;
         let views = staged
             .arrangements
             .iter()
@@ -394,7 +395,11 @@ impl Engine {
         Ok(match op {
             Operator::Source { .. } => self.sources[name]
                 .values()
-                .flat_map(|(row, n)| std::iter::repeat_n(row.clone(), *n as usize))
+                .flat_map(|(row, n)| {
+                    usize::try_from(*n).ok().into_iter().flat_map(move |count| {
+                        std::iter::repeat_n(row.clone(), count)
+                    })
+                })
                 .collect(),
             Operator::Map {
                 input,
@@ -425,7 +430,8 @@ impl Engine {
                     let key = project(&row, by);
                     let id = serde_json::to_string(&key).unwrap();
                     let entry = counts.entry(id).or_insert((key, 0));
-                    entry.1 += 1;
+                    entry.1 = entry.1.checked_add(1)
+                        .ok_or_else(|| EngineError::Overflow("reference group count".into()))?;
                 }
                 counts
                     .into_values()

@@ -1,0 +1,4 @@
+{"type":"source","name":"s","key":["id"],"batch":[]}
+{"type":"map","name":"m","input":"s","field":"group","as_field":"g"}
+{"type":"group_count","name":"c","input":"m","by":["g"]}
+{"type":"run","steps":[[{"source":"s","changes":[{"row":{"id":1,"group":"a"},"weight":1},{"row":{"id":2,"group":"a"},"weight":1}]}],[{"source":"s","changes":[{"row":{"id":2,"group":"a"},"weight":-1},{"row":{"id":2,"group":"b"},"weight":1}]}],[{"source":"s","changes":[{"row":{"id":1,"group":"a"},"weight":-1}]}]]}
