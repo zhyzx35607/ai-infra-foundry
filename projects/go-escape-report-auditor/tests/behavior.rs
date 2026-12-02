@@ -17,3 +17,12 @@ fn malformed_escape_is_reported_without_losing_valid_records() {
     assert_eq!(r.escapes.len(), 1);
     assert_eq!(r.diagnostics.len(), 1);
 }
+
+#[test]
+fn diagnostic_message_separator_preserves_colons_in_source_path() {
+    let report = parse("# f\n/work tree: generated/a.go:4:12: value escapes to heap\n");
+    assert_eq!(report.diagnostics.len(), 0);
+    assert_eq!(report.escapes.len(), 1);
+    assert_eq!(report.escapes[0].file, "/work tree: generated/a.go");
+    assert_eq!((report.escapes[0].line, report.escapes[0].column), (4, 12));
+}

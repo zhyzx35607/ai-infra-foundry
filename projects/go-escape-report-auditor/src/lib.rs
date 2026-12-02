@@ -38,28 +38,37 @@ pub fn parse(input: &str) -> Report {
             function = f.trim().to_string();
             continue;
         }
-        if !line.contains("escapes to heap")
+        if !line.contains("escape")
             && !line.contains("leaking param:")
             && !line.contains("moved to heap:")
         {
             continue;
         }
-        let Some((loc, detail)) = line.split_once(": ") else {
+        let location = line.match_indices(": ").find_map(|(index, _)| {
+            let loc = &line[..index];
+            let (file_line, column) = loc.rsplit_once(':')?;
+            let (_, line_no) = file_line.rsplit_once(':')?;
+            if line_no.parse::<u32>().is_ok() && column.parse::<u32>().is_ok() {
+                Some((loc, &line[index + 2..]))
+            } else {
+                None
+            }
+        });
+        let Some((loc, detail)) = location else {
             report.diagnostics.push(Diagnostic {
                 line: idx + 1,
-                message: "escape diagnostic has no source location".into(),
+                message: "escape diagnostic has no valid source location".into(),
             });
             continue;
         };
-        let Some((file, pos)) = loc.rsplit_once(':') else {
+        let Some((file_line, col)) = loc.rsplit_once(':') else {
             report.diagnostics.push(Diagnostic {
                 line: idx + 1,
                 message: "unrecognized source location".into(),
             });
             continue;
         };
-        let mut nums = pos.split(':');
-        let (Some(ln), Some(col)) = (nums.next(), nums.next()) else {
+        let Some((file, ln)) = file_line.rsplit_once(':') else {
             report.diagnostics.push(Diagnostic {
                 line: idx + 1,
                 message: "unrecognized source location".into(),
