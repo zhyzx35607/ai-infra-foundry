@@ -61,6 +61,12 @@ fn valid_architecture(arch: &str) -> bool {
     !arch.is_empty() && arch.len() <= 32 && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn canonical_syscall_number(number: &str, arch: &str) -> Result<u32, String> {
+    let parsed = number.parse::<u32>().map_err(|_| format!("invalid syscall number key {number:?} for {arch}"))?;
+    if number != parsed.to_string() { return Err(format!("syscall number key {number:?} is not canonical for {arch}")); }
+    Ok(parsed)
+}
+
 fn run(args: Args) -> Result<Report, String> {
     let policy: Policy = read_json(&args.policy)?;
     let trace: Trace = read_json(&args.trace)?;
@@ -80,8 +86,7 @@ fn run(args: Args) -> Result<Report, String> {
         if !valid_architecture(&arch) { return Err(format!("invalid architecture identifier {arch}")); }
         let mut normalized = BTreeMap::new();
         for (number, name) in entries {
-            let n = number.parse::<u32>().map_err(|_| format!("invalid syscall number key {number:?} for {arch}"))?;
-            if number != n.to_string() { return Err(format!("syscall number key {number:?} is not canonical for {arch}")); }
+            let n = canonical_syscall_number(&number, &arch)?;
             if name.is_empty() || name.len() > 128 { return Err(format!("invalid syscall name for {arch} number {n}")); }
             normalized.insert(n, name);
         }
@@ -125,18 +130,8 @@ mod tests {
 
     #[test]
     fn numeric_table_normalization_rejects_aliases() {
-        let raw: Tables = serde_json::from_str(r#"{"schema_version":1,"architectures":{"x86_64":{"00":"read"}}}"#).unwrap();
-        let mut tables = BTreeMap::<String, BTreeMap<u32, String>>::new();
-        for (arch, entries) in raw.architectures {
-            let mut normalized = BTreeMap::new();
-            for (number, name) in entries {
-                let n = number.parse::<u32>().unwrap();
-                assert_eq!(number, n.to_string());
-                normalized.insert(n, name);
-            }
-            tables.insert(arch, normalized);
-        }
-        assert!(tables.is_empty());
+        assert_eq!(canonical_syscall_number("0", "x86_64").unwrap(), 0);
+        assert!(canonical_syscall_number("00", "x86_64").unwrap_err().contains("not canonical"));
     }
 
     #[test]
