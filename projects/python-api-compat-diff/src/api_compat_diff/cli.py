@@ -8,7 +8,9 @@ from .analyzer import analyze_roots
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare public Python APIs without importing source packages")
+    parser = argparse.ArgumentParser(
+        description="Compare public Python APIs without importing source packages"
+    )
     parser.add_argument("before", help="older source root")
     parser.add_argument("after", help="newer source root")
     parser.add_argument("--pretty", action="store_true", help="indent JSON output")
