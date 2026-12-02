@@ -5,11 +5,33 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: onnx-graph-auditor MODEL.onnx [--json]");
+        eprintln!("usage: onnx-graph-auditor MODEL.onnx [--json] [--max-file-bytes N] [--max-tensor-bytes N]");
         return ExitCode::from(2);
     };
-    let json = args.any(|a| a == "--json");
-    match audit_file(path, &Limits::default()) {
+    let mut limits = Limits::default();
+    let mut json = false;
+    let mut remaining = args;
+    while let Some(arg) = remaining.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--max-file-bytes" | "--max-tensor-bytes" => {
+                let Some(value) = remaining.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid size limit for {arg}");
+                    return ExitCode::from(2);
+                };
+                if arg == "--max-file-bytes" {
+                    limits.file_bytes = value;
+                } else {
+                    limits.tensor_bytes = value;
+                }
+            }
+            _ => {
+                eprintln!("unknown option: {arg}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match audit_file(path, &limits) {
         Ok(report) if json => {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             if report.valid {
