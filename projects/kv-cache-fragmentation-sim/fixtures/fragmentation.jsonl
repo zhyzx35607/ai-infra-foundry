@@ -1,0 +1,6 @@
+{"type":"config","version":1,"capacity_tokens":16,"block_tokens":4}
+{"type":"request","id":"a","arrival":0,"prompt_tokens":4,"generation_tokens":0,"tokens_per_tick":1,"lifetime":1}
+{"type":"request","id":"b","arrival":0,"prompt_tokens":4,"generation_tokens":0,"tokens_per_tick":1,"lifetime":100}
+{"type":"request","id":"c","arrival":0,"prompt_tokens":4,"generation_tokens":0,"tokens_per_tick":1,"lifetime":100}
+{"type":"request","id":"d","arrival":0,"prompt_tokens":4,"generation_tokens":0,"tokens_per_tick":1,"lifetime":1}
+{"type":"request","id":"e","arrival":4,"prompt_tokens":8,"generation_tokens":0,"tokens_per_tick":1,"lifetime":100}
