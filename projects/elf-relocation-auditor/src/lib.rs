@@ -73,6 +73,8 @@ pub struct Relocation {
     pub resolved: bool,
     pub architecture: String,
     pub kind: String,
+    pub status: String,
+    pub severity: String,
 }
 #[derive(Serialize)]
 pub struct Report {
@@ -85,6 +87,17 @@ pub struct Report {
     pub dynamic_dependencies: Vec<String>,
     pub dynamic_entries: Vec<DynamicEntry>,
     pub diagnostics: Vec<Diagnostic>,
+    pub summary: Summary,
+}
+#[derive(Serialize, Default)]
+pub struct Summary {
+    pub relocation_count: usize,
+    pub resolved: usize,
+    pub unresolved: usize,
+    pub unsupported: usize,
+    pub weak_bindings: usize,
+    pub by_type: HashMap<String, usize>,
+    pub by_severity: HashMap<String, usize>,
 }
 #[derive(Serialize)]
 pub struct DynamicEntry {
@@ -149,6 +162,7 @@ pub fn inspect_with_limits_and_sections(
         dynamic_dependencies: vec![],
         dynamic_entries: vec![],
         diagnostics: vec![],
+        summary: Summary::default(),
     };
     if data.len() < 4 {
         diag(
@@ -232,7 +246,7 @@ pub fn inspect_with_limits_and_sections(
     }
     let u16at = |o: usize| endian.u16(&data[o..o + 2]);
     let machine = u16at(18);
-    let (shoff, shentsize, shnum, shstrndx) = if is64 {
+    let (shoff, shentsize, mut shnum, mut shstrndx) = if is64 {
         (endian.u64(&data[40..48]), u16at(58), u16at(60), u16at(62))
     } else {
         (
@@ -243,6 +257,33 @@ pub fn inspect_with_limits_and_sections(
         )
     };
     let minsh = if is64 { 64 } else { 40 };
+    if shnum == 0 && shoff != 0 {
+        let Some(section_zero) = range(data, shoff, minsh as u64) else {
+            diag(
+                &mut diagnostics,
+                "invalid_section_table",
+                "section zero for extended numbering is out of range",
+                None,
+                Some(shoff),
+            );
+            let mut r = empty();
+            r.class = if is64 { "ELF64" } else { "ELF32" }.into();
+            r.diagnostics = diagnostics;
+            return r;
+        };
+        shnum = if is64 {
+            endian.u64(&section_zero[32..40]) as u16
+        } else {
+            endian.u32(&section_zero[20..24]) as u16
+        };
+        if shstrndx == 0xffff {
+            shstrndx = if is64 {
+                endian.u32(&section_zero[40..44]) as u16
+            } else {
+                endian.u32(&section_zero[24..28]) as u16
+            };
+        }
+    }
     let table_bytes = u64::from(shentsize).checked_mul(u64::from(shnum));
     if shnum as usize > max_sections.min(MAX_SECTIONS)
         || (shentsize as usize) < minsh
@@ -307,7 +348,7 @@ pub fn inspect_with_limits_and_sections(
         .filter(|s| s.typ == 3)
         .and_then(|s| range(data, s.off, s.size))
         .unwrap_or(&[]);
-    if shstrndx as usize >= raw.len() {
+    if shnum > 0 && shstrndx as usize >= raw.len() {
         diag(
             &mut diagnostics,
             "invalid_string_table_index",
@@ -473,7 +514,7 @@ pub fn inspect_with_limits_and_sections(
             });
         }
     }
-    let mut sym_lookup: HashMap<(usize, usize), String> = HashMap::new();
+    let mut sym_lookup: HashMap<(usize, usize), (String, u8, u16)> = HashMap::new();
     let mut definitions: HashMap<String, (usize, usize)> = HashMap::new();
     for (ti, t) in raw
         .iter()
@@ -557,7 +598,7 @@ pub fn inspect_with_limits_and_sections(
                 )
             };
             let name = cstr(names, no as usize);
-            sym_lookup.insert((ti, si), name.clone());
+            sym_lookup.insert((ti, si), (name.clone(), info >> 4, shndx));
             if shndx != 0 && shndx < 0xff00 && usize::from(shndx) >= raw.len() {
                 diag(
                     &mut diagnostics,
@@ -678,8 +719,11 @@ pub fn inspect_with_limits_and_sections(
             } else {
                 ((info >> 8) as usize, (info & 255) as u32)
             };
-            let name = sym_lookup.get(&(symtab, si)).cloned();
-            if name.is_none() {
+            let symbol_record = sym_lookup.get(&(symtab, si));
+            let name = symbol_record.map(|s| s.0.clone());
+            let defined = symbol_record.is_some_and(|s| s.2 != 0);
+            let weak = symbol_record.is_some_and(|s| s.1 == 2);
+            if !defined {
                 diag(
                     &mut diagnostics,
                     "unresolved_symbol",
@@ -706,6 +750,20 @@ pub fn inspect_with_limits_and_sections(
                     Some(off),
                 );
             }
+            let status = if kind == "unknown" {
+                "unsupported"
+            } else if defined {
+                "resolved"
+            } else {
+                "unresolved"
+            };
+            let severity = if status == "unsupported" || status == "unresolved" {
+                "error"
+            } else if weak {
+                "warning"
+            } else {
+                "info"
+            };
             relocations.push(Relocation {
                 section: ri,
                 record_file_offset: rel.off + (record_index as u64) * rel.entsize,
@@ -713,9 +771,11 @@ pub fn inspect_with_limits_and_sections(
                 relocation_type: ty,
                 symbol_index: si,
                 symbol: name.clone(),
-                resolved: name.as_ref().is_some_and(|x| !x.is_empty()),
+                resolved: defined && name.as_ref().is_some_and(|x| !x.is_empty()),
                 architecture: arch.into(),
                 kind: kind.into(),
+                status: status.into(),
+                severity: severity.into(),
             });
         }
     }
@@ -737,6 +797,25 @@ pub fn inspect_with_limits_and_sections(
             );
         }
     }
+    let mut summary = Summary {
+        relocation_count: relocations.len(),
+        ..Summary::default()
+    };
+    for relocation in &relocations {
+        *summary.by_type.entry(relocation.kind.clone()).or_default() += 1;
+        *summary
+            .by_severity
+            .entry(relocation.severity.clone())
+            .or_default() += 1;
+        match relocation.status.as_str() {
+            "resolved" => summary.resolved += 1,
+            "unresolved" => summary.unresolved += 1,
+            _ => summary.unsupported += 1,
+        }
+        if relocation.severity == "warning" {
+            summary.weak_bindings += 1;
+        }
+    }
     Report {
         class: if is64 { "ELF64" } else { "ELF32" }.into(),
         endian: if matches!(endian, Endian::Little) {
@@ -752,6 +831,7 @@ pub fn inspect_with_limits_and_sections(
         dynamic_dependencies,
         dynamic_entries,
         diagnostics,
+        summary,
     }
 }
 fn reloc_kind(machine: u16, ty: u32) -> (&'static str, &'static str) {
@@ -910,6 +990,27 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_weak_and_bounded_record_count_are_classified() {
+        let mut b = object(true, false, 62, 2);
+        let sho = u64::from_le_bytes(b[40..48].try_into().unwrap()) as usize;
+        let sym = u64::from_le_bytes(b[sho + 3 * 64 + 24..sho + 3 * 64 + 32].try_into().unwrap())
+            as usize;
+        // A weak undefined dynamic reference remains unresolved and is an error.
+        b[sym + 24 + 4] = 0x22;
+        put16(&mut b, sym + 24 + 6, 0, false);
+        let r = inspect(&b);
+        assert_eq!(r.relocations[0].status, "unresolved");
+        assert_eq!(r.relocations[0].severity, "error");
+        assert_eq!(r.summary.unresolved, 1);
+        assert_eq!(r.summary.by_type.get("R_X86_64_PC32"), Some(&1));
+        let r = inspect_with_limits(&b, 0);
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_symbol_table"));
+    }
+
+    #[test]
     fn malformed_tables_and_truncated_headers_have_structured_codes() {
         let mut b = object(true, false, 62, 1);
         put64(&mut b, 40, u64::MAX, false);
@@ -924,5 +1025,22 @@ mod tests {
         assert_eq!(r.diagnostics[0].code, "truncated_header");
         assert_eq!(r.diagnostics[0].offset, Some(6));
         assert_eq!(inspect(b"hello").diagnostics[0].code, "invalid_magic");
+    }
+
+    #[test]
+    fn committed_fixtures_report_expected_findings_and_bounds() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let valid = inspect(&std::fs::read(root.join("valid-empty.elf")).unwrap());
+        assert!(valid.diagnostics.is_empty());
+        assert!(valid.sections.is_empty());
+        let unresolved = inspect(&std::fs::read(root.join("unresolved-symbol.elf")).unwrap());
+        assert_eq!(unresolved.relocations[0].symbol.as_deref(), Some("missing"));
+        assert_eq!(unresolved.relocations[0].status, "unresolved");
+        assert_eq!(unresolved.summary.unresolved, 1);
+        for fixture in ["bad-section-table.elf", "truncated.elf"] {
+            assert!(!inspect(&std::fs::read(root.join(fixture)).unwrap())
+                .diagnostics
+                .is_empty());
+        }
     }
 }
