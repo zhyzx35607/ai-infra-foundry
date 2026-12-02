@@ -1,0 +1,1 @@
+{"calls":[{"operation":"clock_now"},{"operation":"key_value_get","namespace":"settings","key":"theme"}]}

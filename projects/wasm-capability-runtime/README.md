@@ -1,11 +1,12 @@
 # wasm-capability-runtime
 
-A small Wasmtime Component Model host for JSON-in/JSON-out tool components.
-Components export `run: func(input: string) -> string`; both strings contain JSON. The host enables WASI Preview 2 with an empty default capability set, optional explicit filesystem preopens and environment variables, fuel metering, linear-memory limits, and epoch-based wall-clock interruption. Requests are validated as JSON before module loading. Errors are structured JSON with `kind` values including `fuel_exhausted`, `memory_limit`, `timeout`, `trap`, `invalid_input`, and `capability_denied`.
+A bounded Wasmtime Component Model host for JSON-in/JSON-out components. Components export `run: func(input: string) -> string`, with JSON encoded in both strings. The host meters fuel, bounds linear memory and individual mediated calls, and interrupts execution at a wall-clock deadline. Errors are emitted as structured JSON.
 
-No socket interfaces are linked. Since this host has no mediated network transport, any non-empty network grant fails with a structured capability denial. Filesystem grants must point to host directories and absolute guest paths. The default manifest exposes no filesystem or environment capabilities.
+The default manifest grants no filesystem, host wall-clock, environment, or key-value access. Filesystem access is exposed only through explicit WASI directory preopens. When `clock` is false, WASI wall-clock imports return the fixed epoch. Monotonic clock access remains available to WASI components for timers and does not expose host wall-clock time. The default WASI context has no network permissions, and non-empty network policy grants are rejected.
 
-## Usage
+Embedders can use `HostCallAuthorizer` to authorize mediated filesystem, clock, and key-value requests. Each request appends a `DecisionRecord` containing its sequence number, operation, allow/deny outcome, and reason. Filesystem paths must be normalized absolute guest paths beneath a grant. Read and write sizes are bounded by `Limits::max_call_bytes`. Writes require a writable grant. Key-value namespaces have explicit per-value limits. Both keys and values are bounded by `Limits::max_call_bytes`.
+
+## Component invocation
 
 ```sh
 cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- \
@@ -18,11 +19,26 @@ Manifest example:
 {
   "filesystem": [{"guest_path":"/data", "host_path":"./data", "writable":false}],
   "environment": {"TOOL_MODE":"safe"},
-  "network": []
+  "network": [],
+  "clock": false,
+  "key_value": {"settings":{"max_value_bytes":1024}}
 }
 ```
 
-Install the component builder and target, then build and invoke the runnable ABI example. The example accepts any JSON value and returns it under `echo`:
+`--inspect-manifest PATH` prints the normalized policy. `--fixture PATH --manifest PATH` executes a JSON list of mediated host calls and emits every authorization decision. The fixture scenarios in `examples/fixtures` can be run with:
+
+```sh
+cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- --inspect-manifest projects/wasm-capability-runtime/examples/fixtures/policy.json
+cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- --fixture projects/wasm-capability-runtime/examples/fixtures/allowed.json --manifest projects/wasm-capability-runtime/examples/fixtures/policy.json
+cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- --fixture projects/wasm-capability-runtime/examples/fixtures/denied.json --manifest projects/wasm-capability-runtime/examples/fixtures/policy.json
+cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- --fixture projects/wasm-capability-runtime/examples/fixtures/budget.json --manifest projects/wasm-capability-runtime/examples/fixtures/policy.json --fuel 1
+```
+
+The fixture command models calls from an embedding adapter. It consumes one fuel unit for each mediated operation and returns `fuel_exhausted` before processing a call when the budget is empty.
+
+## Runnable component example
+
+Install the component builder and target, then build and invoke the ABI example. The example accepts any JSON value and returns it under `echo`:
 
 ```sh
 cargo install cargo-component
@@ -32,5 +48,3 @@ cargo run --manifest-path projects/wasm-capability-runtime/Cargo.toml -- \
   --component projects/wasm-capability-runtime/examples/abi/target/wasm32-wasip2/release/wasm_capability_runtime_abi_example.wasm \
   --input '{"text":"hello"}'
 ```
-
-The component exports `run(string) -> string` and returns `{"echo":{"text":"hello"}}`. Resource and execution failures are emitted as `{"error":{"kind":"..."}}` JSON on stdout with a nonzero exit code.

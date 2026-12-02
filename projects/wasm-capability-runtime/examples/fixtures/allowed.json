@@ -1,0 +1,1 @@
+{"calls":[{"operation":"filesystem_read","path":"/data/README.md","max_bytes":1024},{"operation":"clock_now"},{"operation":"key_value_put","namespace":"settings","key":"theme","value_bytes":5}]}
