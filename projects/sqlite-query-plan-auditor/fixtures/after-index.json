@@ -1,0 +1,1 @@
+[[2,0,0,"SEARCH orders USING COVERING INDEX idx_orders_customer (customer_id=?)"]]

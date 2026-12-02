@@ -1,0 +1,1 @@
+SEARCH orders USING INDEX idx_orders_customer (customer_id=?)
