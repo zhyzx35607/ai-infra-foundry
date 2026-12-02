@@ -1,7 +1,23 @@
-# GPU Memory Coalescing Analyzer
+# GPU Global-Memory Access Coalescing Analyzer
 
-A deterministic JSON-lines estimator for warp-level memory transactions. A workload declares device address width and maximum supported transaction size, warp lane count, sector size, and bounded candidate scenarios. Each instruction defines tensor dimensions, byte strides, element width, aligned base address, flattened tensor index per lane, and an optional lane mask.
+This offline Rust CLI maps active lane byte ranges to fixed-size memory sectors. Each unique sector touched by an instruction is counted once as a transaction. The model is intentionally explicit and does not model caches, replay, write combining, or architecture-specific behavior.
 
-The analyzer converts each lane's row-major flattened index to tensor coordinates, applies byte strides with checked arithmetic, and counts each fixed-size aligned sector touched once per instruction. Masked lanes issue no access. An element spanning a sector boundary touches both sectors. Scenarios aggregate instruction metrics without assuming cache reuse between instructions. Output reports active lanes, accesses, sectors, requested bytes, transferred bytes, and transfer amplification. Layout hints identify common mappings worth evaluating when amplification exceeds one. Cache residency, broadcasts, memory partitions, and instruction scheduling are outside this model.
+## Trace format
 
-Run `cargo run --manifest-path projects/gpu-memory-coalescing-analyzer/Cargo.toml < projects/gpu-memory-coalescing-analyzer/fixtures/sample.jsonl`. Each input line is one JSON object with `schema_version: 1`, `device`, `warp`, `transaction_bytes`, and one to 64 `scenarios`, each containing one to 256 `instructions`. Instructions are bounded to rank 1–16, require one flattened index per lane, and permit an empty mask or one boolean per lane. Unknown fields are rejected.
+Version 1 JSON contains at most 100,000 instructions. Each instruction has `operation` (`read` or `write`) and up to the configured warp width of lane records. A lane has an unsigned byte `address`, positive byte `width`, and optional boolean `active` defaulting to true. Lane list positions identify lane numbers. Inactive lanes are ignored, including their widths and addresses.
+
+```json
+{"version":1,"instructions":[{"operation":"read","lanes":[{"address":0,"width":4},{"address":4,"width":4,"active":true}]}]}
+```
+
+## Run
+
+```sh
+cargo run --manifest-path projects/gpu-memory-coalescing-analyzer/Cargo.toml -- synthetic contiguous --warp-width 32 --sector-size 32 --width 4
+cargo run --manifest-path projects/gpu-memory-coalescing-analyzer/Cargo.toml -- synthetic strided
+cargo run --manifest-path projects/gpu-memory-coalescing-analyzer/Cargo.toml -- analyze trace.json --warp-width 32 --sector-size 32
+```
+
+The synthetic command provides `contiguous`, `strided`, `misaligned`, and deterministic `gather` patterns. JSON output includes per-instruction sectors, useful and transferred bytes, transactions, utilization, and aggregate metrics.
+
+Running the binary without a subcommand preserves the earlier tensor-layout JSON-lines interface. Its types remain available through the `legacy` module.
