@@ -1,0 +1,7 @@
+{"arrival":0,"prefix":"system-v1","tenant":"alpha","tokens":32}
+{"arrival":0.5,"prefix":"system-v1","tenant":"beta","tokens":32}
+{"arrival":1,"prefix":"system-v1","tenant":"alpha","tokens":32}
+{"arrival":2,"prefix":"system-v1","tenant":"alpha","tokens":32}
+{"arrival":3,"prefix":"chat-v2","tenant":"alpha","tokens":24}
+{"arrival":4,"prefix":"system-v1","tenant":"beta","tokens":32}
+{"arrival":5,"prefix":"system-v1","tenant":"alpha","tokens":32}
