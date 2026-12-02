@@ -218,12 +218,18 @@ pub fn analyze(input: &str, max_nodes: usize) -> String {
         good.push(ok)
     }
     let mut edges = vec![BTreeSet::new(); ev.len()];
+    let has_owners = ev
+        .iter()
+        .any(|event| matches!(field(event, "node"), Some(J::Str(_))));
     let mut prev = BTreeMap::<String, (usize, u64)>::new();
     for i in 0..ev.len() {
         if !good[i] {
             continue;
         }
         for (n, &v) in &cs[i] {
+            if has_owners && !matches!(field(&ev[i], "node"), Some(J::Str(owner)) if owner == n) {
+                continue;
+            }
             if let Some(&(p, x)) = prev.get(n) {
                 if v <= x {
                     ds.push(format!(
@@ -314,5 +320,14 @@ mod tests {
         let r=analyze("{\"id\":\"a\",\"clock\":{\"x\":1}}\n{\"id\":\"b\",\"clock\":{\"x\":2}}\n{\"id\":\"c\",\"clock\":{\"y\":1}}\n{bad",4);
         assert!(r.contains("[\"a\",\"c\"]"));
         assert!(r.contains("malformed_json"));
+    }
+
+    #[test]
+    fn independent_processes_do_not_regress_each_others_components() {
+        let r = analyze(
+            "{\"id\":\"a1\",\"node\":\"a\",\"clock\":{\"a\":1}}\n{\"id\":\"b1\",\"node\":\"b\",\"clock\":{\"b\":1}}\n{\"id\":\"a2\",\"node\":\"a\",\"clock\":{\"a\":2,\"b\":1}}\n",
+            4,
+        );
+        assert!(!r.contains("inconsistent_clock"), "{r}");
     }
 }
