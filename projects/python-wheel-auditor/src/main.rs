@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 #[command(about = "Bounded offline Python wheel safety auditor")]
 struct Args {
     wheel: String,
+    #[arg(long, value_parser = ["json"], default_value = "json")]
+    format: String,
     #[arg(long, default_value_t = 1000)]
     max_files: usize,
     #[arg(long, default_value_t = 10_000)]
@@ -27,6 +29,7 @@ struct Args {
 }
 fn main() {
     let args = Args::parse();
+    let _format = args.format;
     let limits = Limits {
         entries: args.max_entries,
         compressed_bytes: args.max_compressed,

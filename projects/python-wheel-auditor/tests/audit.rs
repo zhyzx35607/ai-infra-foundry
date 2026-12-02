@@ -238,3 +238,34 @@ fn reports_central_directory_metadata_and_executable_evidence() {
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
     fs::remove_dir_all(bad.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn rejects_entry_points_to_unshipped_modules_and_accepts_json_flag() {
+    let path = wheel(&[
+        ("demo.py", b"def main(): pass"),
+        ("demo-1.0.dist-info/METADATA", b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n"),
+        ("demo-1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
+        ("demo-1.0.dist-info/entry_points.txt", b"[console_scripts]\ncli = absent.cli:main\n"),
+        ("demo-1.0.dist-info/RECORD", b"demo.py,,\ndemo-1.0.dist-info/METADATA,,\ndemo-1.0.dist-info/WHEEL,,\ndemo-1.0.dist-info/entry_points.txt,,\ndemo-1.0.dist-info/RECORD,,\n"),
+    ]);
+    let report = python_wheel_auditor::audit_path(&path, &Default::default()).unwrap();
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "missing_declared_module")
+        .unwrap();
+    assert_eq!(
+        finding.path.as_deref(),
+        Some("demo-1.0.dist-info/entry_points.txt")
+    );
+    assert!(finding.evidence.as_deref().unwrap().contains("absent.cli"));
+    let output = Command::new(env!("CARGO_BIN_EXE_python-wheel-auditor"))
+        .arg(&path)
+        .arg("--format")
+        .arg("json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

@@ -383,6 +383,7 @@ fn validate_member_consistency(members: &BTreeMap<String, Member>, report: &mut 
 
 fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
     let mut modules = HashSet::new();
+    let mut declared_targets = Vec::<(String, String, usize)>::new();
     for (path, member) in members {
         if !path.starts_with("scripts/")
             && !path.contains(".data/")
@@ -412,6 +413,13 @@ fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
                     if let Some((key, value)) = line.split_once('=') {
                         let declaration = format!("{}={}", key.trim(), value.trim());
                         report.entry_points.push(declaration);
+                        if let Some((module, _)) = value.trim().split_once(':') {
+                            declared_targets.push((
+                                module.trim().to_owned(),
+                                path.clone(),
+                                line_no + 1,
+                            ));
+                        }
                         if value.contains('/') || value.contains('\\') || value.contains("..") {
                             report.add(
                                 "error",
@@ -433,6 +441,19 @@ fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
         }
     }
     report.top_level_modules = modules.into_iter().collect();
+    let available: HashSet<String> = report.top_level_modules.iter().cloned().collect();
+    for (target, path, line) in declared_targets {
+        let top = target.split('.').next().unwrap_or("");
+        if !top.is_empty() && !available.contains(top) {
+            report.add_evidence(
+                "error",
+                "missing_declared_module",
+                Some(path),
+                format!("entry point references module {top:?} that is not present in the wheel"),
+                format!("entry_points.txt line {line}; target {target}"),
+            );
+        }
+    }
     report.entry_points.sort();
 }
 
@@ -703,6 +724,14 @@ fn validate_filename(name: &str, report: &mut Report) {
             "filename contains an empty platform tag component",
         );
     }
+    if parts[0].is_empty() || parts[1].is_empty() || tags.iter().any(|tag| tag.is_empty()) {
+        report.add(
+            "error",
+            "wheel_filename",
+            None,
+            "wheel filename contains an empty required field",
+        );
+    }
 }
 
 fn validate_metadata(members: &BTreeMap<String, Member>, report: &mut Report) {
@@ -845,7 +874,7 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
                 "error",
                 "record_unlisted",
                 Some(path.clone()),
-                format!("archive member is absent from RECORD (member byte location 0)"),
+                "archive member is absent from RECORD (member byte location 0)",
             );
             continue;
         };
