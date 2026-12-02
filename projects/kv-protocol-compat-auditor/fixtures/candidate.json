@@ -1,0 +1,1 @@
+{"version":2,"operations":{"get":{"request":{"fields":{"key":{"type":"bytes","required":true},"trace_id":{"type":"string"}}},"response":{"fields":{"value":{"type":"bytes"},"found":{"type":"bool","required":true,"default":false}}},"errors":{"unavailable":{"fields":{}},"throttled":{"fields":{}}}}}}

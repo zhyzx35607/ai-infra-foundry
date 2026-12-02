@@ -1,0 +1,1 @@
+{"version":1,"operations":{"get":{"request":{"fields":{"key":{"type":"bytes","required":true}}},"response":{"fields":{"value":{"type":"bytes"},"found":{"type":"bool","required":true,"default":true}}},"errors":{"unavailable":{"fields":{}}}}}}
