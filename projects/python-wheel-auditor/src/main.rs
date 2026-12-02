@@ -33,6 +33,7 @@ fn main() {
         uncompressed_bytes: args.max_uncompressed,
         member_bytes: args.max_member,
         max_compression_ratio: args.max_compression_ratio,
+        ..Limits::default()
     };
     let input = Path::new(&args.wheel);
     let mut paths = Vec::new();

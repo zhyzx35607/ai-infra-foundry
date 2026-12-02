@@ -15,6 +15,8 @@ pub struct Limits {
     pub uncompressed_bytes: u64,
     pub member_bytes: u64,
     pub max_compression_ratio: u64,
+    pub max_central_directory_bytes: u64,
+    pub max_metadata_bytes: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -24,6 +26,8 @@ impl Default for Limits {
             uncompressed_bytes: 1 << 30,
             member_bytes: 256 << 20,
             max_compression_ratio: 200,
+            max_central_directory_bytes: 64 << 20,
+            max_metadata_bytes: 4 << 20,
         }
     }
 }
@@ -34,6 +38,8 @@ pub struct Finding {
     pub code: &'static str,
     pub path: Option<String>,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -62,6 +68,23 @@ impl Report {
             code,
             path,
             message: message.into(),
+            evidence: None,
+        });
+    }
+    fn add_evidence(
+        &mut self,
+        severity: &'static str,
+        code: &'static str,
+        path: Option<String>,
+        message: impl Into<String>,
+        evidence: impl Into<String>,
+    ) {
+        self.findings.push(Finding {
+            severity,
+            code,
+            path,
+            message: message.into(),
+            evidence: Some(evidence.into()),
         });
     }
     fn finish(&mut self) {
@@ -116,6 +139,29 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
         );
         report.finish();
         return Ok(report);
+    }
+    match central_directory_size(path, archive_len) {
+        Some(Ok(directory_bytes)) if directory_bytes > limits.max_central_directory_bytes => {
+            report.add(
+                "error",
+                "central_directory_limit",
+                None,
+                "ZIP central directory exceeds configured byte limit",
+            );
+            report.finish();
+            return Ok(report);
+        }
+        Some(Err(())) => {
+            report.add(
+                "error",
+                "central_directory_invalid",
+                None,
+                "ZIP central directory bounds are invalid",
+            );
+            report.finish();
+            return Ok(report);
+        }
+        _ => {}
     }
     let mut zip = ZipArchive::new(file).map_err(|e| format!("invalid ZIP archive: {e}"))?;
     if zip.len() > limits.entries {
@@ -182,6 +228,14 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
                 "member path is absolute or traverses its parent",
             );
         }
+        if normalized != member_name || normalized.split('/').any(|p| p.is_empty() || p == ".") {
+            report.add(
+                "error",
+                "suspicious_path",
+                Some(member_name.clone()),
+                "member path uses non-canonical separators or components",
+            );
+        }
         if normalized.starts_with(".data/scripts/")
             || normalized.contains(".data/scripts/")
             || normalized.starts_with("scripts/")
@@ -222,7 +276,25 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
                 || member_name.ends_with(".dist-info/METADATA")
                 || member_name.ends_with(".dist-info/WHEEL")
             {
+                if size > limits.max_metadata_bytes {
+                    report.add(
+                        "error",
+                        "metadata_limit",
+                        Some(member_name.clone()),
+                        "metadata member exceeds configured byte limit",
+                    );
+                    report.finish();
+                    return Ok(report);
+                }
                 data.extend_from_slice(&buf[..n]);
+            }
+            if size == n as u64 && executable_content(&member_name, &buf[..n]) {
+                report.add(
+                    "warning",
+                    "executable_content",
+                    Some(member_name.clone()),
+                    format!("executable or script-like content at byte offset {}", 0),
+                );
             }
         }
         members.insert(
@@ -235,12 +307,78 @@ pub fn audit_path(path: impl AsRef<Path>, limits: &Limits) -> Result<Report, Str
         );
     }
     validate_metadata(&members, &mut report);
+    validate_member_consistency(&members, &mut report);
     validate_record(&members, &mut report);
     populate_metadata(&members, &mut report);
     inventory_surface(&members, &mut report);
     validate_filename_metadata(&name, &members, &mut report);
     report.finish();
     Ok(report)
+}
+
+fn validate_member_consistency(members: &BTreeMap<String, Member>, report: &mut Report) {
+    for (suffix, required, code) in [
+        (
+            ".dist-info/WHEEL",
+            &["wheel-version", "root-is-purelib", "tag"][..],
+            "wheel_headers",
+        ),
+        (
+            ".dist-info/METADATA",
+            &["metadata-version", "name", "version"][..],
+            "metadata_headers",
+        ),
+    ] {
+        for (path, member) in members.iter().filter(|(p, _)| p.ends_with(suffix)) {
+            let headers = parse_headers(&String::from_utf8_lossy(&member.data));
+            let text = String::from_utf8_lossy(&member.data);
+            for (line, raw) in text.lines().enumerate() {
+                if let Some((key, _)) = raw.split_once(':') {
+                    let key = key.trim().to_ascii_lowercase();
+                    if headers.get(&key).is_some_and(|values| values.len() > 1)
+                        && required.contains(&key.as_str())
+                    {
+                        report.add(
+                            "error",
+                            "metadata_duplicate_header",
+                            Some(path.clone()),
+                            format!("duplicate {key} header at line {}", line + 1),
+                        );
+                        break;
+                    }
+                }
+            }
+            for key in required {
+                if !headers.contains_key(*key) {
+                    report.add_evidence(
+                        "error",
+                        code,
+                        Some(path.clone()),
+                        format!("missing {key} header"),
+                        format!("{suffix} header section"),
+                    );
+                }
+            }
+            if suffix.ends_with("WHEEL") {
+                for (line, raw) in text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, l)| l.to_ascii_lowercase().starts_with("tag:"))
+                {
+                    let tag = raw.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                    if tag.split('-').count() != 3 || tag.split('-').any(str::is_empty) {
+                        report.add_evidence(
+                            "error",
+                            "wheel_tag_syntax",
+                            Some(path.clone()),
+                            format!("invalid Tag declaration at line {}", line + 1),
+                            format!("line {}, column 1", line + 1),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
@@ -298,6 +436,65 @@ fn inventory_surface(members: &BTreeMap<String, Member>, report: &mut Report) {
     report.entry_points.sort();
 }
 
+fn central_directory_size(path: &Path, archive_len: u64) -> Option<Result<u64, ()>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 65_557;
+    let mut file = std::fs::File::open(path).ok()?;
+    let tail_len = archive_len.min(TAIL) as usize;
+    file.seek(SeekFrom::Start(archive_len - tail_len as u64))
+        .ok()?;
+    let mut tail = vec![0; tail_len];
+    file.read_exact(&mut tail).ok()?;
+    let eocd = tail.windows(4).rposition(|w| w == b"PK\x05\x06")?;
+    let directory_size =
+        u32::from_le_bytes(tail.get(eocd + 12..eocd + 16)?.try_into().ok()?) as u64;
+    let directory_offset =
+        u32::from_le_bytes(tail.get(eocd + 16..eocd + 20)?.try_into().ok()?) as u64;
+    if directory_size == u32::MAX as u64 || directory_offset == u32::MAX as u64 {
+        if eocd < 20 {
+            return Some(Err(()));
+        }
+        let locator = eocd - 20;
+        if tail.get(locator..locator + 4)? != b"PK\x06\x07" {
+            return Some(Err(()));
+        }
+        let zip64_offset =
+            u64::from_le_bytes(tail.get(locator + 8..locator + 16)?.try_into().ok()?);
+        file.seek(SeekFrom::Start(zip64_offset)).ok()?;
+        let mut record = [0u8; 56];
+        file.read_exact(&mut record).ok()?;
+        if &record[..4] != b"PK\x06\x06" {
+            return Some(Err(()));
+        }
+        let offset = u64::from_le_bytes(record[48..56].try_into().ok()?);
+        let size = u64::from_le_bytes(record[40..48].try_into().ok()?);
+        if offset.checked_add(size).is_none_or(|end| end > archive_len) {
+            return Some(Err(()));
+        }
+        return Some(Ok(size));
+    }
+    if directory_offset
+        .checked_add(directory_size)
+        .is_none_or(|end| end > archive_len)
+    {
+        return Some(Err(()));
+    }
+    Some(Ok(directory_size))
+}
+
+fn executable_content(path: &str, bytes: &[u8]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    bytes.starts_with(b"#!")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"\x7fELF")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.ends_with(".pyd")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".bat")
+}
+
 fn validate_filename_metadata(
     filename: &str,
     members: &BTreeMap<String, Member>,
@@ -348,11 +545,15 @@ fn validate_filename_metadata(
             out
         };
         if expanded != fname_expanded {
-            report.add(
+            report.add_evidence(
                 "error",
                 "tag_mismatch",
-                Some("WHEEL".into()),
+                members
+                    .keys()
+                    .find(|p| p.ends_with(".dist-info/WHEEL"))
+                    .cloned(),
                 "filename tags disagree with WHEEL Tag declarations",
+                "WHEEL Tag headers and wheel filename tag fields",
             );
         }
     }
@@ -369,11 +570,12 @@ fn validate_filename_metadata(
             .map(|v| normalize_name(v))
             != Some(filename_name)
         {
-            report.add(
+            report.add_evidence(
                 "error",
                 "filename_name_mismatch",
                 Some(path.clone()),
                 "wheel filename distribution disagrees with METADATA Name",
+                "METADATA Name header (line 2 or later)",
             );
         }
         if headers
@@ -382,11 +584,12 @@ fn validate_filename_metadata(
             .map(String::as_str)
             != Some(filename_version)
         {
-            report.add(
+            report.add_evidence(
                 "error",
                 "filename_version_mismatch",
                 Some(path.clone()),
                 "wheel filename version disagrees with METADATA Version",
+                "METADATA Version header (line 3 or later)",
             );
         }
     }
@@ -622,7 +825,10 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
             );
         }
         if rows
-            .insert((*path).to_owned(), ((*hash).to_owned(), (*size).to_owned()))
+            .insert(
+                (*path).to_owned(),
+                ((*hash).to_owned(), (*size).to_owned(), line_number + 1),
+            )
             .is_some()
         {
             report.add(
@@ -634,12 +840,12 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
         }
     }
     for (path, member) in members {
-        let Some((hash, size)) = rows.get(path) else {
+        let Some((hash, size, row)) = rows.get(path) else {
             report.add(
                 "error",
                 "record_unlisted",
                 Some(path.clone()),
-                "archive member is absent from RECORD",
+                format!("archive member is absent from RECORD (member byte location 0)"),
             );
             continue;
         };
@@ -649,7 +855,7 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
                     "error",
                     "record_self_hash",
                     Some(path.clone()),
-                    "RECORD must have empty hash and size fields",
+                    format!("RECORD row {row}, fields 2-3, must have empty hash and size fields"),
                 );
             }
             continue;
@@ -659,22 +865,36 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
                 "error",
                 "record_hash_algorithm",
                 Some(path.clone()),
-                "RECORD must use SHA-256 hashes",
+                format!("RECORD row {row}, field 2, must use SHA-256 hashes"),
             );
         } else if hash != &format!("sha256={}", member.sha256) {
-            report.add(
+            report.add_evidence(
                 "error",
                 "record_hash",
                 Some(path.clone()),
-                "RECORD SHA-256 does not match member contents",
+                format!(
+                    "RECORD row {row}, field 2, disagrees with member byte range 0..{}",
+                    member.size
+                ),
+                format!(
+                    "RECORD row {row}, field 2; archive member bytes 0..{}",
+                    member.size
+                ),
             );
         }
         if size.parse::<u64>().ok() != Some(member.size) {
-            report.add(
+            report.add_evidence(
                 "error",
                 "record_size",
                 Some(path.clone()),
-                "RECORD size does not match member size",
+                format!(
+                    "RECORD row {row}, field 3, disagrees with member byte range 0..{}",
+                    member.size
+                ),
+                format!(
+                    "RECORD row {row}, field 3; archive member bytes 0..{}",
+                    member.size
+                ),
             );
         }
     }
@@ -684,7 +904,10 @@ fn validate_record(members: &BTreeMap<String, Member>, report: &mut Report) {
                 "error",
                 "record_missing_member",
                 Some(path.clone()),
-                "RECORD references a member absent from archive",
+                format!(
+                    "RECORD row {}, field 1, references a member absent from archive",
+                    rows[path].2
+                ),
             );
         }
     }

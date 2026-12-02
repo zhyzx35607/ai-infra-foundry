@@ -185,3 +185,56 @@ fn directory_scan_json_is_stable_and_includes_each_wheel() {
     assert_eq!(json.as_array().unwrap().len(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn reports_central_directory_metadata_and_executable_evidence() {
+    let path = write_valid(b"#!/bin/sh\necho risky\n");
+    let bounded = python_wheel_auditor::audit_path(
+        &path,
+        &python_wheel_auditor::Limits {
+            max_central_directory_bytes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(bounded
+        .findings
+        .iter()
+        .any(|f| f.code == "central_directory_limit"));
+
+    let report = python_wheel_auditor::audit_path(&path, &Default::default()).unwrap();
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "executable_content" && f.path.as_deref() == Some("scripts/setup.py")));
+    let mut members = valid_members(b"ok");
+    let record = String::from_utf8(members[5].1.clone())
+        .unwrap()
+        .replace("sha256=", "sha256=bad");
+    members[5].1 = record.into_bytes();
+    members[4].1 = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: badtag\n".to_vec();
+    let borrowed: Vec<_> = members
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let bad = wheel(&borrowed);
+    let report = python_wheel_auditor::audit_path(&bad, &Default::default()).unwrap();
+    let record_finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "record_hash")
+        .unwrap();
+    assert!(record_finding
+        .evidence
+        .as_deref()
+        .unwrap()
+        .contains("RECORD row"));
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "wheel_tag_syntax")
+        .unwrap();
+    assert!(finding.evidence.as_deref().unwrap().contains("line 3"));
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    fs::remove_dir_all(bad.parent().unwrap()).unwrap();
+}
