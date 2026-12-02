@@ -55,6 +55,8 @@ struct Index {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u32,
+    #[serde(default)]
+    media_type: String,
     config: Descriptor,
     layers: Vec<Descriptor>,
 }
@@ -130,8 +132,15 @@ pub fn audit_with_policy(
     let manifest_bytes = read_blob(layout_dir, md, limits.max_manifest_bytes)?;
     let manifest: Manifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| format!("manifest JSON: {e}"))?;
-    if manifest.schema_version != 2 {
-        return Err("manifest requires schemaVersion 2".into());
+    if manifest.schema_version != 2
+        || (!manifest.media_type.is_empty() && manifest.media_type != OCI_MANIFEST)
+    {
+        return Err("manifest requires schemaVersion 2 and a supported media type".into());
+    }
+    if !manifest.config.media_type.is_empty()
+        && manifest.config.media_type != "application/vnd.oci.image.config.v1+json"
+    {
+        return Err("unsupported image config media type".into());
     }
     let config_bytes = read_blob(layout_dir, &manifest.config, limits.max_manifest_bytes)?;
     let config: serde_json::Value =
@@ -375,16 +384,16 @@ struct BoundedReader<'a> {
 }
 impl Read for BoundedReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let allowance = self
-            .limit
-            .saturating_add(1)
-            .saturating_sub(self.count)
-            .min(out.len() as u64) as usize;
+        let allowance = self.limit.saturating_sub(self.count).min(out.len() as u64) as usize;
         if allowance == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                self.limit_message,
-            ));
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    self.limit_message,
+                )),
+            };
         }
         let n = self.inner.read(&mut out[..allowance])?;
         self.count += n as u64;
@@ -549,5 +558,31 @@ mod tests {
         };
         let error = audit(&root, &limits).unwrap_err();
         assert!(error.contains("layer 0") && error.contains("compression ratio"));
+    }
+
+    #[test]
+    fn bounded_reader_accepts_exact_limit_and_rejects_next_byte() {
+        let mut exact = BoundedReader {
+            inner: Box::new(&b"abc"[..]),
+            count: 0,
+            limit: 3,
+            limit_message: "limit exceeded",
+        };
+        let mut bytes = Vec::new();
+        exact.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abc");
+
+        let mut over = BoundedReader {
+            inner: Box::new(&b"abcd"[..]),
+            count: 0,
+            limit: 3,
+            limit_message: "limit exceeded",
+        };
+        assert_eq!(over.read(&mut [0; 3]).unwrap(), 3);
+        assert!(over
+            .read(&mut [0; 1])
+            .unwrap_err()
+            .to_string()
+            .contains("limit exceeded"));
     }
 }
