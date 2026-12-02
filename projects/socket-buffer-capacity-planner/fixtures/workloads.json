@@ -1,0 +1,8 @@
+{
+  "limits": {"tcp_rmem_max_bytes": 16777216, "tcp_wmem_max_bytes": 16777216, "rmem_max_bytes": 16777216, "wmem_max_bytes": 16777216, "tcp_mem_pages": 32768, "page_size_bytes": 4096},
+  "scenarios": [
+    {"name":"high-throughput","connections":100,"target_bits_per_second":10000000000,"rtt_millis":2,"send_buffer_bytes":4194304,"receive_buffer_bytes":4194304,"burst_bits":1000000000},
+    {"name":"high-latency","connections":40,"target_bits_per_second":1000000000,"rtt_millis":80,"send_buffer_bytes":12582912,"receive_buffer_bytes":12582912,"burst_bits":4000000000},
+    {"name":"bursty","connections":200,"target_bits_per_second":100000000,"rtt_millis":20,"send_buffer_bytes":1048576,"receive_buffer_bytes":1048576,"burst_bits":500000000}
+  ]
+}
