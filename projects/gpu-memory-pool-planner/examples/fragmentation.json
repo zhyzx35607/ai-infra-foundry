@@ -1,0 +1,1 @@
+{"events":[{"op":"allocate","id":1,"size":8,"stream":"prefill"},{"op":"allocate","id":2,"size":8,"stream":"decode"},{"op":"allocate","id":3,"size":8,"stream":"prefill"},{"op":"allocate","id":4,"size":8,"stream":"decode"},{"op":"free","id":1},{"op":"free","id":3},{"op":"allocate","id":5,"size":16,"stream":"decode"}]}
