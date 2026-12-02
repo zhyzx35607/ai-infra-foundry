@@ -1,0 +1,4 @@
+{"nodes":[1,2,3],"events":[{"type":"elect","at":0,"node":1,"term":3},{"type":"commit","at":1,"node":1,"index":12},{"type":"read","at":2,"id":"quorum-success","node":1,"timeout":5},{"type":"ack","at":3,"read_id":"quorum-success","node":2,"term":3}]}
+{"nodes":[1,2,3],"events":[{"type":"elect","at":0,"node":1,"term":3},{"type":"commit","at":1,"node":1,"index":12},{"type":"read","at":2,"id":"stale-term-ack","node":1,"timeout":5},{"type":"ack","at":3,"read_id":"stale-term-ack","node":2,"term":2}]}
+{"nodes":[1,2,3],"events":[{"type":"elect","at":0,"node":1,"term":3},{"type":"commit","at":1,"node":1,"index":12},{"type":"read","at":2,"id":"leader-replacement","node":1,"timeout":5},{"type":"elect","at":3,"node":2,"term":4}]}
+{"nodes":[1,2,3],"events":[{"type":"elect","at":0,"node":1,"term":3},{"type":"commit","at":1,"node":1,"index":12},{"type":"read","at":2,"id":"quorum-loss","node":1,"timeout":4}]}
