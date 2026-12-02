@@ -10,10 +10,10 @@ cargo clippy --manifest-path projects/quantization-calibrator/Cargo.toml --all-t
 cargo run --manifest-path projects/quantization-calibrator/Cargo.toml -- --generate 100000 --seed 7 --bits 4,8,16
 ```
 
-Input schema version 1 is a JSON object with `schema_version`, `channels`, and a flat interleaved `observations` array. Example:
+Input is JSONL. Each line is a schema version 1 JSON object with `schema_version`, `channels`, and a flat interleaved `observations` array. Channel count must stay constant across records. Example:
 
 ```json
 {"schema_version":1,"channels":2,"observations":[-1.0,0.2,0.5,1.1]}
 ```
 
-Use `--input trace.json` to read one. Inputs are limited to 8 MiB, 2,000,000 observations, and 4096 channels. Generated traces use `--generate N`, `--channels N`, and `--seed N`; `--error-budget F` marks each result that exceeds the requested MAE. Output is a versioned JSON comparison document. No model-serving runtime is needed.
+Use `--input trace.jsonl` to read a stream. Records are limited to 8 MiB each, with 2,000,000 total observations and 4096 channels. Calibration retains a bounded per-channel reservoir and histogram. Evaluation replays the JSONL file and accumulates clipping, MAE, MSE, and maximum absolute error over all valid observations. Generated traces use `--generate N`, `--channels N`, and `--seed N`; `--error-budget F` marks each result that exceeds the requested MAE. Output is a versioned JSON comparison document. No model-serving runtime is needed.

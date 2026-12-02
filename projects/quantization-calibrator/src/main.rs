@@ -1,10 +1,15 @@
 use quantization_calibrator::{
     Calibrator, Config, Granularity, NonFinitePolicy, RangeMethod, Scheme,
 };
-use std::{env, fs, process};
+use std::{
+    env,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    process,
+};
 
-const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_VALUES: usize = 2_000_000;
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() {
     if let Err(error) = run() {
@@ -38,23 +43,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if bits.is_empty() || bits.iter().any(|b| !(2..=16).contains(b)) {
         return Err("bits must be comma-separated integers from 2 to 16".into());
     }
-    let (channels, trace) = if let Some(path) = arg(&args, "--input") {
-        let text = fs::read_to_string(path)?;
-        if text.len() > MAX_INPUT_BYTES {
-            return Err("input exceeds 8 MiB limit".into());
-        }
-        parse_trace(&text)?
-    } else {
+    let input = arg(&args, "--input");
+    let generated = if input.is_none() {
         let count = arg(&args, "--generate").map_or(Ok(100_000usize), |s| s.parse())?;
         let channels = arg(&args, "--channels").map_or(Ok(8usize), |s| s.parse())?;
         if count > MAX_VALUES || channels == 0 || channels > 4096 {
             return Err("generated trace dimensions exceed limits".into());
         }
-        (channels, generate(count, seed))
+        Some((channels, generate(count, seed)))
+    } else {
+        None
     };
-    if trace.len() > MAX_VALUES {
-        return Err("trace exceeds 2,000,000 values".into());
-    }
+    let channels = if let Some((channels, _)) = &generated {
+        *channels
+    } else {
+        inspect_input(input.as_deref().unwrap())?.0
+    };
     let mut calibrator = Calibrator::new(Config {
         channels,
         sample_capacity: 4096,
@@ -63,8 +67,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         seed,
         non_finite: NonFinitePolicy::Reject,
     })?;
-    calibrator.update(&trace)?;
-    let tensor_bytes = trace.len().saturating_mul(4);
+    let observations = if let Some((_, values)) = &generated {
+        calibrator.update(values)?;
+        values.len()
+    } else {
+        let mut count = 0;
+        for_each_input(input.as_deref().unwrap(), channels, &mut |values| {
+            count += values.len();
+            if count > MAX_VALUES {
+                return Err("trace exceeds 2,000,000 values".into());
+            }
+            calibrator.update(values)?;
+            Ok(())
+        })?;
+        count
+    };
+    let tensor_bytes = observations.saturating_mul(4);
     let mut plans = Vec::new();
     for method in [
         RangeMethod::MinMax,
@@ -74,7 +92,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for granularity in [Granularity::Tensor, Granularity::Channel] {
             for scheme in [Scheme::Symmetric, Scheme::Asymmetric] {
                 for &bit in &bits {
-                    let plan = calibrator.plan_scheme(method, bit, true, granularity, scheme)?;
+                    let mut plan =
+                        calibrator.plan_scheme(method, bit, true, granularity, scheme)?;
+                    if let Some((_, values)) = &generated {
+                        calibrator.begin_measurement();
+                        calibrator.measure(values, &mut plan)?;
+                        calibrator.finish_measurement(&mut plan)?;
+                    } else {
+                        calibrator.begin_measurement();
+                        for_each_input(input.as_deref().unwrap(), channels, &mut |values| {
+                            calibrator.measure(values, &mut plan)?;
+                            Ok(())
+                        })?;
+                        calibrator.finish_measurement(&mut plan)?;
+                    }
                     let error = plan.mean_absolute_error.iter().sum::<f64>()
                         / plan.mean_absolute_error.len().max(1) as f64;
                     let reduction = 1.0 - bit as f64 / 32.0;
@@ -84,7 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    println!("{{\"schema_version\":2,\"trace_schema_version\":1,\"channels\":{},\"observations\":{},\"input_bytes\":{},\"recommendations\":[{}]}}", channels, trace.len(), tensor_bytes, plans.join(","));
+    println!("{{\"schema_version\":2,\"trace_schema_version\":1,\"channels\":{},\"observations\":{},\"input_bytes\":{},\"recommendations\":[{}]}}", channels, observations, tensor_bytes, plans.join(","));
     Ok(())
 }
 
@@ -122,8 +153,8 @@ fn generate(count: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-// Version 1 input is intentionally a small strict JSON subset: one `channels` integer and
-// one flat numeric `observations` array. Limits are checked before parsing values.
+// Each JSONL record is a version 1 trace object containing a `channels` count and
+// a flat interleaved `observations` array.
 fn parse_trace(input: &str) -> Result<(usize, Vec<f32>), Box<dyn std::error::Error>> {
     if !input.trim_start().starts_with('{') || !input.trim_end().ends_with('}') {
         return Err("trace must be a JSON object".into());
@@ -149,9 +180,6 @@ fn parse_trace(input: &str) -> Result<(usize, Vec<f32>), Box<dyn std::error::Err
         .ok_or("unterminated observations array")?
         + start;
     let slice = &input[start..end];
-    if slice.len() > MAX_INPUT_BYTES {
-        return Err("observations exceed input limit".into());
-    }
     let mut values = Vec::new();
     for token in slice.split(',').filter(|token| !token.trim().is_empty()) {
         if values.len() >= MAX_VALUES {
@@ -167,6 +195,69 @@ fn parse_trace(input: &str) -> Result<(usize, Vec<f32>), Box<dyn std::error::Err
         return Err("observations must not be empty".into());
     }
     Ok((channels, values))
+}
+
+fn for_each_input(
+    path: &str,
+    channels: usize,
+    callback: &mut impl FnMut(&[f32]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut limited = reader.by_ref().take((MAX_LINE_BYTES + 1) as u64);
+        let read = limited.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err("JSONL record exceeds 8 MiB limit".into());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let text = std::str::from_utf8(&line)?;
+        let (record_channels, values) = parse_trace(text)?;
+        if record_channels != channels {
+            return Err("channel count changed between JSONL records".into());
+        }
+        callback(&values)?;
+    }
+    Ok(())
+}
+
+fn inspect_input(path: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let mut channels = None;
+    let mut count = 0usize;
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err("JSONL record exceeds 8 MiB limit".into());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (record_channels, values) = parse_trace(std::str::from_utf8(&line)?)?;
+        if channels.is_some_and(|n| n != record_channels) {
+            return Err("channel count changed between JSONL records".into());
+        }
+        channels = Some(record_channels);
+        count += values.len();
+        if count > MAX_VALUES {
+            return Err("trace exceeds 2,000,000 values".into());
+        }
+    }
+    Ok((channels.ok_or("input contains no JSONL records")?, count))
 }
 
 fn json_number(input: &str, key: &str) -> Result<u64, Box<dyn std::error::Error>> {
