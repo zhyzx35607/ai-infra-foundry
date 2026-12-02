@@ -2,7 +2,7 @@
 name = "async-backpressure-analyzer"
 version = "0.1.0"
 edition = "2021"
-description = "Discrete-event workload analyzer for bounded asynchronous pipelines"
+description = "Deterministic workload simulator for bounded asynchronous pipelines"
 license = "MIT"
 
 [dependencies]

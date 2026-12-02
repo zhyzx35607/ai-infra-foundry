@@ -1,0 +1,1 @@
+{"seed":42,"duration":30,"arrivals":{"kind":"periodic","interval":0.1},"stages":[{"name":"fast","concurrency":1,"capacity":20,"policy":"block","service":{"kind":"constant","time":0.05}},{"name":"undersized","concurrency":1,"capacity":1,"policy":"block","service":{"kind":"constant","time":0.5}}]}

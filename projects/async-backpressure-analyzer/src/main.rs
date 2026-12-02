@@ -1,65 +1,79 @@
-use async_backpressure_analyzer::{compare, Pipeline};
-use std::io::{self, BufRead};
+use async_backpressure_analyzer::{simulate, Workload};
+use serde_json::{json, Value};
+use std::{env, fs, process};
 
 fn main() {
-    let mut compare_mode = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--compare" => compare_mode = true,
-            "-h" | "--help" => {
-                eprintln!("Usage: async-backpressure [--compare] < scenarios.jsonl\nReads one pipeline JSON object per line and writes one JSON result per line. --compare emits one aggregate result.");
-                return;
-            }
-            _ => {
-                eprintln!("unknown option: {arg}");
-                std::process::exit(2)
-            }
-        }
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        process::exit(2)
     }
-    let stdin = io::stdin();
-    let mut scenarios = Vec::new();
-    for (line_no, line) in stdin.lock().lines().enumerate() {
-        let line = match line {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("stdin: {e}");
-                std::process::exit(2)
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
+}
+fn run() -> Result<(), String> {
+    let mut a = env::args().skip(1);
+    let cmd = a.next().unwrap_or_else(|| "help".into());
+    let args: Vec<_> = a.collect();
+    match cmd.as_str() {
+        "simulate" => {
+            let p = args.first().ok_or("simulate requires workload JSON path")?;
+            let w: Workload = serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&simulate(&w)?).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
-        match serde_json::from_str::<Pipeline>(&line) {
-            Ok(v) => scenarios.push(v),
-            Err(e) => {
-                eprintln!("line {}: {e}", line_no + 1);
-                std::process::exit(2)
-            }
-        }
-    }
-    if compare_mode {
-        match compare(&scenarios).and_then(|v| {
-            serde_json::to_string(&v)
-                .map_err(|e| async_backpressure_analyzer::SimError(e.to_string()))
-        }) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(2)
-            }
-        }
-    } else {
-        for p in scenarios {
-            match async_backpressure_analyzer::simulate(&p).and_then(|v| {
-                serde_json::to_string(&v)
-                    .map_err(|e| async_backpressure_analyzer::SimError(e.to_string()))
-            }) {
-                Ok(s) => println!("{s}"),
-                Err(e) => {
-                    eprintln!("{}: {e}", p.name);
-                    std::process::exit(2)
-                }
-            }
+        "sweep" => sweep(args),
+        _ => {
+            println!("async-backpressure <simulate FILE | sweep FILE --capacities 1,4 --concurrency 1,2>");
+            Ok(())
         }
     }
 }
+fn sweep(args: Vec<String>) -> Result<(), String> {
+    let p = args.first().ok_or("sweep requires workload JSON path")?;
+    let mut w: Workload = serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut caps = vec![];
+    let mut conc = vec![];
+    let mut i = 1;
+    while i < args.len() {
+        if i + 1 >= args.len() {
+            return Err("option requires value".into());
+        }
+        match args[i].as_str() {
+            "--capacities" => caps = parse(&args[i + 1])?,
+            "--concurrency" => conc = parse(&args[i + 1])?,
+            x => return Err(format!("unknown option {x}")),
+        }
+        i += 2
+    }
+    if caps.is_empty() {
+        caps.push(w.stages[0].capacity)
+    }
+    if conc.is_empty() {
+        conc.push(w.stages[0].concurrency)
+    }
+    let mut rows = Vec::new();
+    for &c in &caps {
+        for &k in &conc {
+            for s in &mut w.stages {
+                s.capacity = c;
+                s.concurrency = k
+            }
+            rows.push(json!({"capacity":c,"concurrency":k,"report":simulate(&w)?}));
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&json!({"version":1,"results":rows})).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+fn parse(s: &str) -> Result<Vec<usize>, String> {
+    s.split(',')
+        .map(|x| x.parse().map_err(|_| format!("invalid integer {x}")))
+        .collect()
+}
+#[allow(dead_code)]
+fn _value(_: Value) {}

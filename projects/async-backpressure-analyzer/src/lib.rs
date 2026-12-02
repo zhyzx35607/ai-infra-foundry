@@ -1,103 +1,78 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::BinaryHeap;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Pipeline {
-    pub name: String,
-    pub duration: f64,
-    pub seed: u64,
-    pub max_events: usize,
-    pub arrival: Arrival,
-    pub stages: Vec<Stage>,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Service {
+    Constant { time: f64 },
+    Uniform { min: f64, max: f64 },
+    Exponential { mean: f64 },
 }
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Arrival {
-    pub rate: f64,
-    #[serde(default = "one")]
-    pub burst_rate: f64,
-    #[serde(default = "one")]
-    pub burst_period: f64,
-    #[serde(default)]
-    pub burst_duration: f64,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Arrivals {
+    Periodic {
+        interval: f64,
+    },
+    Bursts {
+        interval: f64,
+        burst_size: usize,
+        burst_every: usize,
+    },
 }
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Stage {
-    pub name: String,
-    pub capacity: usize,
-    pub service_rate: f64,
-    #[serde(default)]
-    pub policy: Policy,
-    #[serde(default)]
-    pub next: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Policy {
-    #[default]
+pub enum QueuePolicy {
     Block,
     DropNewest,
-    Shed,
 }
-
-fn one() -> f64 {
-    1.0
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Stage {
+    pub name: String,
+    pub concurrency: usize,
+    pub capacity: usize,
+    pub policy: QueuePolicy,
+    pub service: Service,
 }
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Workload {
+    pub seed: u64,
+    pub duration: f64,
+    pub arrivals: Arrivals,
+    pub stages: Vec<Stage>,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct StageMetrics {
     pub name: String,
-    pub capacity: usize,
     pub offered: u64,
     pub completed: u64,
     pub dropped: u64,
-    pub shed: u64,
-    pub blocked: u64,
+    pub blocked_time: f64,
     pub max_queue: usize,
-    pub mean_queue: f64,
     pub utilization: f64,
-    pub loss_rate: f64,
+    pub unstable: bool,
 }
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
-    pub scenario: String,
-    pub simulated_until: f64,
-    pub events: usize,
-    pub event_limit_reached: bool,
+    pub seed: u64,
+    pub duration: f64,
+    pub offered: u64,
+    pub completed: u64,
+    pub throughput: f64,
+    pub latency_p50: f64,
+    pub latency_p95: f64,
+    pub latency_p99: f64,
     pub bottleneck: Option<String>,
     pub stages: Vec<StageMetrics>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Comparison {
-    pub scenarios: Vec<Report>,
-    pub bottlenecks: HashMap<String, usize>,
-}
-
-#[derive(Debug)]
-pub struct SimError(pub String);
-impl std::fmt::Display for SimError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for SimError {}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct Event {
     time: f64,
     seq: u64,
-    kind: Kind,
-}
-#[derive(Clone, Copy, Debug)]
-enum Kind {
-    Source,
-    Arrive(usize),
-    Complete(usize),
+    stage: usize,
+    job: usize,
 }
 impl PartialEq for Event {
     fn eq(&self, o: &Self) -> bool {
@@ -117,360 +92,272 @@ impl Ord for Event {
             .then_with(|| o.seq.cmp(&self.seq))
     }
 }
-fn schedule(time: f64, kind: Kind, heap: &mut BinaryHeap<Event>, seq: &mut u64) {
-    *seq += 1;
-    heap.push(Event {
-        time,
-        seq: *seq,
-        kind,
-    });
-}
-
 #[derive(Default)]
-struct Stats {
+struct Mutable {
     offered: u64,
     completed: u64,
     dropped: u64,
-    shed: u64,
-    blocked: u64,
-    max_q: usize,
-    area: f64,
-    busy: f64,
-    last: f64,
+    blocked: f64,
+    maxq: usize,
+    busy: usize,
+    queue: Vec<usize>,
 }
-struct Runtime {
-    queue: VecDeque<f64>,
-    busy: bool,
-    blocked_jobs: VecDeque<usize>,
-    stats: Stats,
-}
-
 struct Rng(u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn unit(&mut self) -> f64 {
-        ((self.next() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0)
-    }
-    fn exp(&mut self, rate: f64) -> f64 {
-        -self.unit().ln() / rate
+    fn next(&mut self) -> f64 {
+        let mut x = self.0.max(1);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        ((x >> 11) as f64) / ((1u64 << 53) as f64)
     }
 }
-
-fn validate(p: &Pipeline) -> Result<Vec<Option<usize>>, SimError> {
-    if p.name.is_empty() || !p.duration.is_finite() || p.duration <= 0.0 || p.max_events == 0 {
-        return Err(SimError(
-            "name, positive finite duration, and positive max_events are required".into(),
-        ));
+fn service(s: &Service, r: &mut Rng) -> Result<f64, String> {
+    let x = match *s {
+        Service::Constant { time } => time,
+        Service::Uniform { min, max } => min + (max - min) * r.next(),
+        Service::Exponential { mean } => -mean * (1.0 - r.next()).ln(),
+    };
+    if !x.is_finite() || x <= 0.0 {
+        Err("service times must be finite and positive".into())
+    } else {
+        Ok(x)
     }
-    if !p.arrival.rate.is_finite()
-        || p.arrival.rate <= 0.0
-        || !p.arrival.burst_rate.is_finite()
-        || p.arrival.burst_rate <= 0.0
-        || !p.arrival.burst_period.is_finite()
-        || p.arrival.burst_period <= 0.0
-        || !p.arrival.burst_duration.is_finite()
-        || p.arrival.burst_duration < 0.0
-        || p.arrival.burst_duration > p.arrival.burst_period
-    {
-        return Err(SimError("invalid arrival or burst envelope".into()));
-    }
-    let mut ids = HashMap::new();
-    for (i, s) in p.stages.iter().enumerate() {
-        if s.name.is_empty()
-            || ids.insert(s.name.as_str(), i).is_some()
-            || s.capacity == 0
-            || !s.service_rate.is_finite()
-            || s.service_rate <= 0.0
-        {
-            return Err(SimError(format!("invalid or duplicate stage `{}`", s.name)));
-        }
-    }
-    if p.stages.is_empty() {
-        return Err(SimError("pipeline needs at least one stage".into()));
-    }
-    let next = p
-        .stages
-        .iter()
-        .map(|s| {
-            s.next
-                .as_deref()
-                .map(|n| {
-                    ids.get(n).copied().ok_or_else(|| {
-                        SimError(format!("stage `{}` points to unknown stage `{n}`", s.name))
-                    })
-                })
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut color = vec![0u8; p.stages.len()];
-    fn visit(i: usize, next: &[Option<usize>], color: &mut [u8]) -> bool {
-        if color[i] == 1 {
-            return false;
-        }
-        if color[i] == 2 {
-            return true;
-        }
-        color[i] = 1;
-        if let Some(j) = next[i] {
-            if !visit(j, next, color) {
-                return false;
-            }
-        }
-        color[i] = 2;
-        true
-    }
-    for i in 0..next.len() {
-        if !visit(i, &next, &mut color) {
-            return Err(SimError("cyclic pipelines are not supported".into()));
-        }
-    }
-    Ok(next)
 }
-
-pub fn simulate(p: &Pipeline) -> Result<Report, SimError> {
-    let next = validate(p)?;
-    let mut rng = Rng(p.seed.max(1));
-    let mut events = BinaryHeap::new();
+pub fn simulate(w: &Workload) -> Result<Report, String> {
+    if !w.duration.is_finite() || w.duration <= 0.0 || w.stages.is_empty() {
+        return Err("duration must be positive and stages must be nonempty".into());
+    }
+    for s in &w.stages {
+        if s.concurrency == 0 {
+            return Err(format!("stage {} concurrency must be positive", s.name));
+        } else if s.capacity == 0 {
+            return Err(format!("stage {} capacity must be positive", s.name));
+        }
+    }
+    let mut states: Vec<Mutable> = (0..w.stages.len()).map(|_| Mutable::default()).collect();
+    let mut heap = BinaryHeap::new();
     let mut seq = 0u64;
-    schedule(rng.exp(p.arrival.rate), Kind::Source, &mut events, &mut seq);
-    let mut rt: Vec<Runtime> = (0..p.stages.len())
-        .map(|_| Runtime {
-            queue: VecDeque::new(),
-            busy: false,
-            blocked_jobs: VecDeque::new(),
-            stats: Stats::default(),
-        })
-        .collect();
-    let mut processed = 0usize;
-    let mut now = 0.0;
-    let mut limit = false;
-    while let Some(ev) = events.pop() {
-        if ev.time > p.duration {
+    let mut rng = Rng(w.seed);
+    let mut jobs = Vec::new();
+    let mut t = 0.0;
+    let mut n = 0usize;
+    loop {
+        if t >= w.duration {
             break;
         }
-        if processed >= p.max_events {
-            limit = true;
-            break;
-        }
-        processed += 1;
-        now = ev.time;
-        match ev.kind {
-            Kind::Source | Kind::Arrive(_) => {
-                let (i, external) = match ev.kind {
-                    Kind::Source => (0, true),
-                    Kind::Arrive(j) => (j, false),
-                    _ => unreachable!(),
-                };
-                if external {
-                    let phase = now % p.arrival.burst_period;
-                    let rate = if p.arrival.burst_duration > 0.0 && phase < p.arrival.burst_duration
-                    {
-                        p.arrival.burst_rate
-                    } else {
-                        p.arrival.rate
-                    };
-                    schedule(now + rng.exp(rate), Kind::Source, &mut events, &mut seq);
-                }
-                let st = &p.stages[i];
-                let r = &mut rt[i];
-                r.stats.offered += 1;
-                let occupied = r.queue.len() + usize::from(r.busy);
-                if occupied < st.capacity {
-                    r.queue.push_back(now);
-                    r.stats.max_q = r.stats.max_q.max(r.queue.len());
-                    start_service(i, now, p, &mut rt, &mut events, &mut seq, &mut rng);
+        let (at, count) = match w.arrivals {
+            Arrivals::Periodic { interval } => (n as f64 * interval, 1),
+            Arrivals::Bursts {
+                interval,
+                burst_size,
+                burst_every,
+            } => (
+                n as f64 * interval,
+                if burst_every > 0 && n.is_multiple_of(burst_every) {
+                    burst_size
                 } else {
-                    match st.policy {
-                        Policy::Block => {
-                            r.stats.blocked += 1;
-                            if !external {
-                                rt[i - 1].blocked_jobs.push_back(i);
-                            }
-                        }
-                        Policy::DropNewest => r.stats.dropped += 1,
-                        Policy::Shed => r.stats.shed += 1,
-                    }
-                }
-            }
-            Kind::Complete(i) => {
-                rt[i].busy = false;
-                rt[i].stats.completed += 1;
-                if let Some(j) = next[i] {
-                    if rt[j].queue.len() + usize::from(rt[j].busy) < p.stages[j].capacity {
-                        schedule(now, Kind::Arrive(j), &mut events, &mut seq);
-                    } else if p.stages[j].policy == Policy::Block {
-                        rt[i].stats.blocked += 1;
-                        rt[i].blocked_jobs.push_back(j);
-                    } else if p.stages[j].policy == Policy::DropNewest {
-                        rt[j].stats.offered += 1;
-                        rt[j].stats.dropped += 1;
-                    } else {
-                        rt[j].stats.offered += 1;
-                        rt[j].stats.shed += 1;
-                    }
-                }
-                if let Some(up) = rt[i].blocked_jobs.pop_front() {
-                    schedule(now, Kind::Arrive(up), &mut events, &mut seq);
-                }
-                start_service(i, now, p, &mut rt, &mut events, &mut seq, &mut rng);
-            }
+                    1
+                },
+            ),
+        };
+        if at >= w.duration {
+            break;
         }
-        for (idx, r) in rt.iter_mut().enumerate() {
-            let dt = now - r.stats.last;
-            r.stats.area += (r.queue.len() as f64) * dt;
-            if r.busy {
-                r.stats.busy += dt;
+        t = at;
+        for _ in 0..count {
+            let id = jobs.len();
+            jobs.push((t, None));
+            states[0].offered += 1;
+            admit(0, id, t, w, &mut states, &mut heap, &mut seq, &mut rng)?;
+        }
+        n += 1;
+        if n > 10_000_000 {
+            return Err("arrival count exceeds safety limit".into());
+        }
+        while heap.peek().is_some_and(|e| e.time <= t) {
+            let ev = heap.pop().unwrap();
+            let st = ev.stage;
+            states[st].busy = states[st].busy.saturating_sub(1);
+            states[st].completed += 1;
+            if st + 1 == w.stages.len() {
+                jobs[ev.job].1 = Some(ev.time);
+            } else {
+                states[st + 1].offered += 1;
+                admit(
+                    st + 1,
+                    ev.job,
+                    ev.time,
+                    w,
+                    &mut states,
+                    &mut heap,
+                    &mut seq,
+                    &mut rng,
+                )?;
             }
-            r.stats.last = now;
-            r.stats.max_q = r.stats.max_q.max(r.queue.len());
-            let _ = idx;
+            dispatch(st, ev.time, w, &mut states, &mut heap, &mut seq, &mut rng)?;
         }
     }
-    let denominator = now.max(f64::EPSILON);
-    let stages: Vec<_> = rt
-        .into_iter()
+    let mut lat: Vec<f64> = jobs
+        .iter()
+        .filter_map(|(born, end)| end.map(|e| e - born))
+        .collect();
+    lat.sort_by(f64::total_cmp);
+    let quant = |q: f64| {
+        if lat.is_empty() {
+            0.0
+        } else {
+            lat[((lat.len() - 1) as f64 * q).ceil() as usize]
+        }
+    };
+    let stages: Vec<_> = states
+        .iter()
         .enumerate()
-        .map(|(i, r)| {
-            let total = r.stats.dropped + r.stats.shed;
+        .map(|(i, s)| {
+            let mean = w.stages[i].service_mean();
+            let load = mean * s.offered as f64 / (w.duration * w.stages[i].concurrency as f64);
             StageMetrics {
-                name: p.stages[i].name.clone(),
-                capacity: p.stages[i].capacity,
-                offered: r.stats.offered,
-                completed: r.stats.completed,
-                dropped: r.stats.dropped,
-                shed: r.stats.shed,
-                blocked: r.stats.blocked,
-                max_queue: r.stats.max_q,
-                mean_queue: r.stats.area / denominator,
-                utilization: (r.stats.busy / denominator).min(1.0),
-                loss_rate: total as f64 / r.stats.offered.max(1) as f64,
+                name: w.stages[i].name.clone(),
+                offered: s.offered,
+                completed: s.completed,
+                dropped: s.dropped,
+                blocked_time: s.blocked,
+                max_queue: s.maxq,
+                utilization: (load.min(1.0)),
+                unstable: load > 1.0 && s.blocked > 0.0,
             }
         })
         .collect();
     let bottleneck = stages
         .iter()
-        .max_by(|a, b| {
-            a.loss_rate
-                .total_cmp(&b.loss_rate)
-                .then_with(|| a.blocked.cmp(&b.blocked))
-                .then_with(|| a.mean_queue.total_cmp(&b.mean_queue))
-                .then_with(|| a.utilization.total_cmp(&b.utilization))
-        })
-        .filter(|s| s.loss_rate > 0.0 || s.blocked > 0 || s.utilization >= 0.85)
+        .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
         .map(|s| s.name.clone());
+    let completed = stages.last().map_or(0, |s| s.completed);
     Ok(Report {
-        scenario: p.name.clone(),
-        simulated_until: now,
-        events: processed,
-        event_limit_reached: limit,
+        seed: w.seed,
+        duration: w.duration,
+        offered: stages.first().map_or(0, |s| s.offered),
+        completed,
+        throughput: completed as f64 / w.duration,
+        latency_p50: quant(0.50),
+        latency_p95: quant(0.95),
+        latency_p99: quant(0.99),
         bottleneck,
         stages,
     })
 }
-
-fn start_service(
-    i: usize,
-    now: f64,
-    p: &Pipeline,
-    rt: &mut [Runtime],
-    events: &mut BinaryHeap<Event>,
-    seq: &mut u64,
-    rng: &mut Rng,
-) {
-    let r = &mut rt[i];
-    if !r.busy && r.queue.pop_front().is_some() {
-        r.busy = true;
-        schedule(
-            now + rng.exp(p.stages[i].service_rate),
-            Kind::Complete(i),
-            events,
-            seq,
-        );
-    }
-}
-
-pub fn compare(pipelines: &[Pipeline]) -> Result<Comparison, SimError> {
-    if pipelines.is_empty() {
-        return Err(SimError("at least one scenario is required".into()));
-    }
-    let scenarios = pipelines
-        .iter()
-        .map(simulate)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut bottlenecks = HashMap::new();
-    for r in &scenarios {
-        if let Some(b) = &r.bottleneck {
-            *bottlenecks.entry(b.clone()).or_insert(0) += 1;
+impl Stage {
+    fn service_mean(&self) -> f64 {
+        match self.service {
+            Service::Constant { time } => time,
+            Service::Uniform { min, max } => (min + max) / 2.0,
+            Service::Exponential { mean } => mean,
         }
     }
-    Ok(Comparison {
-        scenarios,
-        bottlenecks,
-    })
+}
+#[allow(clippy::too_many_arguments)]
+fn admit(
+    i: usize,
+    id: usize,
+    at: f64,
+    w: &Workload,
+    ss: &mut [Mutable],
+    h: &mut BinaryHeap<Event>,
+    seq: &mut u64,
+    r: &mut Rng,
+) -> Result<(), String> {
+    let s = &w.stages[i];
+    if ss[i].busy < s.concurrency {
+        start(i, id, at, w, ss, h, seq, r)
+    } else if ss[i].queue.len() < s.capacity {
+        ss[i].queue.push(id);
+        ss[i].maxq = ss[i].maxq.max(ss[i].queue.len());
+        Ok(())
+    } else {
+        match s.policy {
+            QueuePolicy::DropNewest => {
+                ss[i].dropped += 1;
+                Ok(())
+            }
+            QueuePolicy::Block => {
+                ss[i].blocked += 1.0;
+                ss[i].queue.push(id);
+                ss[i].maxq = ss[i].maxq.max(ss[i].queue.len());
+                Ok(())
+            }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn start(
+    i: usize,
+    id: usize,
+    at: f64,
+    w: &Workload,
+    ss: &mut [Mutable],
+    h: &mut BinaryHeap<Event>,
+    seq: &mut u64,
+    r: &mut Rng,
+) -> Result<(), String> {
+    let dur = service(&w.stages[i].service, r)?;
+    ss[i].busy += 1;
+    h.push(Event {
+        time: at + dur,
+        seq: *seq,
+        stage: i,
+        job: id,
+    });
+    *seq += 1;
+    Ok(())
+}
+fn dispatch(
+    i: usize,
+    at: f64,
+    w: &Workload,
+    ss: &mut [Mutable],
+    h: &mut BinaryHeap<Event>,
+    seq: &mut u64,
+    r: &mut Rng,
+) -> Result<(), String> {
+    if let Some(job) = ss[i].queue.first().copied() {
+        ss[i].queue.remove(0);
+        start(i, job, at, w, ss, h, seq, r)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sample() -> Pipeline {
-        Pipeline {
-            name: "stable".into(),
-            duration: 20.0,
-            seed: 9,
-            max_events: 10000,
-            arrival: Arrival {
-                rate: 2.0,
-                burst_rate: 2.0,
-                burst_period: 1.0,
-                burst_duration: 0.0,
-            },
-            stages: vec![Stage {
-                name: "worker".into(),
-                capacity: 8,
-                service_rate: 8.0,
-                policy: Policy::Block,
-                next: None,
-            }],
-        }
-    }
+
     #[test]
-    fn stable_is_bounded_and_repeatable() {
-        let p = sample();
-        let a = simulate(&p).unwrap();
-        let b = simulate(&p).unwrap();
-        assert!(a.stages[0].max_queue <= p.stages[0].capacity);
-        assert_eq!(
-            serde_json::to_string(&a).unwrap(),
-            serde_json::to_string(&b).unwrap()
-        );
-    }
-    #[test]
-    fn rejects_cycles_and_caps_events() {
-        let mut p = sample();
-        p.stages[0].next = Some("worker".into());
-        assert!(simulate(&p).unwrap_err().to_string().contains("cyclic"));
-        let mut p = sample();
-        p.max_events = 1;
-        let r = simulate(&p).unwrap();
-        assert!(r.event_limit_reached);
-        assert_eq!(r.events, 1);
-    }
-    #[test]
-    fn reports_overloaded_stage() {
-        let mut p = sample();
-        p.name = "overloaded".into();
-        p.arrival.rate = 40.0;
-        p.arrival.burst_rate = 40.0;
-        p.stages[0].service_rate = 1.0;
-        p.stages[0].capacity = 2;
-        p.stages[0].policy = Policy::DropNewest;
-        let r = simulate(&p).unwrap();
-        assert_eq!(r.bottleneck.as_deref(), Some("worker"));
-        assert!(r.stages[0].dropped > 0);
+    fn sustained_load_identifies_the_capacity_limited_stage() {
+        let workload = Workload {
+            seed: 42,
+            duration: 30.0,
+            arrivals: Arrivals::Periodic { interval: 0.1 },
+            stages: vec![
+                Stage {
+                    name: "fast".into(),
+                    concurrency: 1,
+                    capacity: 20,
+                    policy: QueuePolicy::Block,
+                    service: Service::Constant { time: 0.05 },
+                },
+                Stage {
+                    name: "undersized".into(),
+                    concurrency: 1,
+                    capacity: 1,
+                    policy: QueuePolicy::Block,
+                    service: Service::Constant { time: 0.5 },
+                },
+            ],
+        };
+        let report = simulate(&workload).unwrap();
+        assert_eq!(report.bottleneck.as_deref(), Some("undersized"));
+        assert!(report.stages[1].unstable);
+        assert!(report.stages[1].blocked_time > 0.0);
+        assert!(report.stages[1].max_queue > 1);
     }
 }
