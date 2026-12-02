@@ -1,0 +1,8 @@
+{
+  "trusted_identities": [
+    { "issuer": "https://issuer.example", "subject": "release-bot" },
+    { "issuer": "https://issuer.example", "subject": "security-bot" }
+  ],
+  "required_predicates": ["https://slsa.dev/provenance/v1"],
+  "minimum_signers": 2
+}

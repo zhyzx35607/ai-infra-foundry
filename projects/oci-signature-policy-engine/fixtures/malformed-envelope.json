@@ -1,0 +1,4 @@
+{
+  "artifact": { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  "signatures": [ { "id": "bad", "artifact_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "identity": { "issuer": "https://issuer.example", "subject": "release-bot" } } ]
+}

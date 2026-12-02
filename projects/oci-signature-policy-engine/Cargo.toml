@@ -1,0 +1,14 @@
+[package]
+name = "oci-signature-policy-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Offline policy evaluator for OCI signatures and attestations"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "oci-signature-policy"
+path = "src/bin/oci-signature-policy.rs"

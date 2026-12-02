@@ -1,0 +1,5 @@
+{
+  "artifact": { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  "signatures": [ { "id": "sig-release", "artifact_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "identity": { "issuer": "https://issuer.example", "subject": "release-bot" }, "cryptographically_verified": true } ],
+  "attestations": [ { "id": "provenance", "artifact_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "predicate_type": "https://slsa.dev/provenance/v1" } ]
+}
