@@ -1,0 +1,18 @@
+[package]
+name = "raft-log-consistency-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline bounded Raft log consistency auditor and conservative repair planner"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "raft_log_consistency_auditor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raft-log-consistency-auditor"
+path = "src/main.rs"

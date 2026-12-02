@@ -1,0 +1,1 @@
+{"version":1,"nodes":[{"id":"n1","commit_index":1,"snapshot":{"index":0,"term":0},"entries":[{"index":1,"term":1},{"index":2,"term":2},{"index":3,"term":2}]},{"id":"n2","commit_index":1,"snapshot":{"index":0,"term":0},"entries":[{"index":1,"term":1},{"index":2,"term":2},{"index":3,"term":3}]}]}
