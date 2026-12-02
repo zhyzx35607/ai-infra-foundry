@@ -78,13 +78,14 @@ impl std::error::Error for SimError {}
 
 #[derive(Debug)]
 struct Entry {
-    tenant: String,
+    scope: String,
     tokens: Vec<u32>,
     protected: bool,
 }
 #[derive(Debug)]
 struct Cache {
     entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
     index: HashMap<(String, [u8; 32]), Vec<usize>>,
     probationary: VecDeque<usize>,
     protected: VecDeque<usize>,
@@ -96,6 +97,7 @@ impl Cache {
     fn new(capacity: usize, policy: Policy) -> Self {
         Self {
             entries: Vec::new(),
+            free: Vec::new(),
             index: HashMap::new(),
             probationary: VecDeque::new(),
             protected: VecDeque::new(),
@@ -117,7 +119,7 @@ impl Cache {
                 self.entries
                     .get(id)
                     .and_then(Option::as_ref)
-                    .is_some_and(|entry| entry.tenant == tenant && entry.tokens == tokens)
+                    .is_some_and(|entry| entry.scope == tenant && entry.tokens == tokens)
             })
         });
         let Some(id) = id else {
@@ -152,14 +154,19 @@ impl Cache {
         if evicted {
             self.evict_one();
         }
-        let id = self.entries.len();
+        let id = self.free.pop().unwrap_or(self.entries.len());
         let key = (tenant.clone(), digest(&tenant, &tokens));
         self.index.entry(key).or_default().push(id);
-        self.entries.push(Some(Entry {
-            tenant,
+        let entry = Some(Entry {
+            scope: tenant,
             tokens,
             protected: false,
-        }));
+        });
+        if id == self.entries.len() {
+            self.entries.push(entry);
+        } else {
+            self.entries[id] = entry;
+        }
         self.probationary.push_back(id);
         evicted
     }
@@ -174,13 +181,14 @@ impl Cache {
         let entry = self.entries[victim]
             .take()
             .expect("queued cache entry is resident");
-        let key = (entry.tenant.clone(), digest(&entry.tenant, &entry.tokens));
+        let key = (entry.scope.clone(), digest(&entry.scope, &entry.tokens));
         if let Some(ids) = self.index.get_mut(&key) {
             ids.retain(|&id| id != victim);
             if ids.is_empty() {
                 self.index.remove(&key);
             }
         }
+        self.free.push(victim);
     }
     fn resident(&self) -> usize {
         self.entries.iter().filter(|entry| entry.is_some()).count()
