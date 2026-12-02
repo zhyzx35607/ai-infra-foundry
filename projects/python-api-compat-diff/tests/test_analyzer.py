@@ -58,7 +58,34 @@ def test_reexports_overloads_and_parameter_change_classification(tmp_path: Path)
     categories = {item["category"] for item in result["findings"]}
     assert "parameter_renamed" in categories
     assert "new_required_parameter" in categories
-    assert result["symbols"]["before"]["pkg.fetch"]["origin"] == "types.fetch"
+    assert result["symbols"]["before"]["pkg.fetch"]["origin"] == "pkg.types.fetch"
+    assert result["symbols"]["before"]["pkg.fetch"]["signature"] is not None
+    assert any(
+        item["symbol"] == "pkg.fetch" and item["category"] == "new_required_parameter"
+        for item in result["findings"]
+    )
+
+
+def test_all_augmentation_controls_exports_and_classifies_parameter_kind(tmp_path: Path) -> None:
+    before, after = tmp_path / "before", tmp_path / "after"
+    write(
+        before,
+        "pkg/__init__.py",
+        "__all__ = ['call']\n__all__ += ['extra']\ndef call(x, /): ...\ndef extra(): ...\n",
+    )
+    write(
+        after,
+        "pkg/__init__.py",
+        "__all__ = ['call', 'extra']\ndef call(x): ...\ndef extra(): ...\n",
+    )
+
+    result = analyze_roots(before, after)
+
+    assert "pkg.extra" in result["symbols"]["before"]
+    assert any(
+        finding["symbol"] == "pkg.call" and finding["category"] == "parameter_kind_changed"
+        for finding in result["findings"]
+    )
 
 
 def test_syntax_errors_are_reported_without_importing_sources(tmp_path: Path) -> None:

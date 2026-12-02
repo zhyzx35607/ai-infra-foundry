@@ -103,6 +103,7 @@ def _target_names(target: ast.expr) -> list[str]:
 class _ModuleExtractor(ast.NodeVisitor):
     def __init__(self, module: str, path: str):
         self.module, self.path = module, path
+        self.is_package = path.endswith("__init__.py")
         self.symbols: dict[str, Symbol] = {}
         self.imports: dict[str, tuple[str, int]] = {}
         self.all_names: list[str] | None = None
@@ -136,6 +137,15 @@ class _ModuleExtractor(ast.NodeVisitor):
                 )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            if isinstance(node.op, ast.Add) and isinstance(node.value, (ast.List, ast.Tuple)):
+                additions = [
+                    item.value
+                    for item in node.value.elts
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                ]
+                self.all_names = [*(self.all_names or []), *additions]
+            return
         for name in _target_names(node.target):
             if not name.startswith("_"):
                 self.symbols[name] = Symbol(
@@ -143,12 +153,14 @@ class _ModuleExtractor(ast.NodeVisitor):
                 )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        prefix = "." * node.level + (node.module or "")
         for alias in node.names:
             if alias.name == "*":
                 continue
             local = alias.asname or alias.name
-            self.imports[local] = (f"{prefix}.{alias.name}".strip("."), node.lineno)
+            self.imports[local] = (
+                _resolve_import(self.module, node.level, node.module, alias.name, self.is_package),
+                node.lineno,
+            )
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -194,6 +206,32 @@ class _ModuleExtractor(ast.NodeVisitor):
                         _signature(member),
                         [_expr(d) or "" for d in member.decorator_list],
                     )
+                elif isinstance(member, ast.AnnAssign):
+                    for attribute in _target_names(member.target):
+                        if not attribute.startswith("_"):
+                            name = f"{node.name}.{attribute}"
+                            self.symbols[name] = Symbol(
+                                name,
+                                "attribute",
+                                self.module,
+                                self.path,
+                                member.lineno,
+                                annotation=_expr(member.annotation),
+                                default=_expr(member.value),
+                            )
+                elif isinstance(member, ast.Assign):
+                    for target in member.targets:
+                        for attribute in _target_names(target):
+                            if not attribute.startswith("_"):
+                                name = f"{node.name}.{attribute}"
+                                self.symbols[name] = Symbol(
+                                    name,
+                                    "attribute",
+                                    self.module,
+                                    self.path,
+                                    member.lineno,
+                                    default=_expr(member.value),
+                                )
         # Class members are handled explicitly. Avoid treating method-local declarations as module API.
 
 
@@ -202,6 +240,21 @@ def _module_name(root: Path, path: Path) -> str:
     parts = list(relative.parts)
     if parts[-1] == "__init__":
         parts.pop()
+    return ".".join(parts)
+
+
+def _resolve_import(
+    module: str, level: int, imported_module: str | None, name: str, is_package: bool = False
+) -> str:
+    """Resolve an ImportFrom target using Python's package-relative import rules."""
+    if level:
+        package = module.split(".") if is_package else module.split(".")[:-1]
+        anchor = package[: len(package) - level + 1]
+        parts = [*anchor, *(imported_module.split(".") if imported_module else [])]
+    else:
+        parts = imported_module.split(".") if imported_module else []
+    if name:
+        parts.append(name)
     return ".".join(parts)
 
 
@@ -295,13 +348,9 @@ def extract(root: str | Path) -> Snapshot:
                 alias.name == "*" for alias in node.names
             ):
                 continue
-            base_parts = module.split(".")[:-1]
-            target_parts = (
-                base_parts[: max(0, len(base_parts) - node.level + 1)] if node.level else []
+            target_module = _resolve_import(
+                module, node.level, node.module, "", path.name == "__init__.py"
             )
-            if node.module:
-                target_parts.extend(node.module.split("."))
-            target_module = ".".join(target_parts)
             target = parsed.get(target_module)
             if target is None:
                 continue
@@ -326,6 +375,18 @@ def extract(root: str | Path) -> Snapshot:
                     export_evidence="explicit import",
                     origin=f"{target_module}.{name}".strip("."),
                 )
+    for symbol in symbols.values():
+        if symbol.kind != "re-export" or symbol.origin not in symbols:
+            continue
+        target = symbols[symbol.origin]
+        visited = {id(symbol)}
+        while target.kind == "re-export" and target.origin in symbols and id(target) not in visited:
+            visited.add(id(target))
+            target = symbols[target.origin]
+        symbol.signature = target.signature
+        symbol.decorators = list(target.decorators)
+        symbol.annotation = target.annotation
+        symbol.default = target.default
     return Snapshot(symbols, errors)
 
 
@@ -358,13 +419,17 @@ def _compare_signatures(old: dict[str, Any], new: dict[str, Any]) -> list[tuple[
     for old_sig, new_sig in pairs:
         before = {p["name"]: p for p in old_sig["parameters"]}
         after = {p["name"]: p for p in new_sig["parameters"]}
-        old_order = [p["name"] for p in old_sig["parameters"]]
+        old_params = old_sig["parameters"]
+        new_params = new_sig["parameters"]
+        renamed: dict[str, str] = {}
         for name, param in before.items():
             if name not in after:
-                same_kind = [p for p in new_sig["parameters"] if p["kind"] == param["kind"]]
+                position = next(
+                    i for i, candidate in enumerate(old_params) if candidate["name"] == name
+                )
                 replacement = (
-                    same_kind[old_order.index(name)]
-                    if len(same_kind) > old_order[: old_order.index(name)].count(name)
+                    new_params[position]
+                    if position < len(new_params) and new_params[position]["name"] not in before
                     else None
                 )
                 category = "parameter_renamed" if replacement else "parameter_removed"
@@ -374,15 +439,21 @@ def _compare_signatures(old: dict[str, Any], new: dict[str, Any]) -> list[tuple[
                     else f"parameter {name} removed"
                 )
                 changes.append((category, message))
-            elif param["kind"] != after[name]["kind"]:
-                changes.append(("parameter_kind_changed", f"parameter {name} changed kind"))
-            elif param["default"] is None and after[name]["default"] is not None:
-                changes.append(("parameter_made_optional", f"parameter {name} is now optional"))
-            elif param["default"] is not None and after[name]["default"] is None:
-                changes.append(("parameter_made_required", f"parameter {name} is now required"))
+                if replacement:
+                    renamed[name] = replacement["name"]
+                    after[replacement["name"]] = replacement
+            resulting_param = after.get(name) or after.get(renamed.get(name, ""))
+            if resulting_param:
+                if param["kind"] != resulting_param["kind"]:
+                    changes.append(("parameter_kind_changed", f"parameter {name} changed kind"))
+                elif param["default"] is None and resulting_param["default"] is not None:
+                    changes.append(("parameter_made_optional", f"parameter {name} is now optional"))
+                elif param["default"] is not None and resulting_param["default"] is None:
+                    changes.append(("parameter_made_required", f"parameter {name} is now required"))
         for name, param in after.items():
             if (
                 name not in before
+                and name not in renamed.values()
                 and param["default"] is None
                 and param["kind"] not in {"var_positional", "var_keyword"}
             ):
@@ -434,7 +505,7 @@ def _classify(old: Symbol, new: Symbol) -> list[dict[str, Any]]:
         )
     if (
         old.default != new.default
-        and old.kind in {"variable", "class"}
+        and old.kind in {"variable", "attribute", "class"}
         and (old.default is not None or new.default is not None)
     ):
         changes.append(
