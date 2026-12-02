@@ -1,0 +1,10 @@
+[package]
+name = "second"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(all(target_arch = "x86_64", unix))'.dependencies]
+linux-only = { path = "../linux-only" }
+
+[target.'cfg(windows)'.dependencies]
+windows-only = { path = "../windows-only" }

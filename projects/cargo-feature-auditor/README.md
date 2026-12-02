@@ -8,4 +8,4 @@ cargo run --manifest-path projects/cargo-feature-auditor/Cargo.toml --offline --
   --target x86_64-unknown-linux-gnu --features app
 ```
 
-Pass `--compare-features app,serde` to compare a base feature selection with an alternate selection. Workspace manifests select the first existing member manifest. The analyzer reads at most 512 manifests, each up to 2 MiB.
+Pass `--compare-features app,serde` to compare a base feature selection with an alternate selection. For workspace manifests, pass `--member path/to/member` to select a member; without it, the first existing member is used. Target-specific dependencies support literal target triples and common `cfg` predicates (`all`, `any`, `not`, architecture, OS, vendor, environment, and Unix/Windows family). The analyzer reads at most 512 manifests, each up to 2 MiB.

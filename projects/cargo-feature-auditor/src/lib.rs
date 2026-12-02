@@ -311,7 +311,7 @@ pub fn analyze(manifest: &Path, target: &str, requested: &[String]) -> Result<Re
             !d.optional
                 && d.target
                     .as_deref()
-                    .is_none_or(|condition| condition == target)
+                    .is_none_or(|condition| target_matches(condition, target))
         }) {
             active_edges.insert((name.clone(), dependency.alias.clone()));
         }
@@ -346,7 +346,7 @@ pub fn analyze(manifest: &Path, target: &str, requested: &[String]) -> Result<Re
                     && d.optional
                     && d.target
                         .as_deref()
-                        .is_none_or(|condition| condition == target)
+                        .is_none_or(|condition| target_matches(condition, target))
             })
             .cloned()
             .collect();
@@ -366,7 +366,7 @@ pub fn analyze(manifest: &Path, target: &str, requested: &[String]) -> Result<Re
                 if let Some(d) = pkg.dependencies.iter().find(|d| d.alias == alias) {
                     if d.target
                         .as_deref()
-                        .is_some_and(|condition| condition != target)
+                        .is_some_and(|condition| !target_matches(condition, target))
                     {
                         continue;
                     }
@@ -528,7 +528,7 @@ pub fn compare(before: &Report, after: &Report) -> BTreeMap<String, Vec<String>>
     changes
 }
 
-pub fn workspace_manifest(path: &Path) -> Result<PathBuf, String> {
+pub fn workspace_manifest(path: &Path, member: Option<&str>) -> Result<PathBuf, String> {
     let doc: toml::Value = fs::read_to_string(path)
         .map_err(|e| e.to_string())?
         .parse()
@@ -539,6 +539,13 @@ pub fn workspace_manifest(path: &Path) -> Result<PathBuf, String> {
         .and_then(toml::Value::as_array)
         .ok_or("workspace members missing")?;
     let parent = path.parent().unwrap_or(Path::new("."));
+    if let Some(member) = member {
+        let candidate = parent.join(member).join("Cargo.toml");
+        if members.iter().any(|m| m.as_str() == Some(member)) && candidate.exists() {
+            return Ok(candidate);
+        }
+        return Err(format!("workspace member {member:?} not found"));
+    }
     for m in members {
         if let Some(s) = m.as_str() {
             let candidate = parent.join(s).join("Cargo.toml");
@@ -548,6 +555,112 @@ pub fn workspace_manifest(path: &Path) -> Result<PathBuf, String> {
         }
     }
     Err("no workspace member manifest found".into())
+}
+
+fn target_matches(condition: &str, target: &str) -> bool {
+    if condition == target {
+        return true;
+    }
+    let Some(inner) = condition
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_expr(inner, target)
+}
+
+fn cfg_expr(expr: &str, target: &str) -> bool {
+    let expr = expr.trim();
+    for (op, negate) in [("all", true), ("any", false)] {
+        if let Some(body) = expr
+            .strip_prefix(op)
+            .and_then(|s| s.trim_start().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let parts = split_cfg_args(body);
+            return if negate {
+                parts.iter().all(|p| cfg_expr(p, target))
+            } else {
+                parts.iter().any(|p| cfg_expr(p, target))
+            };
+        }
+    }
+    if let Some(body) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+        return !cfg_expr(body, target);
+    }
+    let parts = target.split('-').collect::<Vec<_>>();
+    let (arch, vendor, os, env) = if parts.len() >= 4 {
+        (parts[0], parts[1], parts[2], parts[3..].join("-"))
+    } else if parts.len() == 3 {
+        (parts[0], parts[1], parts[2], String::new())
+    } else {
+        (target, "", "", String::new())
+    };
+    match expr {
+        "unix" => matches!(
+            os,
+            "linux"
+                | "android"
+                | "darwin"
+                | "freebsd"
+                | "openbsd"
+                | "netbsd"
+                | "dragonfly"
+                | "solaris"
+                | "illumos"
+        ),
+        "windows" => os == "windows",
+        _ => expr.split_once('=').is_some_and(|(key, value)| {
+            let value = value.trim().trim_matches('"');
+            match key.trim() {
+                "target_arch" => arch == value,
+                "target_vendor" => vendor == value,
+                "target_os" => os == value,
+                "target_env" => env == value,
+                "target_family" => {
+                    (value == "unix"
+                        && (os == "linux"
+                            || os == "android"
+                            || os == "darwin"
+                            || os.ends_with("bsd")))
+                        || (value == "windows" && os == "windows")
+                }
+                _ => false,
+            }
+        }),
+    }
+}
+
+fn split_cfg_args(body: &str) -> Vec<&str> {
+    let (mut args, mut start, mut depth, mut quoted, mut escaped) =
+        (Vec::new(), 0, 0, false, false);
+    for (i, ch) in body.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else {
+            match ch {
+                '"' => quoted = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(body[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if start < body.len() {
+        args.push(body[start..].trim());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -574,5 +687,28 @@ mod tests {
         assert!(codec.features.contains(&"serde".to_owned()));
         assert!(codec.features.contains(&"alloc".to_owned()));
         assert_eq!(codec.path, vec!["auditor-app", "codec"]);
+    }
+
+    #[test]
+    fn selects_requested_workspace_member_and_matches_cfg_dependencies() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/workspace");
+        let manifest = base.join("Cargo.toml");
+        let chosen = workspace_manifest(&manifest, Some("second")).unwrap();
+        assert!(chosen.ends_with("second/Cargo.toml"));
+        assert!(workspace_manifest(&manifest, Some("missing")).is_err());
+        let report = analyze(&chosen, "x86_64-unknown-linux-gnu", &[]).unwrap();
+        assert!(report.activations.iter().any(|a| a.package == "linux-only"));
+        assert!(!report
+            .activations
+            .iter()
+            .any(|a| a.package == "windows-only"));
+        assert!(target_matches(
+            "cfg(all(target_arch = \"x86_64\", unix))",
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(!target_matches(
+            "cfg(any(target_os = \"windows\", target_arch = \"aarch64\"))",
+            "x86_64-unknown-linux-gnu"
+        ));
     }
 }

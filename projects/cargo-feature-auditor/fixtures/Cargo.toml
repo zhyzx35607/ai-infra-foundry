@@ -7,6 +7,10 @@ edition = "2021"
 engine = { path = "engine", default-features = false, features = ["simd"] }
 codec = { path = "codec", optional = true }
 
+[workspace]
+members = [".", "workspace/first", "workspace/second"]
+resolver = "2"
+
 [features]
 default = ["codec"]
 app = ["engine/fast", "codec/serde"]

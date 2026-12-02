@@ -7,6 +7,7 @@ fn run() -> Result<(), String> {
     let mut target = "x86_64-unknown-linux-gnu".to_owned();
     let mut features = Vec::new();
     let mut compare_features = None;
+    let mut member = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--manifest-path" => {
@@ -15,6 +16,7 @@ fn run() -> Result<(), String> {
                 ))
             }
             "--target" => target = args.next().ok_or("--target requires a value")?,
+            "--member" => member = Some(args.next().ok_or("--member requires a value")?),
             "--features" => {
                 features = args
                     .next()
@@ -35,7 +37,7 @@ fn run() -> Result<(), String> {
                 )
             }
             "--help" | "-h" => {
-                println!("cargo-feature-auditor --manifest-path Cargo.toml [--target triple] [--features list] [--compare-features list]");
+                println!("cargo-feature-auditor --manifest-path Cargo.toml [--member path] [--target triple] [--features list] [--compare-features list]");
                 return Ok(());
             }
             value => return Err(format!("unknown argument {value}")),
@@ -45,7 +47,7 @@ fn run() -> Result<(), String> {
     if manifest.file_name().is_some_and(|n| n == "Cargo.toml") {
         let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
         if text.contains("[workspace]") && !text.contains("[package]") {
-            manifest = workspace_manifest(&manifest)?;
+            manifest = workspace_manifest(&manifest, member.as_deref())?;
         }
     }
     let report = analyze(&manifest, &target, &features)?;
