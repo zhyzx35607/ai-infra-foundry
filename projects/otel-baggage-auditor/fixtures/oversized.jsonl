@@ -1,0 +1,1 @@
+{"event_id":"oversized","service":"edge","baggage":[{"key":"payload","value":"this record is deliberately longer than the small limit used by the CLI fixture check"}]}

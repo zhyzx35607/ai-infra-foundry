@@ -1,0 +1,2 @@
+{"event_id":"root","service":"edge","baggage":[]}
+{"event_id":"api","service":"catalog","parent_event_id":"root","baggage":[{"key":"tenant","value":"customer-42"},{"key":"debug","value":"verbose"}]}

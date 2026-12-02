@@ -1,0 +1,8 @@
+{
+  "allowed_keys": ["tenant"],
+  "max_items": 1,
+  "max_total_bytes": 12,
+  "value_constraints": {
+    "tenant": {"max_bytes": 8, "non_empty": true}
+  }
+}
