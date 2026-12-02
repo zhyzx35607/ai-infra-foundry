@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-async-deadlock-analyzer"
+version = "0.1.0"
+description = "Bounded static wait-for analysis for asyncio Python source"
+requires-python = ">=3.10"
+
+[project.scripts]
+async-deadlock = "async_deadlock.cli:main"
+
+[tool.setuptools]
+packages = ["async_deadlock"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
