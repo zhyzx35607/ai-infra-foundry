@@ -1,0 +1,12 @@
+{
+  "capacity_bytes": 16,
+  "operations": [
+    {"id":"a"}, {"id":"b", "depends_on":["a"]},
+    {"id":"c", "depends_on":["b"]}, {"id":"d", "depends_on":["c"]}
+  ],
+  "tensors": [
+    {"id":"x", "bytes":10, "alignment":8, "produced_by":"a", "consumed_by":["b"]},
+    {"id":"y", "bytes":12, "alignment":4, "produced_by":"b", "consumed_by":["c"]},
+    {"id":"z", "bytes":7, "alignment":1, "produced_by":"c", "consumed_by":["d"]}
+  ]
+}
