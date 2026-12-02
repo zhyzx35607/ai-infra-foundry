@@ -31,11 +31,24 @@ pub fn read_jsonl<R: BufRead>(reader: R, max_line_bytes: usize) -> std::io::Resu
     let mut events = Vec::new();
     let mut diagnostics = Vec::new();
     let mut previous = None;
-    for (index, line) in reader.split(b'\n').enumerate() {
-        let line_no = index + 1;
-        let bytes = line?;
+    let mut reader = reader;
+    let mut line_no = 0;
+    loop {
+        let mut bytes = Vec::with_capacity(max_line_bytes.min(8192));
+        let mut byte = [0u8; 1];
+        let mut overlong = false;
+        loop {
+            match reader.read(&mut byte)? {
+                0 => break,
+                _ if byte[0] == b'\n' => break,
+                _ if bytes.len() < max_line_bytes => bytes.push(byte[0]),
+                _ => overlong = true,
+            }
+        }
+        if bytes.is_empty() && !overlong { break; }
+        line_no += 1;
         if bytes.is_empty() { continue; }
-        if bytes.len() > max_line_bytes {
+        if overlong {
             diagnostics.push(Diagnostic { line: line_no, message: "line exceeds byte limit".into() });
             continue;
         }
@@ -132,6 +145,10 @@ pub fn analyze(events: &[Event], mut diagnostics: Vec<Diagnostic>) -> Report {
                 largest_acked.entry(space.clone()).and_modify(|x| *x = (*x).max(n)).or_insert(n);
                 if let Some(packet) = packets.get_mut(&(space.clone(), n)) { packet.acknowledged_time = Some(event.time); }
                 if let Some(mut current) = active.take() {
+                    if current.losses.is_empty() {
+                        active = Some(current);
+                        continue;
+                    }
                     current.explanation.push(format!("{:.3}: acknowledgement advanced recovery", event.time));
                     episodes.push(finish_episode(current, episodes.len(), event.time));
                 }
@@ -143,7 +160,7 @@ pub fn analyze(events: &[Event], mut diagnostics: Vec<Diagnostic>) -> Report {
                 } else { diagnostics.push(Diagnostic { line: idx + 1, message: format!("loss references unknown packet {space}:{n}") }); }
                 let delay = packets.get(&(space.clone(), n)).map_or(0.0, |packet| (event.time - packet.sent_time).max(0.0));
                 let current = active.get_or_insert_with(|| Active { start: event.time, detection_delay: delay, ..Active::default() });
-                current.losses.push(n);
+                if !current.losses.contains(&n) { current.losses.push(n); }
                 current.explanation.push(format!("{:.3}: packet {space}:{n} declared lost", event.time));
                 current.peak_flight = current.peak_flight.max(packets.values().filter(|p| p.acknowledged_time.is_none() && p.lost_time.is_none()).map(|p| p.bytes).sum());
             }
