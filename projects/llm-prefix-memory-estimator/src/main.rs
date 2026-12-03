@@ -1,22 +1,118 @@
-use llm_prefix_memory_estimator::{estimate, parse_jsonl, Config};
+use llm_prefix_memory_estimator::{estimate, parse_jsonl_with_limits, Config, ParseLimits, Report};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 { return Err("usage: llm-prefix-memory-estimator <workload.jsonl> [bytes-per-token] [layers] [low-reuse-threshold]".into()); }
-    let config = Config {
-        bytes_per_token: args.get(2).map_or(Ok(1), |value| value.parse())?,
-        layers: args.get(3).map_or(Ok(1), |value| value.parse())?,
-        low_reuse_threshold: args.get(4).map_or(Ok(0.1), |value| value.parse())?,
+#[derive(Debug)]
+struct Options {
+    input: String,
+    config: Config,
+    limits: ParseLimits,
+}
+
+fn usage() -> &'static str {
+    "Usage: llm-prefix-memory-estimator [WORKLOAD.jsonl] [options]\n\
+     Read JSONL from WORKLOAD.jsonl or stdin when omitted / '-'; print a deterministic JSON report.\n\
+     Options:\n\
+       --bytes-per-token N       Default bytes for each token in one layer (default: 1)\n\
+       --layers N                Number of layers to account for (default: 1)\n\
+       --low-reuse-threshold F   Report segments at or below reuse fraction F (default: 0.1)\n\
+       --top-prefixes N          Maximum shared prefixes to report (default: 10)\n\
+       --max-low-reuse-segments N Maximum low-reuse segments (default: 50)\n\
+       --max-line-bytes N        Maximum JSONL line size (default: 1048576)\n\
+       --max-requests N          Maximum non-empty records (default: 100000)\n\
+       --max-tokens-per-request N Maximum tokens per record (default: 1000000)\n\
+       --max-total-tokens N      Maximum tokens across all records (default: 5000000)\n\
+       -h, --help                Show this help"
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
+    let mut args = args.into_iter();
+    let mut input = None;
+    let mut config = Config::default();
+    let mut limits = ParseLimits::default();
+    while let Some(argument) = args.next() {
+        if argument == "-h" || argument == "--help" {
+            return Ok(None);
+        }
+        if argument.starts_with("--") {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {argument}"))?;
+            match argument.as_str() {
+                "--bytes-per-token" => {
+                    config.bytes_per_token = parse_number(&argument, &value)?;
+                }
+                "--layers" => config.layers = parse_number(&argument, &value)?,
+                "--low-reuse-threshold" => {
+                    config.low_reuse_threshold = value
+                        .parse()
+                        .map_err(|error| format!("invalid value for {argument}: {error}"))?;
+                }
+                "--top-prefixes" => config.top_prefix_limit = parse_number(&argument, &value)?,
+                "--max-low-reuse-segments" => {
+                    config.low_reuse_segment_limit = parse_number(&argument, &value)?;
+                }
+                "--max-line-bytes" => limits.max_line_bytes = parse_number(&argument, &value)?,
+                "--max-requests" => limits.max_requests = parse_number(&argument, &value)?,
+                "--max-tokens-per-request" => {
+                    limits.max_tokens_per_request = parse_number(&argument, &value)?;
+                }
+                "--max-total-tokens" => limits.max_total_tokens = parse_number(&argument, &value)?,
+                _ => return Err(format!("unknown option: {argument}\n\n{}", usage())),
+            }
+        } else if input.replace(argument).is_some() {
+            return Err(format!(
+                "only one workload path may be provided\n\n{}",
+                usage()
+            ));
+        }
+    }
+    Ok(Some(Options {
+        input: input.unwrap_or_else(|| "-".into()),
+        config,
+        limits,
+    }))
+}
+
+fn parse_number<T: std::str::FromStr>(option: &str, value: &str) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|error| format!("invalid value for {option}: {error}"))
+}
+
+fn load_report<R: io::BufRead>(reader: R, options: &Options) -> Result<Report, String> {
+    let requests = parse_jsonl_with_limits(reader, options.limits)?;
+    estimate(&requests, &options.config)
+}
+
+fn run() -> Result<(), String> {
+    let options = match parse_args(env::args().skip(1))? {
+        Some(options) => options,
+        None => {
+            println!("{}", usage());
+            return Ok(());
+        }
     };
-    let requests = parse_jsonl(BufReader::new(File::open(&args[1])?), 1_048_576, 100_000, 1_000_000)?;
-    let report = estimate(&requests, &config).map_err(io::Error::other)?;
-    println!("requests={} weighted_tokens={} unique_trie_nodes={} shared_nodes={} unshared_bytes={} shared_bytes={} savings_bytes={}", report.requests, report.weighted_tokens, report.unique_trie_nodes, report.shared_nodes, report.unshared_bytes, report.shared_bytes, report.savings_bytes);
-    println!("top_shared_prefixes:");
-    for (prefix, count, savings) in report.top_prefixes { println!("  {:?} weight={} token_reuse={}", prefix, count, savings); }
-    println!("low_reuse_segments:");
-    for (segment, reuse) in report.low_reuse_segments { println!("  {:?} reuse={:.6}", segment, reuse); }
+    let report = if options.input == "-" {
+        load_report(io::stdin().lock(), &options)?
+    } else {
+        let file = File::open(&options.input)
+            .map_err(|error| format!("could not open workload {:?}: {error}", options.input))?;
+        load_report(BufReader::new(file), &options)?
+    };
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|error| format!("could not serialize report: {error}"))?;
+    println!("{json}");
     Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
 }
