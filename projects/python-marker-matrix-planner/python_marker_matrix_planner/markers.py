@@ -118,10 +118,17 @@ class _Parser:
         return ("cmp", variable.value, operator, raw)
 
 
-def _version(value: str) -> tuple[int, ...]:
-    if not re.fullmatch(r"\d+(?:\.\d+)*", value):
+def _version(value: str) -> tuple[tuple[int, str], ...]:
+    """Return a comparable release tuple without converting unbounded integers.
+
+    A component is represented by its normalized decimal length and digits. This
+    preserves integer ordering while avoiding Python's decimal-to-int digit cap
+    for values supplied by environment metadata.
+    """
+    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+)*", value):
         raise MarkerError(f"invalid numeric version {value!r}")
-    return tuple(int(part) for part in value.split("."))
+    normalized = (part.lstrip("0") or "0" for part in value.split("."))
+    return tuple((len(part), part) for part in normalized)
 
 
 def _compare(left: str, operator: str, right: str, variable: str) -> bool:
@@ -131,8 +138,9 @@ def _compare(left: str, operator: str, right: str, variable: str) -> bool:
     if variable in {"python_version", "python_full_version"}:
         lhs, rhs = _version(left), _version(right)
         width = max(len(lhs), len(rhs))
-        lhs += (0,) * (width - len(lhs))
-        rhs += (0,) * (width - len(rhs))
+        zero = (1, "0")
+        lhs += (zero,) * (width - len(lhs))
+        rhs += (zero,) * (width - len(rhs))
     else:
         lhs, rhs = left, right
     return {
@@ -143,6 +151,12 @@ def _compare(left: str, operator: str, right: str, variable: str) -> bool:
 
 def evaluate(source: str, environment: dict[str, str], extra: str = "") -> bool:
     """Parse then evaluate a marker without executing input or accessing the network."""
+    if not isinstance(source, str):
+        raise MarkerError("marker expression must be a string")
+    if not isinstance(environment, dict):
+        raise MarkerError("marker environment must be an object")
+    if not isinstance(extra, str):
+        raise MarkerError("extra marker value must be a string")
     tree = _Parser(_lex(source)).parse()
 
     def visit(node: tuple) -> bool:
@@ -154,6 +168,8 @@ def evaluate(source: str, environment: dict[str, str], extra: str = "") -> bool:
         actual = extra if variable == "extra" else environment.get(variable)
         if actual is None:
             raise MarkerError(f"environment is missing marker variable {variable!r}")
+        if not isinstance(actual, str):
+            raise MarkerError(f"environment variable {variable!r} must be a string")
         return _compare(actual, operator, value, variable)
 
     return visit(tree)

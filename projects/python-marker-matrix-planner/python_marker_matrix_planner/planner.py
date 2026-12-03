@@ -22,7 +22,15 @@ def _slug(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).lower()
 
 
+def _package_name(value: object, field: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", value):
+        raise PlannerError(f"{field} must be a valid non-empty package name")
+    return _slug(value)
+
+
 def _environments(matrix: dict) -> list[dict[str, str]]:
+    if not isinstance(matrix, dict):
+        raise PlannerError("matrix must be an object")
     missing = [axis for axis in AXES if not isinstance(matrix.get(axis), list) or not matrix[axis]]
     if missing:
         raise PlannerError("matrix axes must be non-empty arrays: " + ", ".join(missing))
@@ -34,6 +42,9 @@ def _environments(matrix: dict) -> list[dict[str, str]]:
         count *= len(matrix[axis])
     if count > MAX_MATRIX_SIZE:
         raise PlannerError(f"matrix expands to {count} environments; limit is {MAX_MATRIX_SIZE}")
+    for axis in AXES:
+        if len(set(matrix[axis])) != len(matrix[axis]):
+            raise PlannerError(f"matrix.{axis} values must be unique")
     result = []
     for python, implementation, system, machine in itertools.product(*(matrix[a] for a in AXES)):
         parts = python.split(".")
@@ -81,42 +92,51 @@ def plan(metadata: dict) -> dict:
     if not isinstance(coverage, list) or any(not isinstance(name, str) for name in coverage):
         raise PlannerError("required_packages must be an array of strings")
     requested_coverage = {_slug(name) for name in coverage}
+    for name in coverage:
+        _package_name(name, "required_packages entries")
     reports = []
     for environment in environments:
         active: dict[str, list[dict]] = defaultdict(list)
         inactive = []
         diagnostics = []
-        seen: set[tuple[str, str | None, tuple[str, ...]]] = set()
-
         def visit(record: dict, path: tuple[str, ...], inherited_extras: tuple[str, ...],
                   ancestry: tuple[str, ...], environment: dict[str, str], active: dict[str, list[dict]],
-                  inactive: list[dict], diagnostics: list[dict],
-                  seen: set[tuple[str, str | None, tuple[str, ...]]]) -> None:
+                  inactive: list[dict], diagnostics: list[dict]) -> None:
             if not isinstance(record, dict) or not isinstance(record.get("name"), str):
                 diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path),
                                     "message": "requirement must have a string name"})
                 return
             name = record["name"]
-            normalized = _slug(name)
+            try:
+                normalized = _package_name(name, "requirement.name")
+            except PlannerError as exc:
+                diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path),
+                                    "message": str(exc)})
+                return
             declared_extras = record.get("extras", [])
             if not isinstance(declared_extras, list) or any(not isinstance(x, str) for x in declared_extras):
                 diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path + (name,)),
                                     "message": "requirement.extras must be an array of strings"})
                 return
+            if any(not extra for extra in declared_extras):
+                diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path + (name,)),
+                                    "message": "requirement.extras values must be non-empty strings"})
+                return
             extras = tuple(sorted(set(inherited_extras) | set(declared_extras)))
+            version = record.get("version")
+            if version is not None and (not isinstance(version, str) or not version):
+                diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path + (name,)),
+                                    "message": "requirement.version must be a non-empty string"})
+                return
             marker = record.get("marker")
             if marker is not None and not isinstance(marker, str):
                 diagnostics.append({"code": "INVALID_REQUIREMENT", "path": list(path + (name,)),
                                     "message": "requirement.marker must be a string"})
                 return
-            identity = (normalized, marker, extras)
             if normalized in ancestry:
                 diagnostics.append({"code": "DEPENDENCY_CYCLE", "path": list(path + (name,)),
                                     "message": f"dependency cycle reaches {name}"})
                 return
-            if identity in seen:
-                return
-            seen.add(identity)
             active_here = True
             if marker is not None:
                 try:
@@ -126,18 +146,18 @@ def plan(metadata: dict) -> dict:
                     diagnostics.append({"code": "UNSUPPORTED_MARKER", "package": name,
                                         "marker": marker, "message": str(exc)})
             current_path = path + (name,)
-            item = {"name": name, "version": record.get("version"), "marker": marker,
+            item = {"name": name, "version": version, "marker": marker,
                     "path": list(current_path), "extras": list(extras)}
             if active_here:
                 active[normalized].append(item)
                 for child in record.get("dependencies", []):
                     visit(child, current_path, extras, ancestry + (normalized,), environment,
-                          active, inactive, diagnostics, seen)
+                          active, inactive, diagnostics)
             else:
                 inactive.append(item)
 
         for requirement in requirements:
-            visit(requirement, (), (), (), environment, active, inactive, diagnostics, seen)
+            visit(requirement, (), (), (), environment, active, inactive, diagnostics)
         conflicts = []
         for name, entries in sorted(active.items()):
             versions = sorted({str(entry["version"]) for entry in entries if entry["version"] is not None})
