@@ -1,0 +1,10 @@
+[package]
+name = "rust-allocation-trace-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded streaming allocation trace lifetime and churn analyzer"
+license = "MIT"
+
+[[bin]]
+name = "rust-allocation-trace-analyzer"
+path = "src/main.rs"
