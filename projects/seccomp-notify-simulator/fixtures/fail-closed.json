@@ -1,9 +1,35 @@
 {
-  "listener": { "open": false, "timeout_us": 25, "fail_closed": true },
-  "policy": { "rules": [], "default": { "kind": "allow" } },
+  "listener": {
+    "open": false,
+    "timeout_us": 50,
+    "delivery_latency_us": 5,
+    "evaluation_latency_us": 2,
+    "response_latency_us": 3,
+    "fail_closed": true
+  },
+  "policy": {
+    "rules": [],
+    "default": { "kind": "allow" }
+  },
   "requests": [
-    { "id": 1, "pid": 100, "syscall": "openat", "args": [257, 0, 0] },
-    { "id": 2, "pid": 101, "syscall": "connect", "args": [3, 0, 0] }
+    {
+      "id": 1,
+      "pid": 100,
+      "architecture": "x86_64",
+      "syscall_number": 257,
+      "instruction_pointer": 4194560,
+      "syscall": "openat",
+      "args": [257, 0, 0, 0, 0, 0]
+    },
+    {
+      "id": 2,
+      "pid": 101,
+      "architecture": "x86_64",
+      "syscall_number": 42,
+      "instruction_pointer": 4194560,
+      "syscall": "connect",
+      "args": [3, 0, 0, 0, 0, 0]
+    }
   ],
   "responses": {}
 }

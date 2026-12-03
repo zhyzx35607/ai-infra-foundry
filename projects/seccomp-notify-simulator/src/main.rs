@@ -15,16 +15,16 @@ struct Args {
 
 fn run() -> Result<(), String> {
     let path = Args::parse().scenario;
-    let bytes = if path == "-" {
-        let mut data = Vec::new();
-        io::stdin()
-            .take((MAX_INPUT_BYTES + 1) as u64)
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        data
+    let input: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin())
     } else {
-        fs::read(path).map_err(|e| e.to_string())?
+        Box::new(fs::File::open(path).map_err(|error| error.to_string())?)
     };
+    let mut bytes = Vec::new();
+    input
+        .take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
     let summary = simulate(&parse_bounded(&bytes)?)?;
     println!(
         "{}",
