@@ -147,3 +147,40 @@ async def caller(a, b, choose):
     assert ["b", "a"] in caller_paths
     cycle = next(cycle for cycle in report["cycles"] if cycle["locks"] == ["a", "b"])
     assert any("caller" in explanation for explanation in cycle["paths"])
+
+
+def test_assignment_aliases_follow_statement_order(tmp_path: Path):
+    (tmp_path / "aliases.py").write_text('''
+async def first(lock, other):
+    alias = lock
+    async with alias:
+        async with other: pass
+    alias = object()
+    async with alias:
+        async with other: pass
+''')
+    report = analyze_paths([tmp_path])
+    assert any(edge["before"] == "lock" and edge["after"] == "other" for edge in report["edges"])
+    assert any(issue["kind"] == "unsupported_syntax" for issue in report["unsupported"])
+
+
+def test_cli_reports_cycle_and_file_size_limit(tmp_path: Path, capsys):
+    from async_lock_analyzer.cli import main
+    cycle = tmp_path / "cycle.py"
+    cycle.write_text('''
+async def first(a, b):
+    async with a:
+        async with b: pass
+async def second(a, b):
+    async with b:
+        async with a: pass
+''')
+    result = main(["--format", "json", "--max-depth", "0", str(cycle)])
+    report = json.loads(capsys.readouterr().out)
+    assert result == 1
+    assert report["cycles"][0]["edges"][0]["source"]["line"] > 0
+    large = tmp_path / "large.py"
+    large.write_text("#" + "x" * 128)
+    assert main(["--format", "json", "--max-bytes", "80", str(large)]) == 0
+    limited = json.loads(capsys.readouterr().out)
+    assert any(issue["kind"] == "file_too_large" for issue in limited["unsupported"])

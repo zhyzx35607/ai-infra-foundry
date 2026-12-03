@@ -164,13 +164,7 @@ class _Flow:
     def __init__(self, analyzer: Analyzer, info: FunctionInfo, depth: int = 0) -> None:
         self.analyzer, self.info, self.depth = analyzer, info, depth
         self.aliases = dict(analyzer.aliases)
-        for node in ast.walk(info.node):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
-                        self.aliases[target.id] = self.aliases.get(node.value.id, node.value.id)
-                    elif isinstance(target, ast.Name) and isinstance(node.value, ast.Call) and _is_lock_constructor(node.value.func):
-                        self.aliases[target.id] = self.lock_identity(node.value)
+        self._unknown_aliases: set[str] = set()
 
     def block(self, statements: list[ast.stmt], paths: list[tuple[Held, ...]]) -> list[tuple[Held, ...]]:
         current = paths
@@ -192,6 +186,8 @@ class _Flow:
                 continue
             next_paths = []
             for held in current:
+                if isinstance(stmt, ast.Assign):
+                    self._assign_aliases(stmt)
                 if isinstance(stmt, ast.AsyncWith):
                     acquired = held
                     for item in stmt.items:
@@ -200,6 +196,8 @@ class _Flow:
                             self.dynamic(item.context_expr)
                             acquired = ()
                         else:
+                            if _name(item.context_expr) in self._unknown_aliases:
+                                self.dynamic(item.context_expr, "lock expression has an unresolved assignment alias")
                             site = self.site(item.context_expr)
                             self.add_edges(acquired, Held(lock, site), "async_with")
                             acquired += (Held(lock, site),)
@@ -252,6 +250,9 @@ class _Flow:
         if info is None:
             self.dynamic(call, f"unresolved call {target or '<dynamic>'} may acquire a lock")
             return [held]
+        if info.name == self.info.name:
+            self.dynamic(call, f"recursive helper call {target} is summarized conservatively")
+            return [held]
         if self.depth >= self.analyzer.max_depth:
             self.analyzer.unsupported.append({"kind": "call_depth_limit", "path": self.info.path,
                 "line": getattr(call, "lineno", 0), "function": self.info.node.name,
@@ -274,6 +275,19 @@ class _Flow:
                     "locks": [item.lock for item in held + mapped], "sites": [item.site.as_dict() for item in held + mapped]})
                 expanded.append(held + mapped)
         return expanded or [held]
+
+    def _assign_aliases(self, stmt: ast.Assign) -> None:
+        value = stmt.value
+        for target in stmt.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if isinstance(value, ast.Name):
+                self.aliases[target.id] = self.aliases.get(value.id, value.id)
+            elif isinstance(value, ast.Call) and _is_lock_constructor(value.func):
+                self.aliases[target.id] = self.lock_identity(value)
+            else:
+                self.aliases.pop(target.id, None)
+                self._unknown_aliases.add(target.id)
 
     def add_edges(self, held: tuple[Held, ...], new: Held, via: str) -> None:
         for previous in held:
