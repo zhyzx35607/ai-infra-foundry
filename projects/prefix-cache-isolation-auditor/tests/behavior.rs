@@ -1,4 +1,7 @@
-use prefix_cache_isolation_auditor::{analyze, parse_input, render_report, Rule, Severity};
+use prefix_cache_isolation_auditor::{
+    analyze, parse_input, render_report, Rule, Severity, MAX_JSON_BYTES,
+};
+use std::process::Command;
 
 fn analyze_fixture(bytes: &[u8]) -> prefix_cache_isolation_auditor::AuditReport {
     let input = parse_input(bytes).expect("fixture should parse");
@@ -151,4 +154,44 @@ fn numeric_condition_equality_uses_json_numeric_value() {
     }"#;
     let input = parse_input(policy).expect("policy should parse");
     assert!(analyze(&input).findings.is_empty());
+}
+
+#[test]
+fn parser_rejects_duplicate_keys_missing_dimensions_and_oversized_inputs() {
+    let duplicate_key = br#"{"schema_version":"1.0","schema_version":"1.0"}"#;
+    assert!(parse_input(duplicate_key)
+        .unwrap_err()
+        .contains("duplicate object key"));
+
+    let incomplete = br#"{
+        "schema_version":"1.0",
+        "dimensions":[{"id":"tenant"},{"id":"model"}],
+        "boundaries":[{"id":"tenant-boundary","dimension":"tenant","severity":"high","values":["a","b"]}],
+        "namespaces":[{"id":"cache","identity":[]}],
+        "requests":[{"id":"request","values":{"tenant":"a"}}]
+    }"#;
+    let error = parse_input(incomplete).unwrap_err();
+    assert!(error.contains("$.requests[0].values.model"), "{error}");
+
+    let oversized = vec![b' '; MAX_JSON_BYTES + 1];
+    assert!(parse_input(&oversized)
+        .unwrap_err()
+        .contains("exceeds 1048576 byte limit"));
+}
+
+#[test]
+fn cli_keeps_findings_in_json_when_the_severity_threshold_fails() {
+    let input = format!(
+        "{}/fixtures/missing-tenant-dimension.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_prefix-cache-auditor"))
+        .args(["--input", &input, "--fail-on", "critical"])
+        .output()
+        .expect("CLI should run");
+
+    assert_eq!(output.status.code(), Some(2));
+    let report = String::from_utf8(output.stdout).expect("report should be UTF-8");
+    assert!(report.contains("\"rule\":\"missing_identity_dimension\""));
+    assert!(report.contains("\"failed\":true"));
 }

@@ -87,3 +87,15 @@ jobs:
           workspaces: projects/repro-build-auditor
       - run: cargo test --locked --manifest-path projects/repro-build-auditor/Cargo.toml
       - run: cargo clippy --locked --manifest-path projects/repro-build-auditor/Cargo.toml --all-targets -- -D warnings
+  prefix-cache-isolation-auditor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/prefix-cache-isolation-auditor
+      - run: cargo test --locked --manifest-path projects/prefix-cache-isolation-auditor/Cargo.toml
+      - run: cargo clippy --locked --manifest-path projects/prefix-cache-isolation-auditor/Cargo.toml --all-targets -- -D warnings
