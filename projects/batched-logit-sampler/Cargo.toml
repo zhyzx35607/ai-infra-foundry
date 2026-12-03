@@ -1,0 +1,14 @@
+[package]
+name = "batched-logit-sampler"
+version = "0.1.0"
+edition = "2021"
+description = "Numerically stable CPU token sampling kernel"
+license = "MIT"
+
+[lib]
+name = "batched_logit_sampler"
+path = "src/lib.rs"
+
+[[bin]]
+name = "batched-logit-sampler"
+path = "src/main.rs"
