@@ -1,0 +1,11 @@
+{
+  "name": "sample",
+  "version": "1.0",
+  "expected": ["sample-1.0/module.py", "sample-1.0/PKG-INFO", "sample-1.0/pyproject.toml"],
+  "generated": [],
+  "build_system": {
+    "requires": ["setuptools>=68"],
+    "backend": "setuptools.build_meta",
+    "backend_path": []
+  }
+}
