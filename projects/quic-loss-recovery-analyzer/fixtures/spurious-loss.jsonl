@@ -1,0 +1,5 @@
+{"time_ms":0,"connection_id":"spurious","event":{"type":"packet_sent","space":"application_data","packet_number":4,"ack_eliciting":true,"bytes":1200}}
+{"time_ms":2,"connection_id":"spurious","event":{"type":"packet_sent","space":"application_data","packet_number":5,"ack_eliciting":true,"bytes":1200}}
+{"time_ms":20,"connection_id":"spurious","event":{"type":"packet_lost","space":"application_data","packet_number":4}}
+{"time_ms":21,"connection_id":"spurious","event":{"type":"packet_sent","space":"application_data","packet_number":6,"ack_eliciting":true,"bytes":1200,"retransmission_of":4}}
+{"time_ms":28,"connection_id":"spurious","event":{"type":"ack_received","space":"application_data","ranges":[{"start":4,"end":4}]}}
