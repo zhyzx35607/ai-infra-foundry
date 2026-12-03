@@ -1,0 +1,17 @@
+[package]
+name = "wasm-memory-growth-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Static WebAssembly linear-memory bounds and event trace analyzer"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "wasm-memory-growth-analyzer"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
