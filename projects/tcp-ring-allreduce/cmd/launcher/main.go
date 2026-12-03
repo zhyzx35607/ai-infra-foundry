@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"tcp-ring-allreduce/internal/ring"
 )
 
 type rankResult struct {
@@ -65,7 +67,7 @@ func run() error {
 	lengthFlag := flags.Int("length", -1, "vector length on every rank")
 	seedFlag := flags.Uint64("seed", 0, "deterministic input seed")
 	timeoutFlag := flags.Duration("timeout", 5*time.Second, "per-rank collective deadline")
-	chunkFlag := flags.Int("chunk-elements", 512, "maximum float64 values per network frame")
+	chunkFlag := flags.Int("chunk-elements", ring.DefaultChunkElements, "maximum FP32 values per network frame")
 	failFlag := flags.Bool("inject-rank-failure", false, "terminate one rank during setup")
 	corruptFlag := flags.Bool("inject-corrupt-frame", false, "corrupt one frame checksum")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -160,7 +162,6 @@ func run() error {
 			completed[result.child.rank] = result
 			if result.err != nil && firstFailure == nil {
 				firstFailure = result.err
-				terminate(children)
 			}
 		case <-ctx.Done():
 			if firstFailure == nil {

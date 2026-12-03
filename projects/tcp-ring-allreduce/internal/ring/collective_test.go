@@ -77,3 +77,61 @@ func TestTCPRingCollectiveWithEmptyAndFragmentedPartitions(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerFailurePropagatesAbortAroundTCPRing(t *testing.T) {
+	const ranks = 4
+	listeners := make([]net.Listener, ranks)
+	peers := make([]string, ranks)
+	for rank := range listeners {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listeners[rank] = listener
+		peers[rank] = listener.Addr().String()
+	}
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+
+	type outcome struct {
+		rank int
+		err  error
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	results := make(chan outcome, ranks)
+	started := time.Now()
+	for rank, listener := range listeners {
+		go func(rank int, listener net.Listener) {
+			_, err := Run(ctx, Config{
+				Rank:          uint32(rank),
+				Ranks:         ranks,
+				Epoch:         12,
+				CollectiveID:  42,
+				Peers:         peers,
+				Length:        17,
+				Seed:          1706,
+				Listener:      listener,
+				InjectFailure: rank == 2,
+			})
+			results <- outcome{rank: rank, err: err}
+		}(rank, listener)
+	}
+
+	for range ranks {
+		select {
+		case result := <-results:
+			if result.err == nil {
+				t.Errorf("rank %d reported success after its peer disconnected", result.rank)
+			}
+		case <-ctx.Done():
+			t.Fatalf("peer failure did not terminate all ranks within the deadline: %v", ctx.Err())
+		}
+	}
+	if elapsed := time.Since(started); elapsed >= 3*time.Second {
+		t.Fatalf("abort took the full deadline: %v", elapsed)
+	}
+}

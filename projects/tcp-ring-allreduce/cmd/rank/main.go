@@ -33,7 +33,7 @@ func run() error {
 	lengthFlag := flags.Int("length", -1, "local vector length")
 	seedFlag := flags.Uint64("seed", 0, "deterministic input seed")
 	timeoutFlag := flags.Duration("timeout", 5*time.Second, "collective deadline")
-	chunkFlag := flags.Int("chunk-elements", ring.DefaultChunkElements, "maximum float64 values per frame")
+	chunkFlag := flags.Int("chunk-elements", ring.DefaultChunkElements, "maximum FP32 values per frame")
 	failFlag := flags.Bool("inject-failure", false, "exit after binding without completing the collective")
 	corruptFlag := flags.Bool("inject-corrupt-frame", false, "send one frame with an invalid checksum")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -70,13 +70,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", *listenFlag, err)
 	}
-	if *failFlag {
-		// Keep the listener available briefly so all other processes can enter
-		// connection setup; exiting then exercises real peer teardown.
-		time.Sleep(250 * time.Millisecond)
-		_ = listener.Close()
-		return errors.New("injected rank failure")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeoutFlag)
 	defer cancel()
 	result, err := ring.Run(ctx, ring.Config{
@@ -88,6 +81,7 @@ func run() error {
 		Seed:          *seedFlag,
 		ChunkElements: *chunkFlag,
 		Listener:      listener,
+		InjectFailure: *failFlag,
 		CorruptFirst:  *corruptFlag,
 	})
 	if err != nil {

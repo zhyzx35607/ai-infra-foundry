@@ -1,30 +1,32 @@
 # TCP Ring All-Reduce
 
-This module runs a CPU sum all-reduce across separate local rank processes. The launcher starts one process per rank, establishes a directed TCP ring, and coordinates a ring reduce-scatter followed by ring all-gather. A run succeeds only after each rank has reconstructed the full element-wise sum and matched the sequential reference.
+This independent Go module implements a CPU FP32 sum all-reduce across rank processes connected over loopback TCP. The public `ring.AllReduce` API accepts a caller-provided tensor and returns a separate result slice with transport statistics. Each collective performs ring reduce-scatter followed by ring all-gather. The runtime supports uneven contiguous partitions and tensors shorter than the rank count. Empty partitions still exchange sequenced frames so every rank follows the same protocol rounds.
 
-Protocol version 1 uses a 50-byte big-endian header followed by little-endian float64 values. The header carries a 16-byte run identifier, source and destination ranks, phase, step, chunk index, payload length, and CRC32-IEEE payload checksum. Receivers reject unsupported versions, invalid phases, malformed or oversized lengths, and checksum mismatches, then validate the peer and exact expected phase/step/chunk before reducing or storing data.
+## Wire protocol
 
-Vectors are split into balanced contiguous partitions, where the first `length % ranks` partitions have one extra element. Large partitions are sent as fixed-size fragments. When the vector is shorter than the rank count, empty partitions still participate in every protocol step as zero-element frames, so rank sequencing remains uniform. Each rank retains its input/output vector and uses at most one outgoing and one incoming fragment plus fixed codec scratch for transport; the reported `max_buffer_bytes` and `buffer_limit_bytes` describe those bounded communication buffers, excluding the vector itself and kernel socket buffers.
+Every frame carries the membership epoch, collective ID, ring round, phase, chunk index, source and destination ranks, and bounded payload length. A readiness phase confirms the full ring is connected before data movement. Reduce-scatter, all-gather, and abort propagation use distinct phase values. Receivers validate membership and collective identity, the expected peer and phase, the round and chunk sequence, and the exact payload size before accepting a frame. Malformed frames and protocol mismatches fail the collective.
 
-The launcher starts each rank once and does not retry a failed collective or report partial success. TCP connection attempts may repeat only during bounded startup while successor listeners are coming up; the context deadline covers that phase. A deadline or any rank/protocol failure tears down the connections and exits nonzero. Results are emitted as one JSON object on success, including per-rank parity, elapsed time, transferred wire bytes, and the transport buffer bound. Diagnostic text goes to stderr.
+Chunks bound communication memory independently of tensor size. Each exchange has at most one outgoing and one incoming chunk, and network reads and writes use the collective deadline. When a peer disconnects or a transport/protocol error occurs, the detecting rank sends an abort frame around the ring. Ranks return an error rather than treating partial output as a completed collective.
 
-Run a local collective with:
+## Reduction order
 
-```sh
-go run ./cmd/launcher --ranks 3 --length 17 --seed 188
-```
+For shard `j`, reduce-scatter starts with rank `j`'s local FP32 values and adds each following rank's contribution in clockwise order, wrapping at the end of the ring. The per-element order is therefore `j, j+1, ..., ranks-1, 0, ..., j-1`. Each addition rounds to FP32. All-gather distributes the completed shards without further arithmetic. The scalar reference uses this same order, since floating-point addition is not associative.
 
-Inject a rank crash or a corrupt frame to exercise failure termination and checksum validation:
+## Verification
 
-```sh
-go run ./cmd/launcher --ranks 3 --length 17 --seed 188 --inject-rank-failure
-go run ./cmd/launcher --ranks 2 --length 17 --seed 188 --inject-corrupt-frame
-```
-
-The behavioral verifier runs real rank processes across the required rank/vector matrix, checks every reported rank against the reference, validates the reported buffer bound and byte/time counters, and confirms both injected faults exit nonzero within bounded time:
+From this directory, run the required multi-process verification:
 
 ```sh
-python3 scripts/verify.py --ranks 2,3,5 --lengths 1,17,100003 --seed 188 --inject-rank-failure
+go run ./cmd/ringreduce verify --seed 1706 --ranks 4 --cases 100 --inject-peer-failure --timeout 15s
 ```
 
-`go test -race ./...` and `go vet ./...` provide the module-level checks. No external Go dependencies are required.
+The verifier starts separate rank processes, compares each completed tensor against the ordered scalar reference, and reports throughput and wire bytes. With `--inject-peer-failure`, it also terminates a rank after its first reduce-scatter round and reports how long the remaining ranks take to abort.
+
+Run the module checks with:
+
+```sh
+go test -race ./...
+go vet ./...
+```
+
+The module uses only the Go standard library.
