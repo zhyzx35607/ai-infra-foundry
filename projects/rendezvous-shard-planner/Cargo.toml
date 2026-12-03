@@ -1,0 +1,16 @@
+[package]
+name = "rendezvous-shard-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic weighted rendezvous shard placement and rebalance planning"
+license = "MIT"
+
+[lib]
+name = "rendezvous_shard_planner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rendezvous-shard-planner"
+path = "src/main.rs"
+
+[dependencies]
