@@ -1,129 +1,76 @@
-use attention_kernel_planner::{enumerate, DType, Hardware, Workload};
-use std::fs;
+use attention_kernel_planner::{Candidate, PlannerInput, TileConfig};
+use serde::Serialize;
+use std::{
+    env,
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    process,
+};
 
-fn parse_dtype(value: &str) -> Result<DType, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "f16" | "fp16" => Ok(DType::F16),
-        "bf16" => Ok(DType::Bf16),
-        "f32" | "fp32" => Ok(DType::F32),
-        _ => Err(format!(
-            "unsupported dtype {value:?}, use f16, bf16, or f32"
-        )),
-    }
-}
-
-fn usage() -> &'static str {
-    "usage: attention-kernel-planner sweep --batch N --sequence N --heads N --head-dim N [--dtype f16|bf16|f32] [--causal] [--hardware FILE] [--json]"
+#[derive(Serialize)]
+struct SweepReport<'a> {
+    schema_version: u32,
+    workload_id: &'a str,
+    selected: Option<TileConfig>,
+    candidate_table: &'a [Candidate],
+    assumptions: &'a [String],
 }
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("sweep") {
-        return Err(usage().into());
+    let mut args = env::args().skip(1);
+    let command = args.next().ok_or_else(usage)?;
+    if command == "--help" || command == "-h" {
+        println!("{}", usage());
+        return Ok(());
     }
-    let mut batch = None;
-    let mut sequence = None;
-    let mut heads = None;
-    let mut head_dim = None;
-    let mut dtype = DType::F16;
-    let mut causal = false;
-    let mut hardware_file = None;
-    let mut json = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--batch" => {
-                batch = Some(
-                    args.next()
-                        .ok_or("missing --batch value")?
-                        .parse::<u32>()
-                        .map_err(|_| "invalid --batch value")?,
-                )
-            }
-            "--sequence" => {
-                sequence = Some(
-                    args.next()
-                        .ok_or("missing --sequence value")?
-                        .parse::<u32>()
-                        .map_err(|_| "invalid --sequence value")?,
-                )
-            }
-            "--heads" => {
-                heads = Some(
-                    args.next()
-                        .ok_or("missing --heads value")?
-                        .parse::<u32>()
-                        .map_err(|_| "invalid --heads value")?,
-                )
-            }
-            "--head-dim" => {
-                head_dim = Some(
-                    args.next()
-                        .ok_or("missing --head-dim value")?
-                        .parse::<u32>()
-                        .map_err(|_| "invalid --head-dim value")?,
-                )
-            }
-            "--dtype" => dtype = parse_dtype(&args.next().ok_or("missing --dtype value")?)?,
-            "--causal" => causal = true,
-            "--hardware" => hardware_file = Some(args.next().ok_or("missing --hardware path")?),
-            "--json" => json = true,
-            "--help" | "-h" => {
-                println!("{}", usage());
-                return Ok(());
-            }
-            _ => return Err(format!("unknown argument {arg:?}\n{}", usage())),
-        }
+    if command != "sweep" {
+        return Err(usage());
     }
-    let workload = Workload {
-        batch: batch.ok_or("--batch is required")?,
-        sequence: sequence.ok_or("--sequence is required")?,
-        heads: heads.ok_or("--heads is required")?,
-        head_dim: head_dim.ok_or("--head-dim is required")?,
-        dtype,
-        causal,
-    };
-    let hardware = if let Some(path) = hardware_file {
-        let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        serde_json::from_slice::<Hardware>(&bytes).map_err(|error| error.to_string())?
+    let path = args.next().unwrap_or_else(|| "-".into());
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let reader: Box<dyn BufRead> = if path == "-" {
+        Box::new(io::BufReader::new(io::stdin().lock()))
     } else {
-        Hardware::default()
+        Box::new(BufReader::new(
+            File::open(&path).map_err(|error| format!("{path}: {error}"))?,
+        ))
     };
-    let plan = enumerate(&workload, &hardware).map_err(|error| error.to_string())?;
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?
-        );
-    } else {
-        println!("query,key,warps,feasible,shared_bytes,register_proxy,resident_blocks,occupancy,padding_waste,estimated_bytes,grid_blocks,score,rejection");
-        for candidate in &plan.candidates {
-            println!(
-                "{},{},{},{},{},{},{},{:.6},{:.6},{},{},{},\"{}\"",
-                candidate.tile.query,
-                candidate.tile.key,
-                candidate.tile.warps,
-                candidate.feasible,
-                candidate.shared_memory_bytes,
-                candidate.registers_per_thread,
-                candidate.resident_blocks_per_sm,
-                candidate.occupancy,
-                candidate.padding_waste,
-                candidate.estimated_bytes,
-                candidate.grid_blocks,
-                candidate
-                    .score
-                    .map_or_else(String::new, |score| format!("{score:.8}")),
-                candidate.rejection.join("; ")
-            );
+    sweep(reader, io::stdout().lock())
+}
+
+fn sweep<R: BufRead, W: Write>(reader: R, mut writer: W) -> Result<(), String> {
+    for (line_index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
         }
-        eprintln!("selected={:?}", plan.selected);
+        let input: PlannerInput = serde_json::from_str(&line)
+            .map_err(|error| format!("line {}: {error}", line_index + 1))?;
+        let plan = input
+            .plan()
+            .map_err(|error| format!("line {} ({}): {error}", line_index + 1, input.workload.id))?;
+        let report = SweepReport {
+            schema_version: 1,
+            workload_id: &plan.workload_id,
+            selected: plan.selected,
+            candidate_table: &plan.candidates,
+            assumptions: &plan.assumptions,
+        };
+        serde_json::to_writer(&mut writer, &report).map_err(|error| error.to_string())?;
+        writeln!(writer).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
+fn usage() -> String {
+    "Usage: attention-kernel-planner sweep [WORKLOADS.jsonl|-]\nEach JSONL line contains schema_version, workload, and hardware; output is one JSON candidate table per workload.".into()
+}
+
 fn main() {
     if let Err(error) = run() {
-        eprintln!("error: {error}");
-        std::process::exit(2);
+        eprintln!("attention-kernel-planner: {error}");
+        process::exit(2);
     }
 }
