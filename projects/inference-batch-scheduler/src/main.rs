@@ -12,6 +12,9 @@ struct Args {
     /// Generated workload and hardware JSON configuration for three-policy comparison.
     #[arg(long, conflicts_with = "input")]
     config: Option<String>,
+    /// Generate and print a seeded JSON request trace from a comparison config.
+    #[arg(long, conflicts_with_all = ["input", "config"])]
+    generate: Option<String>,
     /// Comma-separated policies: fifo,shortest_work,deadline_aware
     #[arg(long, default_value = "fifo,shortest_work,deadline_aware")]
     policies: String,
@@ -19,6 +22,15 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(path) = args.generate {
+        let config: batching::ComparisonConfig = serde_json::from_str(&fs::read_to_string(path)?)?;
+        let requests = batching::generate_workload(&config.workload).map_err(io::Error::other)?;
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+            "seed": config.workload.seed,
+            "requests": requests
+        }))?);
+        return Ok(());
+    }
     if let Some(path) = args.config {
         let config: batching::ComparisonConfig = serde_json::from_str(&fs::read_to_string(path)?)?;
         let reports = batching::compare(&config).map_err(io::Error::other)?;

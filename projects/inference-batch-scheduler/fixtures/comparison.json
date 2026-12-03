@@ -1,0 +1,22 @@
+{
+  "workload": {
+    "requests": 120,
+    "arrival_rate_per_sec": 80.0,
+    "seed": 42,
+    "max_prompt_tokens": 256,
+    "max_decode_tokens": 64,
+    "deadline_ms": 180.0,
+    "priority_levels": 4
+  },
+  "hardware": {
+    "max_sequences": 16,
+    "max_batch_tokens": 8192,
+    "max_prompt_tokens": 4096,
+    "max_decode_tokens": 2048,
+    "prefill_tokens_per_ms": 500.0,
+    "decode_tokens_per_ms": 80.0,
+    "batch_overhead_ms": 1.0
+  },
+  "max_queue_size": 256,
+  "batch_window_ms": 3.0
+}

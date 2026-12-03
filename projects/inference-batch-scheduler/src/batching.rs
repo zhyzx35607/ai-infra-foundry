@@ -42,13 +42,20 @@ impl HardwareCapacity {
         Ok(())
     }
 
-    fn accepts(&self, request: &Request) -> bool {
-        request.prompt_tokens > 0
-            && request.decode_tokens > 0
-            && request.prompt_tokens <= self.max_prompt_tokens
-            && request.decode_tokens <= self.max_decode_tokens
-            && u64::from(request.prompt_tokens) + u64::from(request.decode_tokens)
-                <= self.max_batch_tokens
+    fn rejection_reason(&self, request: &Request) -> Option<&'static str> {
+        if request.prompt_tokens == 0
+            || request.decode_tokens == 0
+            || request.prompt_tokens > self.max_prompt_tokens
+            || request.decode_tokens > self.max_decode_tokens
+        {
+            Some("request_exceeds_hardware_limit")
+        } else if u64::from(request.prompt_tokens) + u64::from(request.decode_tokens)
+            > self.max_batch_tokens
+        {
+            Some("kv_capacity_exceeded")
+        } else {
+            None
+        }
     }
 
     fn fits(&self, batch: &[usize], requests: &[Request], candidate: usize) -> bool {
@@ -99,6 +106,7 @@ impl WorkloadSpec {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
+    Fifo,
     FixedWindow,
     EarliestDeadline,
     PriorityAware,
@@ -133,6 +141,7 @@ pub struct RequestMetrics {
     pub start_ms: Option<f64>,
     pub completion_ms: Option<f64>,
     pub queue_ms: Option<f64>,
+    pub time_to_first_token_ms: Option<f64>,
     pub deadline_missed: bool,
     pub rejection: Option<String>,
 }
@@ -142,6 +151,9 @@ pub struct Metrics {
     pub offered: usize,
     pub admitted: usize,
     pub rejected: usize,
+    pub kv_capacity_rejections: usize,
+    pub kv_peak_tokens: u64,
+    pub kv_capacity_tokens: u64,
     pub completed: usize,
     pub deadline_misses: usize,
     pub mean_queue_ms: f64,
@@ -151,6 +163,8 @@ pub struct Metrics {
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
     pub p99_latency_ms: f64,
+    pub p50_time_to_first_token_ms: f64,
+    pub p95_time_to_first_token_ms: f64,
     pub makespan_ms: f64,
     pub throughput_per_sec: f64,
     pub sequence_utilization: f64,
@@ -176,6 +190,7 @@ pub struct ComparisonConfig {
 pub struct ComparisonReport {
     pub seed: u64,
     pub request_count: usize,
+    pub workload: Vec<Request>,
     pub reports: Vec<Report>,
 }
 
@@ -183,6 +198,7 @@ pub fn compare(config: &ComparisonConfig) -> Result<ComparisonReport, String> {
     config.workload.validate()?;
     let requests = generate_workload(&config.workload)?;
     let reports = [
+        Policy::Fifo,
         Policy::FixedWindow,
         Policy::EarliestDeadline,
         Policy::PriorityAware,
@@ -204,6 +220,7 @@ pub fn compare(config: &ComparisonConfig) -> Result<ComparisonReport, String> {
     Ok(ComparisonReport {
         seed: config.workload.seed,
         request_count: requests.len(),
+        workload: requests,
         reports,
     })
 }
@@ -211,6 +228,13 @@ pub fn compare(config: &ComparisonConfig) -> Result<ComparisonReport, String> {
 struct Batch {
     finish_ms: f64,
     members: Vec<usize>,
+}
+
+struct Utilization {
+    sequence_busy_ms: f64,
+    token_busy_ms: f64,
+    sequence_capacity_ms: f64,
+    token_capacity_ms: f64,
 }
 
 pub fn generate_workload(spec: &WorkloadSpec) -> Result<Vec<Request>, String> {
@@ -262,13 +286,14 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
     let mut token_busy_ms = 0.0;
     let mut total_token_capacity_ms = 0.0;
     let mut total_sequence_capacity_ms = 0.0;
+    let mut kv_peak_tokens = 0_u64;
 
     while next < order.len() || !pending.is_empty() || !batches.is_empty() {
         while next < order.len() && requests[order[next]].arrival_ms <= now {
             let index = order[next];
             let request = &requests[index];
-            if !config.hardware.accepts(request) {
-                results[index] = Some(rejected(request, "request_exceeds_hardware_limit"));
+            if let Some(reason) = config.hardware.rejection_reason(request) {
+                results[index] = Some(rejected(request, reason));
             } else if pending.len() + batches.iter().map(|b| b.members.len()).sum::<usize>()
                 >= config.max_queue_size
             {
@@ -281,6 +306,7 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
                     start_ms: None,
                     completion_ms: None,
                     queue_ms: None,
+                    time_to_first_token_ms: None,
                     deadline_missed: false,
                     rejection: None,
                 });
@@ -320,7 +346,7 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
             }
             let mut candidates = pending.clone();
             match config.policy {
-                Policy::FixedWindow => candidates.sort_by(|&a, &b| {
+                Policy::Fifo | Policy::FixedWindow => candidates.sort_by(|&a, &b| {
                     requests[a]
                         .arrival_ms
                         .total_cmp(&requests[b].arrival_ms)
@@ -353,6 +379,7 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
             if members.is_empty() {
                 return Err("validated request could not fit in an empty batch".into());
             }
+            kv_peak_tokens = kv_peak_tokens.max(tokens);
             pending.retain(|index| !members.contains(index));
             let start = now.max(
                 members
@@ -377,6 +404,11 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
                     .expect("admitted requests have metrics");
                 result.start_ms = Some(start);
                 result.queue_ms = Some(start - requests[index].arrival_ms);
+                result.time_to_first_token_ms = Some(
+                    start + f64::from(requests[index].prompt_tokens)
+                        / config.hardware.prefill_tokens_per_ms
+                        - requests[index].arrival_ms,
+                );
             }
             sequence_busy_ms += duration * members.len() as f64;
             token_busy_ms += duration * tokens as f64;
@@ -429,10 +461,14 @@ pub fn simulate(config: &SchedulerConfig, requests: &[Request]) -> Result<Metric
     let metrics = assemble_metrics(
         requests,
         results,
-        sequence_busy_ms,
-        token_busy_ms,
-        total_sequence_capacity_ms,
-        total_token_capacity_ms,
+        Utilization {
+            sequence_busy_ms,
+            token_busy_ms,
+            sequence_capacity_ms: total_sequence_capacity_ms,
+            token_capacity_ms: total_token_capacity_ms,
+        },
+        kv_peak_tokens,
+        config.hardware.max_batch_tokens,
     );
     Ok(metrics)
 }
@@ -445,6 +481,7 @@ fn rejected(request: &Request, reason: &str) -> RequestMetrics {
         start_ms: None,
         completion_ms: None,
         queue_ms: None,
+        time_to_first_token_ms: None,
         deadline_missed: false,
         rejection: Some(reason.into()),
     }
@@ -461,10 +498,9 @@ fn percentile(values: &mut [f64], percentile: f64) -> f64 {
 fn assemble_metrics(
     requests: &[Request],
     results: Vec<Option<RequestMetrics>>,
-    sequence_busy: f64,
-    token_busy: f64,
-    sequence_capacity: f64,
-    token_capacity: f64,
+    utilization: Utilization,
+    kv_peak_tokens: u64,
+    kv_capacity_tokens: u64,
 ) -> Metrics {
     let mut rows: Vec<RequestMetrics> = results
         .into_iter()
@@ -476,6 +512,10 @@ fn assemble_metrics(
     let mut latencies: Vec<f64> = rows
         .iter()
         .filter_map(|row| row.completion_ms.map(|finish| finish - row.arrival_ms))
+        .collect();
+    let mut ttfts: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| row.time_to_first_token_ms)
         .collect();
     let queue_sum: f64 = queue.iter().sum();
     let offered = requests.len();
@@ -495,10 +535,19 @@ fn assemble_metrics(
     let p50_latency_ms = percentile(&mut latencies.clone(), 0.50);
     let p95_latency_ms = percentile(&mut latencies.clone(), 0.95);
     let p99_latency_ms = percentile(&mut latencies, 0.99);
+    let p50_time_to_first_token_ms = percentile(&mut ttfts.clone(), 0.50);
+    let p95_time_to_first_token_ms = percentile(&mut ttfts, 0.95);
+    let kv_capacity_rejections = rows
+        .iter()
+        .filter(|row| row.rejection.as_deref() == Some("kv_capacity_exceeded"))
+        .count();
     Metrics {
         offered,
         admitted,
         rejected: offered - admitted,
+        kv_capacity_rejections,
+        kv_peak_tokens,
+        kv_capacity_tokens,
         completed,
         deadline_misses,
         mean_queue_ms: if queue.is_empty() {
@@ -512,19 +561,21 @@ fn assemble_metrics(
         p50_latency_ms,
         p95_latency_ms,
         p99_latency_ms,
+        p50_time_to_first_token_ms,
+        p95_time_to_first_token_ms,
         makespan_ms,
         throughput_per_sec: if makespan_ms > 0.0 {
             completed as f64 * 1000.0 / makespan_ms
         } else {
             0.0
         },
-        sequence_utilization: if sequence_capacity > 0.0 {
-            (sequence_busy / sequence_capacity).min(1.0)
+        sequence_utilization: if utilization.sequence_capacity_ms > 0.0 {
+            (utilization.sequence_busy_ms / utilization.sequence_capacity_ms).min(1.0)
         } else {
             0.0
         },
-        token_utilization: if token_capacity > 0.0 {
-            (token_busy / token_capacity).min(1.0)
+        token_utilization: if utilization.token_capacity_ms > 0.0 {
+            (utilization.token_busy_ms / utilization.token_capacity_ms).min(1.0)
         } else {
             0.0
         },
@@ -599,6 +650,9 @@ mod tests {
         ];
         let result = simulate(&cfg, &requests).unwrap();
         assert_eq!(result.rejected, 1);
+        assert_eq!(result.kv_capacity_rejections, 1);
+        assert!(result.kv_peak_tokens <= result.kv_capacity_tokens);
+        assert_eq!(result.kv_capacity_tokens, 10);
         assert_eq!(result.completed, 2);
     }
 
@@ -651,7 +705,7 @@ mod tests {
         let second = compare(&config).unwrap();
         assert_eq!(first.seed, 91);
         assert_eq!(first.request_count, 12);
-        assert_eq!(first.reports.len(), 3);
+        assert_eq!(first.reports.len(), 4);
         assert_eq!(
             serde_json::to_vec(&first).unwrap(),
             serde_json::to_vec(&second).unwrap()

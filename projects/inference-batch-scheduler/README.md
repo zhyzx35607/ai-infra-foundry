@@ -10,7 +10,7 @@ Replay deterministically with `cargo run --quiet --manifest-path projects/infere
 
 ## Generated workload comparison
 
-The crate also provides a generated-workload engine with fixed-window, earliest-deadline, and priority-aware batching. It models per-request prompt/decode limits, total batch tokens, sequence capacity, queue bounds, and deadline-based completion metrics. A seeded exponential-arrival workload is generated once and replayed unchanged under all three policies.
+The crate also provides a generated-workload engine with FIFO, fixed-window, earliest-deadline, and priority-aware batching. It models per-request prompt/decode limits, total batch tokens as a conservative KV reservation, sequence capacity, queue bounds, TTFT, queue delay, deadline misses, and completion-tail latency. A seeded exponential-arrival workload is generated once and replayed unchanged under all four policies.
 
 Run the comparison mode with a config containing `workload`, `hardware`, `max_queue_size`, and `batch_window_ms`:
 
@@ -19,6 +19,8 @@ cargo run --manifest-path projects/inference-batch-scheduler/Cargo.toml -- --con
 ```
 
 The comparison output is a deterministic JSON array with request-level queue/completion outcomes, deadline misses, latency percentiles, throughput, and sequence/token utilization. The existing `--input` JSONL replay interface remains available for explicit request traces and cancellation scenarios.
+
+Export the seeded request trace as JSON with `--generate` and the same config. Comparison reports also embed the generated trace so policy metrics can be audited against identical offered work.
 
 Example generated-comparison config:
 
