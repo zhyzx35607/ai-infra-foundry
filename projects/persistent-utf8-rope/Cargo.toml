@@ -1,0 +1,16 @@
+[package]
+name = "persistent-utf8-rope"
+version = "0.1.0"
+edition = "2021"
+description = "Persistent UTF-8 rope for editor and language-server workloads"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "persistent_utf8_rope"
+path = "src/lib.rs"
+
+[[bin]]
+name = "persistent-utf8-rope"
+path = "src/main.rs"
+
+[dependencies]
