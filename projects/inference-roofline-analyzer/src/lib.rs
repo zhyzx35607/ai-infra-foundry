@@ -14,26 +14,29 @@ pub enum DType {
 }
 
 impl DType {
-    pub const fn bytes(self) -> u64 {
+    /// Number of bits stored for each element before packing.
+    pub const fn bits_per_element(self) -> u8 {
         match self {
-            Self::F32 => 4,
-            Self::F16 | Self::Bf16 => 2,
-            Self::Int8 => 1,
-            Self::Int4 => 1,
+            Self::F32 => 32,
+            Self::F16 | Self::Bf16 => 16,
+            Self::Int8 => 8,
+            Self::Int4 => 4,
         }
     }
 
     fn packed_bytes(self, elements: u128) -> Result<u128, AnalyzeError> {
-        match self {
-            Self::Int4 => Ok(elements.div_ceil(2)),
-            _ => elements
-                .checked_mul(u128::from(self.bytes()))
-                .ok_or_else(|| invalid("estimated byte count overflows")),
+        if self.bits_per_element() == 4 {
+            Ok(elements.div_ceil(2))
+        } else {
+            elements
+                .checked_mul(u128::from(self.bits_per_element() / 8))
+                .ok_or_else(|| invalid("estimated byte count overflows"))
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Workload {
     pub schema_version: u32,
     pub name: String,
@@ -42,6 +45,7 @@ pub struct Workload {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hardware {
     pub name: String,
     pub peak_compute_flops_per_second: f64,
@@ -50,6 +54,7 @@ pub struct Hardware {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layer {
     pub name: String,
     #[serde(default)]
@@ -61,6 +66,7 @@ pub struct Layer {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attention {
     pub batch_size: u64,
     pub query_tokens: u64,
@@ -74,6 +80,7 @@ pub struct Attention {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mlp {
     pub batch_size: u64,
     pub tokens: u64,
@@ -83,6 +90,7 @@ pub struct Mlp {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Normalization {
     pub batch_size: u64,
     pub tokens: u64,
@@ -236,7 +244,6 @@ fn check_attention(a: &Attention) -> Result<(), AnalyzeError> {
     for (value, field) in [
         (a.batch_size, "attention.batch_size"),
         (a.query_tokens, "attention.query_tokens"),
-        (a.context_tokens, "attention.context_tokens"),
         (a.hidden_size, "attention.hidden_size"),
         (a.query_heads, "attention.query_heads"),
         (a.kv_heads, "attention.kv_heads"),
@@ -275,13 +282,8 @@ fn estimate_attention(
     let output_projection = mul(mul(batch_tokens, hidden)?, mul(hidden, 2)?)?;
     let score_and_value = mul(
         mul(
-            product(&[
-                a.batch_size,
-                a.query_heads,
-                a.query_tokens,
-                a.context_tokens,
-            ])?,
-            u128::from(a.head_dim),
+            product(&[a.batch_size, a.query_heads, a.head_dim])?,
+            causal_attention_positions(a)?,
         )?,
         4,
     )?;
@@ -298,13 +300,10 @@ fn estimate_attention(
         })?;
     let kv_elements = product(&[a.batch_size, a.query_tokens, a.kv_heads, a.head_dim])?;
     let kv_write = mul(a.kv_dtype.packed_bytes(kv_elements)?, 2)?;
-    let kv_read_elements = product(&[
-        a.batch_size,
-        a.query_tokens,
-        a.context_tokens,
-        a.kv_heads,
-        a.head_dim,
-    ])?;
+    let kv_read_elements = mul(
+        product(&[a.batch_size, a.kv_heads, a.head_dim])?,
+        causal_attention_positions(a)?,
+    )?;
     let kv_read = mul(a.kv_dtype.packed_bytes(kv_read_elements)?, 2)?;
     let operation = operation(
         "attention",
@@ -315,9 +314,21 @@ fn estimate_attention(
         kv_write,
         hardware,
     )?;
-    let capacity_elements = product(&[a.batch_size, a.context_tokens, a.kv_heads, a.head_dim])?;
+    let capacity_tokens = add(u128::from(a.context_tokens), u128::from(a.query_tokens))?;
+    let capacity_elements = mul(
+        product(&[a.batch_size, a.kv_heads, a.head_dim])?,
+        capacity_tokens,
+    )?;
     let capacity = mul(a.kv_dtype.packed_bytes(capacity_elements)?, 2)?;
     Ok((operation, weight_bytes, capacity))
+}
+
+/// Sum of attended key positions for a causal query chunk over a cached prefix.
+fn causal_attention_positions(a: &Attention) -> Result<u128, AnalyzeError> {
+    let queries = u128::from(a.query_tokens);
+    let prefix_positions = mul(queries, u128::from(a.context_tokens))?;
+    let triangular_positions = mul(queries, queries + 1)? / 2;
+    add(prefix_positions, triangular_positions)
 }
 
 fn estimate_mlp(m: &Mlp, hardware: &Hardware) -> Result<(OperationReport, u128), AnalyzeError> {
@@ -368,7 +379,13 @@ pub fn analyze(workload: &Workload) -> Result<Report, AnalyzeError> {
             workload.schema_version
         )));
     }
+    if workload.name.is_empty() {
+        return Err(invalid("workload.name must not be empty"));
+    }
     let hardware = &workload.hardware;
+    if hardware.name.is_empty() {
+        return Err(invalid("hardware.name must not be empty"));
+    }
     if !hardware.peak_compute_flops_per_second.is_finite()
         || hardware.peak_compute_flops_per_second <= 0.0
     {
@@ -399,6 +416,9 @@ pub fn analyze(workload: &Workload) -> Result<Report, AnalyzeError> {
     let mut total_bytes = 0_u128;
     let mut estimated_time_seconds = 0.0_f64;
     for layer in &workload.layers {
+        if layer.name.is_empty() {
+            return Err(invalid("layer.name must not be empty"));
+        }
         let mut operations = Vec::new();
         if let Some(attention) = &layer.attention {
             let (report, weights, capacity) = estimate_attention(attention, hardware)?;
@@ -542,11 +562,43 @@ mod tests {
         };
         let report = analyze(&workload).unwrap();
         let op = &report.layers[0].operations[0];
-        assert_eq!(op.flops, 128);
-        assert_eq!(op.kv_cache_read_bytes, 16);
+        assert_eq!(op.flops, 144);
+        assert_eq!(op.kv_cache_read_bytes, 24);
         assert_eq!(op.kv_cache_write_bytes, 8);
-        assert_eq!(report.kv_cache_capacity_bytes, 16);
+        assert_eq!(report.kv_cache_capacity_bytes, 24);
         assert_eq!(report.model_weight_bytes, 96);
+    }
+
+    #[test]
+    fn causal_prefill_allows_an_empty_cached_prefix() {
+        let workload = Workload {
+            schema_version: 1,
+            name: "prefill".into(),
+            hardware: hardware(),
+            layers: vec![Layer {
+                name: "layer0".into(),
+                attention: Some(Attention {
+                    batch_size: 1,
+                    query_tokens: 2,
+                    context_tokens: 0,
+                    hidden_size: 1,
+                    query_heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1,
+                    dtype: DType::F16,
+                    kv_dtype: DType::F16,
+                }),
+                mlp: None,
+                normalization: None,
+            }],
+        };
+
+        let report = analyze(&workload).unwrap();
+        let attention = &report.layers[0].operations[0];
+        assert_eq!(attention.flops, 28);
+        assert_eq!(attention.kv_cache_read_bytes, 12);
+        assert_eq!(attention.kv_cache_write_bytes, 8);
+        assert_eq!(report.kv_cache_capacity_bytes, 8);
     }
 
     #[test]

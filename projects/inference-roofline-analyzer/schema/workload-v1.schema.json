@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-infra-foundry:inference-roofline-analyzer:workload:v1",
+  "title": "Transformer inference roofline workload, version 1",
+  "description": "Input schema for the hardware-independent transformer inference roofline analyzer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "name", "hardware", "layers"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "hardware": { "$ref": "#/$defs/hardware" },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/layer" }
+    }
+  },
+  "$defs": {
+    "positiveInteger": { "type": "integer", "minimum": 1 },
+    "nonNegativeInteger": { "type": "integer", "minimum": 0 },
+    "dtype": { "type": "string", "enum": ["f32", "f16", "bf16", "int8", "int4"] },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "peak_compute_flops_per_second", "memory_bandwidth_bytes_per_second", "memory_capacity_bytes"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "peak_compute_flops_per_second": { "type": "number", "exclusiveMinimum": 0 },
+        "memory_bandwidth_bytes_per_second": { "type": "number", "exclusiveMinimum": 0 },
+        "memory_capacity_bytes": { "$ref": "#/$defs/positiveInteger" }
+      }
+    },
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "attention": { "$ref": "#/$defs/attention" },
+        "mlp": { "$ref": "#/$defs/mlp" },
+        "normalization": { "$ref": "#/$defs/normalization" }
+      },
+      "anyOf": [
+        { "required": ["attention"] },
+        { "required": ["mlp"] },
+        { "required": ["normalization"] }
+      ]
+    },
+    "attention": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "context_tokens is the cached prefix length before this query chunk and may be zero for an uncached prefill. query_tokens are the current positions appended to the cache; the resulting resident KV length is context_tokens + query_tokens. Attention uses causal query-to-key positions over that prefix and query chunk. The analyzer also requires hidden_size = query_heads * head_dim and query_heads to be divisible by kv_heads.",
+      "required": ["batch_size", "query_tokens", "context_tokens", "hidden_size", "query_heads", "kv_heads", "head_dim", "dtype", "kv_dtype"],
+      "properties": {
+        "batch_size": { "$ref": "#/$defs/positiveInteger" },
+        "query_tokens": { "$ref": "#/$defs/positiveInteger" },
+        "context_tokens": { "$ref": "#/$defs/nonNegativeInteger" },
+        "hidden_size": { "$ref": "#/$defs/positiveInteger" },
+        "query_heads": { "$ref": "#/$defs/positiveInteger" },
+        "kv_heads": { "$ref": "#/$defs/positiveInteger" },
+        "head_dim": { "$ref": "#/$defs/positiveInteger" },
+        "dtype": { "$ref": "#/$defs/dtype" },
+        "kv_dtype": { "$ref": "#/$defs/dtype" }
+      }
+    },
+    "mlp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batch_size", "tokens", "hidden_size", "intermediate_size", "dtype"],
+      "properties": {
+        "batch_size": { "$ref": "#/$defs/positiveInteger" },
+        "tokens": { "$ref": "#/$defs/positiveInteger" },
+        "hidden_size": { "$ref": "#/$defs/positiveInteger" },
+        "intermediate_size": { "$ref": "#/$defs/positiveInteger" },
+        "dtype": { "$ref": "#/$defs/dtype" }
+      }
+    },
+    "normalization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batch_size", "tokens", "hidden_size", "dtype"],
+      "properties": {
+        "batch_size": { "$ref": "#/$defs/positiveInteger" },
+        "tokens": { "$ref": "#/$defs/positiveInteger" },
+        "hidden_size": { "$ref": "#/$defs/positiveInteger" },
+        "dtype": { "$ref": "#/$defs/dtype" }
+      }
+    }
+  }
+}

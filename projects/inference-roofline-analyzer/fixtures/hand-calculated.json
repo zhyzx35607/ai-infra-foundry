@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "hand-calculated-small-transformer-layer",
+  "hardware": {
+    "name": "fixture-device",
+    "peak_compute_flops_per_second": 1000,
+    "memory_bandwidth_bytes_per_second": 100,
+    "memory_capacity_bytes": 10000
+  },
+  "layers": [
+    {
+      "name": "layer-0",
+      "attention": {
+        "batch_size": 1,
+        "query_tokens": 1,
+        "context_tokens": 2,
+        "hidden_size": 4,
+        "query_heads": 2,
+        "kv_heads": 1,
+        "head_dim": 2,
+        "dtype": "f16",
+        "kv_dtype": "f16"
+      },
+      "mlp": {
+        "batch_size": 1,
+        "tokens": 1,
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "dtype": "f16"
+      },
+      "normalization": {
+        "batch_size": 1,
+        "tokens": 1,
+        "hidden_size": 4,
+        "dtype": "f16"
+      }
+    }
+  ]
+}
