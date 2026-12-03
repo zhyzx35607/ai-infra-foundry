@@ -1,27 +1,33 @@
 # QUIC congestion-control simulator
 
-This standalone Rust crate models packet serialization over a shared bottleneck, propagation delay, deterministic RTT jitter and seeded packet loss. Flows use Reno or a CUBIC-style window-growth rule, paced transmission, delayed ACKs, congestion response, and timeout retransmission. The event queue is capped at two million events.
+This self-contained Rust crate runs deterministic packet-level experiments over a shared bottleneck. It models paced Reno and CUBIC-style flows, packet serialization, propagation delay, seeded RTT jitter and loss, delayed acknowledgments, queue drops, and timeout-based retransmission. The event queue is bounded at two million events. A workload seed controls the simulator's deterministic pseudo-random loss and jitter sequence.
 
 ## Commands
+
+Run these commands from the repository root.
 
 ```sh
 cargo test --manifest-path projects/quic-congestion-sim/Cargo.toml
 cargo clippy --manifest-path projects/quic-congestion-sim/Cargo.toml --all-targets -- -D warnings
-cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- generate 321 > /tmp/quic.jsonl
+cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- generate --seed 321 > /tmp/quic.jsonl
 cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- run /tmp/quic.jsonl
-cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- benchmark > /tmp/benchmark-a.jsonl
-cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- benchmark > /tmp/benchmark-b.jsonl
+cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- benchmark --seed 321 > /tmp/benchmark-a.jsonl
+cargo run --quiet --manifest-path projects/quic-congestion-sim/Cargo.toml -- benchmark --seed 321 > /tmp/benchmark-b.jsonl
 cmp /tmp/benchmark-a.jsonl /tmp/benchmark-b.jsonl
 ```
 
-The benchmark emits four JSON records for low latency, high latency, lossy, and four-flow bottleneck-sharing workloads. Every record has `schema_version: 1`, per-flow throughput and goodput, mean RTT, retransmissions, and Jain fairness. The seed defaults to 321 and can be selected with `benchmark <label> <seed>`.
+`generate` defaults to seed 321 and emits a JSONL scenario containing one Reno flow and one CUBIC flow. Pass `--seed N` to select another seed. `run` reads a scenario file and emits one JSON report.
 
-## JSONL format
+`benchmark` emits five JSON records, one per line. The workloads cover high and low bandwidth at low latency, high latency, random loss, and four-flow bottleneck sharing. Each record identifies its workload, includes the parameters used, and reports both policies. Pass `--seed N` to reproduce a chosen workload sequence and `--duration-ms N` to change the run length. Identical inputs produce byte-identical output. Reports use `schema_version: 1` and include aggregate and per-flow throughput and goodput, mean RTT, retransmission and loss counts, congestion window, and Jain's fairness index.
 
-The first non-flow line is one scenario header. Each later line declares a flow. Policies are `reno` and `cubic`.
+## JSONL input
+
+The first non-empty JSON object is the scenario header. Each subsequent object describes a flow. `policy` accepts `reno` or `cubic`; `start_ms` defaults to zero and `max_bytes` is optional. The scenario header requires `seed`, `duration_ms`, `bandwidth_mbps`, and `base_rtt_ms`. Optional settings are `jitter_ms`, `loss_ppm`, `ack_every`, `ack_delay_ms`, and `queue_packets`.
 
 ```jsonl
 {"seed":321,"duration_ms":5000,"bandwidth_mbps":25.0,"base_rtt_ms":50,"jitter_ms":8,"loss_ppm":1000,"ack_every":2,"ack_delay_ms":15,"queue_packets":80}
 {"id":1,"policy":"reno","start_ms":0}
 {"id":2,"policy":"cubic","start_ms":100}
 ```
+
+Loss and queue limits are deterministic for a given seed and event ordering. Throughput counts transmitted packet bytes, including retransmissions. Goodput counts bytes acknowledged by the receiver. Jain's fairness index is calculated from per-flow goodput rates.
