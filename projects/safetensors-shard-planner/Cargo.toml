@@ -1,0 +1,11 @@
+[package]
+name = "safetensors-shard-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded safetensors inspection and shard load planning"
+license = "MIT"
+
+[dependencies]
+memmap2 = "0.9"
+serde = "1"
+serde_json = "1"
