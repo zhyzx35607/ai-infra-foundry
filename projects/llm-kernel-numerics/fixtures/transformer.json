@@ -1,0 +1,10 @@
+{
+  "name": "synthetic-transformer-block",
+  "operations": [
+    { "kind": "reduction", "shape": [4096], "dtype": "f16", "accumulator": "f32", "order": "tree", "input_abs_max": 3.0, "cancellation_ratio": 0.01 },
+    { "kind": "normalization", "shape": [32, 4096], "dtype": "f16", "accumulator": "f32", "epsilon": 0.00001, "input_abs_max": 8.0 },
+    { "kind": "attention_scores", "batch": 1, "heads": 32, "query_tokens": 2048, "key_tokens": 2048, "head_dim": 128, "input_dtype": "f16", "accumulator": "f32", "qk_abs_max": 5.0 },
+    { "kind": "quantized_tensor", "shape": [1, 4096, 11008], "source_dtype": "f16", "bits": 8, "scale": 0.02, "zero_point": 0, "input_abs_max": 8.0 },
+    { "kind": "reduction", "shape": [0, 64], "dtype": "f16", "order": "sequential", "input_abs_max": 1.0 }
+  ]
+}
