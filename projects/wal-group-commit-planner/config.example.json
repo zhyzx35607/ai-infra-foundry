@@ -1,0 +1,7 @@
+{
+  "workload": { "commits": 10000, "arrival_rate_per_sec": 2500.0, "seed": 42 },
+  "flush_latency": { "kind": "uniform", "min_ms": 0.2, "max_ms": 1.5 },
+  "policy": { "kind": "group_commit" },
+  "max_batch_size": 16,
+  "batching_delay_ms": 1.0
+}
