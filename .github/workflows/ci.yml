@@ -51,3 +51,15 @@ jobs:
           workspaces: projects/wasm-memory-growth-analyzer
       - run: cargo test --locked --manifest-path projects/wasm-memory-growth-analyzer/Cargo.toml
       - run: cargo clippy --locked --manifest-path projects/wasm-memory-growth-analyzer/Cargo.toml --all-targets -- -D warnings
+  riscv-trace-analyzer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/riscv-trace-analyzer
+      - run: cargo test --locked --manifest-path projects/riscv-trace-analyzer/Cargo.toml
+      - run: cargo clippy --locked --manifest-path projects/riscv-trace-analyzer/Cargo.toml --all-targets -- -D warnings
