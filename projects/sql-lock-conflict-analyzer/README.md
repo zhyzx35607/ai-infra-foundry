@@ -1,14 +1,27 @@
 # SQL Transaction Lock-Conflict Analyzer
 
-Offline JSONL analyzer for declared transaction lock traces. It builds a wait-for graph, reports deterministic deadlock-cycle witnesses, and identifies opposite resource acquisition orders with transaction provenance.
+This offline analyzer turns bounded JSONL lock traces into wait-for and deadlock graphs, and reports opposite lock acquisition orders with transaction provenance. It analyzes declared events only; it does not parse SQL or claim complete database semantics.
 
 ```sh
 cargo run --manifest-path projects/sql-lock-conflict-analyzer/Cargo.toml -- projects/sql-lock-conflict-analyzer/fixtures/deadlock.jsonl
 cargo run --manifest-path projects/sql-lock-conflict-analyzer/Cargo.toml -- --max-bytes 200000 --max-events 5000 - < trace.jsonl
 ```
 
-Each non-empty JSONL line is one event. Supported event records are `{"type":"acquire","transaction":"t1","resource":"table:row","mode":"shared|exclusive|update"}`, `release` with transaction and resource, and `wait` with transaction/resource/mode. An explicit `{"type":"unsupported","construct":"...","detail":"..."}` event preserves a coverage diagnostic. Malformed or unknown records fail parsing rather than being silently ignored.
+Each non-empty line is one JSON object. The schema is:
 
-Resources and transaction IDs are opaque, case-sensitive strings. Shared locks are compatible with shared locks; exclusive and update modes conflict with every mode. Wait events consult earlier acquisitions that have not been released. The report describes declared events only. It does not parse SQL or infer implicit locks, lock escalation, predicate/range locks, isolation-level behavior, or vendor-specific semantics. Such behavior must be represented by the caller or reported as unsupported.
+```json
+{"type":"acquire","transaction":"tx-1","resource":"accounts:1","mode":"exclusive"}
+{"type":"release","transaction":"tx-1","resource":"accounts:1"}
+{"type":"wait","transaction":"tx-2","resource":"accounts:1","mode":"exclusive"}
+{"type":"unsupported","construct":"select_for_update","detail":"statement intent is not modeled"}
+```
 
-The default input limit is 1 MiB and 20,000 events. IDs and unsupported detail strings are limited to 256 bytes. Both input limits can be configured on the CLI; limits reject the trace rather than truncating it.
+`mode` is `shared`, `exclusive`, or `update`. Transaction and resource identifiers are opaque, case-sensitive strings. They must be non-empty, at most 256 UTF-8 bytes, and contain no control characters. Unsupported `construct` identifiers follow the same rules; optional `detail` is limited to 256 bytes. Blank lines are ignored. Invalid JSON and malformed supported events fail with a line-numbered error. An `unsupported` event produces an explicit coverage diagnostic. An unrecognized string `type` is retained as an `unsupported_event_type` diagnostic instead of being silently ignored.
+
+An acquisition holds one lock until its matching release. Shared locks are compatible with shared locks; all other mode pairs conflict. A wait event records an outstanding request when it has an earlier conflicting holder; the request ends when that transaction acquires the resource. The reported `wait_for` graph uses requests still outstanding and conflicting holders still held at the end of the trace. A wait without an earlier conflicting holder produces an `unblocked_wait` diagnostic. Reentrant acquisition is not modeled and produces `duplicate_acquisition`; releasing an unheld lock produces `unmatched_release`.
+
+The output is one JSON object on stdout, with `wait_for` edges (`waiter`, `blocker`, and `resource`), `deadlocks`, `lock_order_inversions`, `diagnostics`, and a `coverage` statement. Each diagnostic has a `kind`, zero-based `event_index`, and human-readable `message`; kinds include `unsupported_construct`, `unsupported_event_type`, `unblocked_wait`, `duplicate_acquisition`, and `unmatched_release`. Each deadlock witness lists a simple cycle of transactions; `resources[i]` is the resource on the edge from `transactions[i]` to the next transaction, wrapping at the end. The analyzer reports one deterministic witness per cyclic strongly connected component, rotated to start at its lexicographically smallest transaction. Components and witnesses are sorted deterministically. If multiple resources connect the same pair in the wait-for graph, the witness uses the lexicographically smallest one.
+
+An inversion is reported when one transaction acquires resource A while holding B and another acquires B while holding A. Each result identifies both transactions and the resource pair. The order is inferred only from locks simultaneously held at acquisition time; it is not inferred from SQL text.
+
+The analyzer does not infer implicit locks, lock escalation, predicate or range locks, isolation-level behavior, or engine-specific rules. Callers must include those effects in the trace or represent unmodeled SQL constructs with `unsupported`; the `coverage` field states this limit. The default input cap is 1 MiB and 20,000 events. `--max-bytes` and `--max-events` configure these caps; exceeding either rejects the whole input rather than truncating it. Limits count UTF-8 input bytes and non-empty events.
