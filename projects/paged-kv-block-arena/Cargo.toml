@@ -1,0 +1,19 @@
+[package]
+name = "paged-kv-block-arena"
+version = "0.1.0"
+edition = "2021"
+description = "Fixed-capacity copy-on-write paged KV state block manager"
+license = "MIT"
+
+[workspace]
+
+[lib]
+name = "paged_kv_block_arena"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paged-kv-block-arena"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
