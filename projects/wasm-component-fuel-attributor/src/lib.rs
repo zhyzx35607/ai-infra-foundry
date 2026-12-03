@@ -1333,7 +1333,9 @@ fn analyze_component(
                                 })?
                                 .as_ref()
                                 .ok_or_else(|| {
-                                    format!("unsupported imported core module index {module_index}")
+                                    format!(
+                                        "unsupported component feature: instantiation of imported core module {module_index} is not modeled"
+                                    )
                                 })?;
                             if module.start_function.is_some() {
                                 report_diagnostics.push(diagnostic(

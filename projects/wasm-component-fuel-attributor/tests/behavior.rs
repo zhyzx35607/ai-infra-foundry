@@ -128,6 +128,27 @@ fn component_wiring_core_import_to_component_host() -> Vec<u8> {
     component
 }
 
+fn component_instantiating_imported_core_module() -> Vec<u8> {
+    let mut component = b"\0asm\x0d\0\x01\0".to_vec();
+    section(10, &[1, 0, 1, b'm', 0, 0x11, 0], &mut component);
+    section(2, &[1, 0, 0, 0], &mut component);
+    component
+}
+
+fn component_exporting_imported_function_through_instance_alias() -> Vec<u8> {
+    let mut component = b"\0asm\x0d\0\x01\0".to_vec();
+    section(7, &[1, 0x40, 0, 1, 0], &mut component);
+    section(10, &[1, 0, 4, b'h', b'o', b's', b't', 1, 0], &mut component);
+    section(
+        5,
+        &[1, 1, 1, 0, 4, b'h', b'o', b's', b't', 1, 0],
+        &mut component,
+    );
+    section(6, &[1, 1, 0, 0, 4, b'h', b'o', b's', b't'], &mut component);
+    section(11, &[1, 0, 3, b'r', b'u', b'n', 1, 1, 0], &mut component);
+    component
+}
+
 #[test]
 fn shared_helper_and_host_costs_are_attributed_per_export_deterministically() {
     let module = module(
@@ -375,6 +396,43 @@ fn unsupported_canonical_options_make_the_export_unknown_with_a_diagnostic() {
         .diagnostics
         .iter()
         .any(|entry| entry.code == "unsupported_component_feature"));
+}
+
+#[test]
+fn imported_core_module_instantiation_reports_the_unsupported_feature() {
+    let error = analyze(
+        &component_instantiating_imported_core_module(),
+        &CostModel::default(),
+        &Limits::default(),
+    )
+    .unwrap_err();
+
+    assert!(
+        error.contains("unsupported component feature"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.contains("imported core module 0"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn component_export_tracks_function_from_component_instance_alias() {
+    let report = analyze(
+        &component_exporting_imported_function_through_instance_alias(),
+        &CostModel::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report.exports[0].name, "run");
+    assert_eq!(report.exports[0].fuel, Some(100));
+    assert_eq!(
+        report.exports[0].dominant_path,
+        vec!["export[run]", "component-import[host]"]
+    );
+    assert_eq!(report.functions[0].reachable_exports, vec!["run"]);
 }
 
 #[test]

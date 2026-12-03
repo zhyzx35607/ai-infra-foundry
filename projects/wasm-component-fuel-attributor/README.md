@@ -10,7 +10,8 @@ component-instance function aliases, canonical lifts and lowers, and component f
 Each modeled lift or lower adds the configurable `canonical_abi` charge. Component imports of
 functions use their full import name as the host-cost key. Canonical options and component
 features outside this subset produce an explicit diagnostic; a reachable adapter with unsupported
-options has an unknown export estimate. The reader supports core module version 1 and reports
+options has an unknown export estimate. Instantiation of an imported core module is unsupported
+and returns an explicit analysis error. The reader supports core module version 1 and reports
 unsupported operators and proposals with the affected function index.
 
 ## Run
