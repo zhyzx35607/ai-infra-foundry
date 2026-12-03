@@ -1,0 +1,11 @@
+{"schema_version":1,"timestamp_ns":0,"task_id":"storm","event":"spawn"}
+{"schema_version":1,"timestamp_ns":1,"task_id":"storm","event":"wake","source_task_id":"storm","resource_id":"socket-a"}
+{"schema_version":1,"timestamp_ns":2,"task_id":"storm","event":"wake","source_task_id":"storm","resource_id":"socket-a"}
+{"schema_version":1,"timestamp_ns":3,"task_id":"storm","event":"wake","source_task_id":"storm","resource_id":"socket-a"}
+{"schema_version":1,"timestamp_ns":4,"task_id":"storm","event":"poll_start"}
+{"schema_version":1,"timestamp_ns":5,"task_id":"storm","event":"yield","made_progress":false}
+{"schema_version":1,"timestamp_ns":6,"task_id":"scheduler-delayed","event":"spawn"}
+{"schema_version":1,"timestamp_ns":7,"task_id":"scheduler-delayed","event":"wake","source_task_id":"io-driver","resource_id":"socket-b"}
+{"schema_version":1,"timestamp_ns":1007,"task_id":"scheduler-delayed","event":"poll_start"}
+{"schema_version":1,"timestamp_ns":1008,"task_id":"scheduler-delayed","event":"yield","made_progress":true}
+{"schema_version":1,"timestamp_ns":1009,"task_id":"scheduler-delayed","event":"complete"}

@@ -1,0 +1,5 @@
+# Rust Async Wake-Graph
+
+Offline analyzer for version 1 JSONL async task traces. Each line is one JSON object with `schema_version`, monotonic `timestamp_ns`, stable `task_id`, optional `resource_id`, and `event`. Events are `spawn`, `wake` (optional `source_task_id`), `poll_start`, `yield` (`made_progress`), and `complete`. Unknown fields are rejected. Timestamps must be nondecreasing; malformed and out-of-order lines are reported with their one-based line and zero-based byte offset.
+
+Run `cargo run --manifest-path projects/rust-async-wake-graph/Cargo.toml --offline -- projects/rust-async-wake-graph/fixtures/wake-scheduler.jsonl`. The JSON report contains per-task counters, wake-to-poll delays, a causal wake graph, deterministic task/resource churn rankings, critical chain, and diagnostics. Input is bounded by configurable `--max-bytes`, `--max-events`, `--max-line-bytes`, and `--max-identifier-bytes`. A repeated wake burst counts subsequent wakes before the next poll as redundant; delay is measured from the earliest queued wake to that poll.
