@@ -10,15 +10,28 @@ struct Args {
     before: PathBuf,
     #[arg(long)]
     after: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "Ignore file modification times when comparing entries")]
     normalize_timestamps: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Ignore archive ownership metadata when comparing entries"
+    )]
     normalize_ownership: bool,
-    #[arg(long, default_value_t = 100_000)]
+    #[arg(long, help = "Include archive entry order when comparing inputs")]
+    no_normalize_archive_order: bool,
+    #[arg(
+        long,
+        default_value_t = 100_000,
+        help = "Maximum number of archive entries or directory files per input"
+    )]
     max_entries: usize,
-    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024u64)]
+    #[arg(
+        long,
+        default_value_t = 8 * 1024 * 1024 * 1024u64,
+        help = "Maximum total expanded file bytes per input"
+    )]
     max_expanded_bytes: u64,
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 4096, help = "Maximum path length in bytes")]
     max_path_bytes: usize,
 }
 
@@ -47,6 +60,7 @@ fn main() {
                 &Normalize {
                     timestamps: args.normalize_timestamps,
                     ownership: args.normalize_ownership,
+                    archive_ordering: !args.no_normalize_archive_order,
                 },
             );
             let report = Report {
