@@ -1,0 +1,1 @@
+{"schema_version":1,"seed":17,"mode":"mutate","events":[{"message":"open","data":{"client":"fixture-client"}},{"message":"authenticate","data":{"token":"fixture-token"}},{"message":"send","data":{"sequence":1,"payload":"ping"}},{"message":"unknown_frame","data":{}},{"message":"close","data":{}}]}

@@ -1,379 +1,568 @@
+//! Seeded state-machine generation, replay, coverage, and reduction.
+
+pub mod model;
+
+pub use model::{Action, Guard, MessageClass, Model, State, Transition};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
-#[derive(Debug)]
-pub enum Error {
-    Io(std::io::Error),
-    Json(serde_json::Error),
-    Model(String),
-    Invalid(String),
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "{e}"),
-            Self::Json(e) => write!(f, "{e}"),
-            Self::Model(e) | Self::Invalid(e) => f.write_str(e),
-        }
-    }
-}
-impl std::error::Error for Error {}
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Valid,
+    Mutate,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Protocol {
-    pub initial: String,
-    pub states: Vec<String>,
-    pub messages: Vec<String>,
-    pub transitions: Vec<Transition>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Transition {
-    pub from: String,
-    pub message: String,
-    pub to: String,
-    #[serde(default)]
-    pub guard: Option<String>,
-    #[serde(default)]
-    pub action: Option<String>,
-}
-impl Protocol {
-    pub fn validate(&self) -> Result<(), Error> {
-        let states: BTreeSet<_> = self.states.iter().collect();
-        let msgs: BTreeSet<_> = self.messages.iter().collect();
-        if !states.contains(&self.initial) {
-            return Err(Error::Model("initial state is undeclared".into()));
-        }
-        if states.len() != self.states.len() || msgs.len() != self.messages.len() {
-            return Err(Error::Model("duplicate state or message".into()));
-        }
-        for t in &self.transitions {
-            if !states.contains(&t.from) || !states.contains(&t.to) || !msgs.contains(&t.message) {
-                return Err(Error::Model(format!(
-                    "transition references unknown symbol: {} --{}--> {}",
-                    t.from, t.message, t.to
-                )));
-            }
-        }
-        let mut pairs = BTreeSet::new();
-        for t in &self.transitions {
-            if !pairs.insert((&t.from, &t.message)) {
-                return Err(Error::Model(format!(
-                    "ambiguous transition for {} / {}",
-                    t.from, t.message
-                )));
-            }
-        }
-        Ok(())
-    }
-    fn transition(&self, state: &str, msg: &str) -> Option<&Transition> {
-        self.transitions
-            .iter()
-            .find(|t| t.from == state && t.message == msg)
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Frame {
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fields: Option<BTreeMap<String, String>>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Case {
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Conversation {
+    pub schema_version: u32,
     pub seed: u64,
-    pub mode: String,
-    pub frames: Vec<Frame>,
+    pub mode: Mode,
+    pub events: Vec<Event>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Run {
-    pub valid: bool,
-    pub final_state: String,
-    pub failed_at: Option<usize>,
-    pub coverage: Coverage,
+
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            seed: 0,
+            mode: Mode::Valid,
+            events: Vec::new(),
+        }
+    }
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Event {
+    pub message: String,
+    #[serde(default = "empty_object")]
+    pub data: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Map::new())
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Coverage {
     pub states: BTreeSet<String>,
     pub transitions: BTreeSet<String>,
 }
+
 impl Coverage {
     pub fn merge(&mut self, other: &Self) {
         self.states.extend(other.states.iter().cloned());
         self.transitions.extend(other.transitions.iter().cloned());
     }
 }
-pub fn replay(p: &Protocol, frames: &[Frame]) -> Run {
-    let mut state = p.initial.clone();
-    let mut cov = Coverage::default();
-    cov.states.insert(state.clone());
-    for (i, f) in frames.iter().enumerate() {
-        let Some(t) = p
-            .transition(&state, &f.message)
-            .filter(|t| guard_enabled(t, f))
-        else {
-            return Run {
-                valid: false,
-                final_state: state,
-                failed_at: Some(i),
-                coverage: cov,
-            };
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TraceStep {
+    pub index: usize,
+    pub from_state: String,
+    pub message: String,
+    pub accepted: bool,
+    pub to_state: Option<String>,
+    pub transition_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Failure {
+    pub index: usize,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplayReport {
+    pub accepted: bool,
+    pub final_state: String,
+    pub trace: Vec<TraceStep>,
+    pub coverage: Coverage,
+    pub failure: Option<Failure>,
+}
+
+/// Replay one conversation and stop at the first rejected event.
+pub fn replay(model: &Model, conversation: &Conversation) -> ReplayReport {
+    let mut state = model.initial_state.clone();
+    let mut context = BTreeMap::new();
+    let mut coverage = Coverage::default();
+    let mut trace = Vec::with_capacity(conversation.events.len());
+    let mut failure = None;
+
+    coverage.states.insert(state.clone());
+    for (index, event) in conversation.events.iter().enumerate() {
+        let from_state = state.clone();
+        let Some(message) = model.message(&event.message) else {
+            failure = Some(Failure {
+                index,
+                kind: "unknown_message".into(),
+                detail: format!("message {:?} is not declared", event.message),
+            });
+            trace.push(rejected_step(index, from_state, event, None));
+            break;
         };
-        state = t.to.clone();
-        cov.states.insert(state.clone());
-        cov.transitions
-            .insert(format!("{}:{}:{}", t.from, t.message, t.to));
-    }
-    Run {
-        valid: true,
-        final_state: state,
-        failed_at: None,
-        coverage: cov,
-    }
-}
-fn guard_enabled(t: &Transition, frame: &Frame) -> bool {
-    match t.guard.as_deref() {
-        None | Some("") => true,
-        Some(g) if g.starts_with("field:") => {
-            let Some((key, value)) = g[6..].split_once('=') else {
-                return false;
-            };
-            frame
-                .fields
-                .as_ref()
-                .and_then(|m| m.get(key))
-                .is_some_and(|v| v == value)
-        }
-        Some(g) => frame
-            .fields
-            .as_ref()
-            .and_then(|m| m.get(g))
-            .is_some_and(|v| v == "true"),
-    }
-}
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-    fn index(&mut self, n: usize) -> usize {
-        (self.next() as usize) % n
-    }
-}
-pub fn generate(p: &Protocol, seed: u64, length: usize, mutations: usize) -> Result<Case, Error> {
-    p.validate()?;
-    if p.messages.is_empty() {
-        return Err(Error::Model("at least one message is required".into()));
-    }
-    let mut rng = Rng(seed);
-    let mut state = p.initial.clone();
-    let mut frames = Vec::with_capacity(length);
-    for _ in 0..length {
-        let valid: Vec<_> = p
-            .messages
-            .iter()
-            .filter(|m| p.transition(&state, m).is_some())
-            .collect();
-        if valid.is_empty() {
+        let _ = message;
+
+        if model.state(&state).is_some_and(|current| current.terminal) {
+            failure = Some(Failure {
+                index,
+                kind: "terminal_state".into(),
+                detail: format!("state {state:?} is terminal"),
+            });
+            trace.push(rejected_step(index, from_state, event, None));
             break;
         }
-        let msg = valid[rng.index(valid.len())];
-        let fields = p
-            .transition(&state, msg)
-            .and_then(|t| t.guard.as_ref())
-            .map(|g| {
-                let mut fields = BTreeMap::new();
-                if let Some(rest) = g.strip_prefix("field:") {
-                    if let Some((key, value)) = rest.split_once('=') {
-                        fields.insert(key.to_string(), value.to_string());
-                    }
-                } else if !g.is_empty() {
-                    fields.insert(g.clone(), "true".into());
-                }
-                fields
+
+        let matching: Vec<(usize, &Transition)> = model
+            .transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, transition)| {
+                transition.from == state && transition.message == event.message
+            })
+            .collect();
+        let Some((transition_index, transition)) = matching
+            .iter()
+            .find(|(_, transition)| guards_match(&transition.guards, &event.data, &context))
+            .copied()
+        else {
+            let kind = if matching.is_empty() {
+                "no_transition"
+            } else {
+                "guard_failed"
+            };
+            failure = Some(Failure {
+                index,
+                kind: kind.into(),
+                detail: if matching.is_empty() {
+                    format!(
+                        "no transition accepts {:?} in state {state:?}",
+                        event.message
+                    )
+                } else {
+                    format!("guards rejected {:?} in state {state:?}", event.message)
+                },
             });
-        frames.push(Frame {
-            message: msg.clone(),
-            state: Some(state.clone()),
-            fields,
-        });
-        if let Some(t) = p.transition(&state, msg) {
-            state = t.to.clone()
+            trace.push(rejected_step(index, from_state, event, None));
+            break;
+        };
+
+        let mut next_context = context.clone();
+        if let Err(detail) = apply_actions(&transition.actions, &event.data, &mut next_context) {
+            failure = Some(Failure {
+                index,
+                kind: "action_failed".into(),
+                detail,
+            });
+            trace.push(rejected_step(index, from_state, event, None));
+            break;
         }
+
+        let transition_id = format!(
+            "{} --{}--> {} [{}]",
+            transition.from, transition.message, transition.to, transition_index
+        );
+        state.clone_from(&transition.to);
+        context = next_context;
+        coverage.states.insert(state.clone());
+        coverage.transitions.insert(transition_id.clone());
+        trace.push(TraceStep {
+            index,
+            from_state,
+            message: event.message.clone(),
+            accepted: true,
+            to_state: Some(state.clone()),
+            transition_id: Some(transition_id),
+        });
     }
-    for _ in 0..mutations.min(frames.len()) {
-        let i = rng.index(frames.len());
-        frames[i].message = p.messages[rng.index(p.messages.len())].clone();
+
+    ReplayReport {
+        accepted: failure.is_none(),
+        final_state: state,
+        trace,
+        coverage,
+        failure,
     }
-    Ok(Case {
-        seed,
-        mode: if mutations == 0 { "valid" } else { "mutated" }.into(),
-        frames,
+}
+
+fn rejected_step(
+    index: usize,
+    from_state: String,
+    event: &Event,
+    to_state: Option<String>,
+) -> TraceStep {
+    TraceStep {
+        index,
+        from_state,
+        message: event.message.clone(),
+        accepted: false,
+        to_state,
+        transition_id: None,
+    }
+}
+
+fn guards_match(guards: &[Guard], data: &Value, context: &BTreeMap<String, Value>) -> bool {
+    guards.iter().all(|guard| match guard {
+        Guard::FieldEquals { field, value } => data.get(field) == Some(value),
+        Guard::FieldPresent { field } => data.get(field).is_some(),
+        Guard::ContextEquals { key, value } => context.get(key) == Some(value),
+        Guard::ContextPresent { key } => context.contains_key(key),
+        Guard::FieldGreaterThan { field, value } => data
+            .get(field)
+            .and_then(Value::as_f64)
+            .is_some_and(|actual| actual > *value),
     })
 }
-pub fn minimize(p: &Protocol, frames: &[Frame]) -> Vec<Frame> {
-    let base = replay(p, frames);
-    if base.valid {
-        return frames.to_vec();
+
+fn apply_actions(
+    actions: &[Action],
+    data: &Value,
+    context: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    for action in actions {
+        match action {
+            Action::SetContext { key, value } => {
+                context.insert(key.clone(), value.clone());
+            }
+            Action::CopyFieldToContext { field, key } => {
+                let Some(value) = data.get(field) else {
+                    return Err(format!("action cannot copy missing field {field:?}"));
+                };
+                context.insert(key.clone(), value.clone());
+            }
+            Action::RemoveContext { key } => {
+                context.remove(key);
+            }
+        }
     }
-    let predicate = |xs: &[Frame]| {
-        let r = replay(p, xs);
-        !r.valid
+    Ok(())
+}
+
+/// Generate `count` conversations using a fixed seed and event bound.
+pub fn generate(
+    model: &Model,
+    seed: u64,
+    count: usize,
+    max_len: usize,
+    mode: Mode,
+) -> Result<Vec<Conversation>, String> {
+    model.validate()?;
+    let mut conversations = Vec::with_capacity(count);
+    for sequence_index in 0..count {
+        let sequence_seed = seed.wrapping_add(sequence_index as u64);
+        let mut rng = SplitMix64::new(sequence_seed);
+        let mut events = valid_events(model, max_len, &mut rng);
+        if mode == Mode::Mutate && max_len > 0 {
+            mutate_one(model, &mut events, max_len, &mut rng);
+        }
+        conversations.push(Conversation {
+            schema_version: SCHEMA_VERSION,
+            seed: sequence_seed,
+            mode,
+            events,
+        });
+    }
+    Ok(conversations)
+}
+
+fn valid_events(model: &Model, max_len: usize, rng: &mut SplitMix64) -> Vec<Event> {
+    let mut state = model.initial_state.clone();
+    let mut context = BTreeMap::new();
+    let mut events = Vec::with_capacity(max_len);
+    for _ in 0..max_len {
+        if model.state(&state).is_some_and(|current| current.terminal) {
+            break;
+        }
+        let mut choices = Vec::new();
+        for (transition_index, transition) in model.transitions.iter().enumerate() {
+            if transition.from != state {
+                continue;
+            }
+            let Some(message) = model.message(&transition.message) else {
+                continue;
+            };
+            for data in payloads(message, &transition.guards, &transition.actions, &context) {
+                if guards_match(&transition.guards, &data, &context) {
+                    let mut candidate_context = context.clone();
+                    if apply_actions(&transition.actions, &data, &mut candidate_context).is_ok() {
+                        choices.push((transition_index, data));
+                    }
+                }
+            }
+        }
+        let Some((transition_index, data)) = rng.choose(&choices).cloned() else {
+            break;
+        };
+        let transition = &model.transitions[transition_index];
+        if apply_actions(&transition.actions, &data, &mut context).is_err() {
+            break;
+        }
+        events.push(Event {
+            message: transition.message.clone(),
+            data,
+        });
+        state.clone_from(&transition.to);
+    }
+    events
+}
+
+fn payloads(
+    message: &MessageClass,
+    guards: &[Guard],
+    actions: &[Action],
+    context: &BTreeMap<String, Value>,
+) -> Vec<Value> {
+    if !message.examples.is_empty() {
+        return message.examples.clone();
+    }
+    let mut payload = Map::new();
+    for guard in guards {
+        match guard {
+            Guard::FieldEquals { field, value } => {
+                payload.insert(field.clone(), value.clone());
+            }
+            Guard::FieldPresent { field } => {
+                payload.entry(field.clone()).or_insert(Value::Null);
+            }
+            Guard::FieldGreaterThan { field, value } => {
+                let Some(next) = next_f64(*value) else {
+                    return Vec::new();
+                };
+                let Some(number) = Number::from_f64(next) else {
+                    return Vec::new();
+                };
+                payload.insert(field.clone(), Value::Number(number));
+            }
+            Guard::ContextEquals { .. } | Guard::ContextPresent { .. } => {}
+        }
+    }
+    for action in actions {
+        if let Action::CopyFieldToContext { field, .. } = action {
+            payload.entry(field.clone()).or_insert(Value::Null);
+        }
+    }
+    let payload = Value::Object(payload);
+    if guards_match(guards, &payload, context) {
+        vec![payload]
+    } else {
+        Vec::new()
+    }
+}
+
+fn next_f64(value: f64) -> Option<f64> {
+    if !value.is_finite() || value == f64::MAX {
+        return None;
+    }
+    let bits = value.to_bits();
+    let next_bits = if value >= 0.0 { bits + 1 } else { bits - 1 };
+    let next = f64::from_bits(next_bits);
+    (next.is_finite() && next > value).then_some(next)
+}
+
+fn mutate_one(model: &Model, events: &mut Vec<Event>, max_len: usize, rng: &mut SplitMix64) {
+    let index = if events.is_empty() {
+        0
+    } else {
+        rng.index(events.len())
     };
-    let mut out = frames.to_vec();
-    let mut granularity = 2;
-    while !out.is_empty() {
-        let chunk = out.len().div_ceil(granularity);
+    let prefix = &events[..index];
+    let mut invalid = Vec::new();
+    for message in &model.messages {
+        let samples = if message.examples.is_empty() {
+            vec![empty_object()]
+        } else {
+            message.examples.clone()
+        };
+        for data in samples {
+            let candidate = Event {
+                message: message.name.clone(),
+                data,
+            };
+            if fails_at(model, prefix, &candidate, index) {
+                invalid.push(candidate);
+            }
+        }
+    }
+    let replacement = if invalid.is_empty() {
+        Event {
+            message: "__invalid_message__".into(),
+            data: empty_object(),
+        }
+    } else {
+        rng.choose(&invalid).cloned().unwrap_or_else(|| Event {
+            message: "__invalid_message__".into(),
+            data: empty_object(),
+        })
+    };
+    if index < events.len() {
+        events[index] = replacement;
+    } else if events.len() < max_len {
+        events.push(replacement);
+    }
+}
+
+fn fails_at(model: &Model, prefix: &[Event], candidate: &Event, index: usize) -> bool {
+    let mut conversation = Conversation::default();
+    conversation.events.extend_from_slice(prefix);
+    conversation.events.push(candidate.clone());
+    replay(model, &conversation)
+        .failure
+        .is_some_and(|failure| failure.index == index)
+}
+
+/// Delete events deterministically while retaining the first failure class.
+pub fn minimize(model: &Model, conversation: &Conversation) -> Result<Conversation, String> {
+    model.validate()?;
+    let Some(target) = replay(model, conversation).failure else {
+        return Err("conversation does not fail; nothing to minimize".into());
+    };
+    let preserves_failure = |events: &[Event]| {
+        let mut candidate = conversation.clone();
+        candidate.events = events.to_vec();
+        replay(model, &candidate)
+            .failure
+            .is_some_and(|failure| failure.kind == target.kind)
+    };
+
+    let mut events = conversation.events.clone();
+    let mut partitions = 2usize;
+    while !events.is_empty() {
+        let chunk_size = events.len().div_ceil(partitions);
         let mut reduced = false;
-        for start in (0..out.len()).step_by(chunk) {
-            let end = (start + chunk).min(out.len());
-            let mut candidate = out.clone();
+        for start in (0..events.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(events.len());
+            let mut candidate = events.clone();
             candidate.drain(start..end);
-            if predicate(&candidate) {
-                out = candidate;
-                granularity = granularity.saturating_sub(1).max(2);
+            if preserves_failure(&candidate) {
+                events = candidate;
+                partitions = partitions.saturating_sub(1).max(2);
                 reduced = true;
                 break;
             }
         }
         if !reduced {
-            if granularity >= out.len() {
+            if partitions >= events.len() {
                 break;
             }
-            granularity = (granularity * 2).min(out.len())
+            partitions = (partitions * 2).min(events.len());
         }
     }
-    out
+
+    let mut minimized = conversation.clone();
+    minimized.events = events;
+    Ok(minimized)
 }
-pub fn read_jsonl<R: std::io::BufRead>(reader: R) -> Result<Vec<Frame>, Error> {
-    reader
-        .lines()
-        .enumerate()
-        .filter_map(|(i, l)| match l {
-            Ok(s) if s.trim().is_empty() => None,
-            Ok(s) => Some(
-                serde_json::from_str(&s)
-                    .map_err(|e| Error::Invalid(format!("line {}: {e}", i + 1))),
-            ),
-            Err(e) => Some(Err(Error::Io(e))),
-        })
-        .collect()
-}
-pub fn write_jsonl<W: std::io::Write>(mut w: W, frames: &[Frame]) -> Result<(), Error> {
-    for f in frames {
-        serde_json::to_writer(&mut w, f)?;
-        w.write_all(b"\n")?
+
+/// Merge coverage from a batch of replays into unique state and transition sets.
+pub fn batch_coverage(reports: &[ReplayReport]) -> Coverage {
+    let mut coverage = Coverage::default();
+    for report in reports {
+        coverage.merge(&report.coverage);
     }
-    Ok(())
+    coverage
 }
-pub fn coverage_json(runs: &[Run]) -> BTreeMap<&'static str, usize> {
-    let mut c = Coverage::default();
-    for r in runs {
-        c.merge(&r.coverage)
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
     }
-    BTreeMap::from([
-        ("states", c.states.len()),
-        ("transitions", c.transitions.len()),
-    ])
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        ((u128::from(self.next()) * len as u128) >> 64) as usize
+    }
+
+    fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        (!items.is_empty()).then(|| &items[self.index(items.len())])
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn model() -> Protocol {
-        Protocol {
-            initial: "new".into(),
-            states: vec!["new".into(), "open".into(), "closed".into()],
-            messages: vec!["hello".into(), "data".into(), "bye".into()],
-            transitions: vec![
-                Transition {
-                    from: "new".into(),
+
+    fn model() -> Model {
+        serde_json::from_value(serde_json::json!({
+            "name":"handshake",
+            "initial_state":"new",
+            "states":[{"name":"new"},{"name":"open"},{"name":"closed","terminal":true}],
+            "messages":[
+                {"name":"hello","examples":[{}]},
+                {"name":"data","examples":[{"authorized":true}]},
+                {"name":"bye","examples":[{}]}
+            ],
+            "transitions":[
+                {"from":"new","message":"hello","to":"open","actions":[{"kind":"set_context","key":"session","value":"ready"}]},
+                {"from":"open","message":"data","to":"open","guards":[{"kind":"field_equals","field":"authorized","value":true},{"kind":"context_equals","key":"session","value":"ready"}]},
+                {"from":"open","message":"bye","to":"closed"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn seeded_valid_and_mutated_paths_replay_with_transition_coverage() {
+        let model = model();
+        model.validate().unwrap();
+        let first = generate(&model, 73, 4, 12, Mode::Valid).unwrap();
+        let second = generate(&model, 73, 4, 12, Mode::Valid).unwrap();
+        assert_eq!(first, second);
+        let reports: Vec<_> = first.iter().map(|case| replay(&model, case)).collect();
+        assert!(reports.iter().all(|report| report.accepted));
+        let coverage = batch_coverage(&reports);
+        assert!(coverage.states.contains("closed"));
+        assert!(!coverage.transitions.is_empty());
+
+        let mutated = generate(&model, 91, 1, 8, Mode::Mutate).unwrap();
+        assert!(!replay(&model, &mutated[0]).accepted);
+        assert!(mutated[0].events.len() <= 8);
+    }
+
+    #[test]
+    fn reducer_preserves_failure_class_and_is_idempotent() {
+        let model = model();
+        let conversation = Conversation {
+            events: vec![
+                Event {
                     message: "hello".into(),
-                    to: "open".into(),
-                    guard: None,
-                    action: Some("allocate".into()),
+                    data: empty_object(),
                 },
-                Transition {
-                    from: "open".into(),
+                Event {
                     message: "data".into(),
-                    to: "open".into(),
-                    guard: Some("authorized".into()),
-                    action: None,
+                    data: serde_json::json!({"authorized": true}),
                 },
-                Transition {
-                    from: "open".into(),
+                Event {
+                    message: "unknown".into(),
+                    data: empty_object(),
+                },
+                Event {
                     message: "bye".into(),
-                    to: "closed".into(),
-                    guard: None,
-                    action: None,
+                    data: empty_object(),
                 },
             ],
-        }
-    }
-    #[test]
-    fn seeded_paths_and_reducer_are_deterministic() {
-        let p = model();
-        let a = generate(&p, 42, 12, 3).unwrap();
-        assert_eq!(a, generate(&p, 42, 12, 3).unwrap());
-        let bad = vec![
-            Frame {
-                message: "hello".into(),
-                state: None,
-                fields: None,
-            },
-            Frame {
-                message: "data".into(),
-                state: None,
-                fields: None,
-            },
-            Frame {
-                message: "bad".into(),
-                state: None,
-                fields: None,
-            },
-            Frame {
-                message: "bye".into(),
-                state: None,
-                fields: None,
-            },
-        ];
-        let small = minimize(&p, &bad);
-        assert_eq!(small.len(), 1);
-        assert!(!replay(&p, &small).valid);
-        assert!(
-            replay(
-                &p,
-                &[
-                    Frame {
-                        message: "hello".into(),
-                        state: None,
-                        fields: None
-                    },
-                    Frame {
-                        message: "data".into(),
-                        state: None,
-                        fields: Some(BTreeMap::from([("authorized".into(), "true".into())]))
-                    }
-                ]
-            )
-            .coverage
-            .transitions
-            .len()
-                == 2
-        )
+            ..Conversation::default()
+        };
+        let minimized = minimize(&model, &conversation).unwrap();
+        assert_eq!(minimized.events.len(), 1);
+        assert_eq!(
+            replay(&model, &minimized).failure.unwrap().kind,
+            "unknown_message"
+        );
+        assert_eq!(minimize(&model, &minimized).unwrap(), minimized);
     }
 }

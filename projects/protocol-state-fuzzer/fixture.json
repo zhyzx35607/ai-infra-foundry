@@ -1,1 +1,49 @@
-{"initial":"new","states":["new","open","closed"],"messages":["hello","data","bye"],"transitions":[{"from":"new","message":"hello","to":"open","action":"allocate"},{"from":"open","message":"data","to":"open","guard":"authorized"},{"from":"open","message":"bye","to":"closed"}]}
+{
+  "name": "stream-handshake",
+  "initial_state": "new",
+  "states": [
+    { "name": "new" },
+    { "name": "connected" },
+    { "name": "authenticated" },
+    { "name": "closed", "terminal": true }
+  ],
+  "messages": [
+    { "name": "open", "examples": [{ "client": "fixture-client" }] },
+    { "name": "authenticate", "examples": [{ "token": "fixture-token" }] },
+    {
+      "name": "send",
+      "examples": [
+        { "sequence": 1, "payload": "ping" },
+        { "sequence": 2, "payload": "pong" }
+      ]
+    },
+    { "name": "close", "examples": [{}] }
+  ],
+  "transitions": [
+    {
+      "from": "new",
+      "message": "open",
+      "to": "connected",
+      "actions": [{ "kind": "copy_field_to_context", "field": "client", "key": "client_id" }]
+    },
+    {
+      "from": "connected",
+      "message": "authenticate",
+      "to": "authenticated",
+      "guards": [{ "kind": "field_equals", "field": "token", "value": "fixture-token" }],
+      "actions": [{ "kind": "set_context", "key": "authenticated", "value": true }]
+    },
+    {
+      "from": "authenticated",
+      "message": "send",
+      "to": "authenticated",
+      "guards": [
+        { "kind": "context_equals", "key": "authenticated", "value": true },
+        { "kind": "context_present", "key": "client_id" },
+        { "kind": "field_greater_than", "field": "sequence", "value": 0 }
+      ],
+      "actions": [{ "kind": "copy_field_to_context", "field": "sequence", "key": "last_sequence" }]
+    },
+    { "from": "authenticated", "message": "close", "to": "closed" }
+  ]
+}
