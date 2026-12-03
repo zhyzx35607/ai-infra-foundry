@@ -1,0 +1,18 @@
+[package]
+name = "ggml-block-matvec"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone CPU GGML Q4_0 and Q8_0 matrix-vector kernels"
+license = "MIT"
+
+[lib]
+name = "ggml_block_matvec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ggml-block-matvec"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
