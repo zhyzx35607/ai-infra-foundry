@@ -1,0 +1,11 @@
+[package]
+name = "minimal-fst-map"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-mapped minimal finite-state transducer dictionary"
+license = "MIT"
+
+[dependencies]
+crc32fast = "1"
+memmap2 = "0.9"
+
