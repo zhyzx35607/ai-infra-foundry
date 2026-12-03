@@ -1,0 +1,85 @@
+{
+  "statistics": {
+    "tables": {
+      "samples": {
+        "rows": 1000,
+        "columns": {
+          "value": {
+            "distinct": 1000,
+            "null_fraction": 0,
+            "histogram": [
+              {
+                "lower": 0,
+                "upper": 99,
+                "cumulative_fraction": 0.1
+              },
+              {
+                "lower": 100,
+                "upper": 199,
+                "cumulative_fraction": 0.2
+              },
+              {
+                "lower": 200,
+                "upper": 299,
+                "cumulative_fraction": 0.3
+              },
+              {
+                "lower": 300,
+                "upper": 399,
+                "cumulative_fraction": 0.4
+              },
+              {
+                "lower": 400,
+                "upper": 499,
+                "cumulative_fraction": 0.5
+              },
+              {
+                "lower": 500,
+                "upper": 599,
+                "cumulative_fraction": 0.6
+              },
+              {
+                "lower": 600,
+                "upper": 699,
+                "cumulative_fraction": 0.7
+              },
+              {
+                "lower": 700,
+                "upper": 799,
+                "cumulative_fraction": 0.8
+              },
+              {
+                "lower": 800,
+                "upper": 899,
+                "cumulative_fraction": 0.9
+              },
+              {
+                "lower": 900,
+                "upper": 999,
+                "cumulative_fraction": 1.0
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "plan": {
+    "operator": "filter",
+    "id": "first_fifth",
+    "input": {
+      "operator": "scan",
+      "id": "sample_scan",
+      "table": "samples",
+      "alias": "s"
+    },
+    "predicate": {
+      "predicate": "range",
+      "column": "s.value",
+      "lower": 0,
+      "upper": 199,
+      "include_lower": true,
+      "include_upper": true
+    }
+  }
+}

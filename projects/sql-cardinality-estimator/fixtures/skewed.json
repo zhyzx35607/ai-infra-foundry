@@ -1,0 +1,57 @@
+{
+  "statistics": {
+    "tables": {
+      "events": {
+        "rows": 1000,
+        "columns": {
+          "kind": {
+            "distinct": 101,
+            "null_fraction": 0,
+            "histogram": [
+              {
+                "lower": 1,
+                "upper": 1,
+                "cumulative_fraction": 0.9
+              },
+              {
+                "lower": 10,
+                "upper": 34,
+                "cumulative_fraction": 0.925
+              },
+              {
+                "lower": 35,
+                "upper": 59,
+                "cumulative_fraction": 0.95
+              },
+              {
+                "lower": 60,
+                "upper": 84,
+                "cumulative_fraction": 0.975
+              },
+              {
+                "lower": 85,
+                "upper": 109,
+                "cumulative_fraction": 1
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "plan": {
+    "operator": "filter",
+    "id": "dominant_value",
+    "input": {
+      "operator": "scan",
+      "id": "events_scan",
+      "table": "events",
+      "alias": "e"
+    },
+    "predicate": {
+      "predicate": "eq",
+      "column": "e.kind",
+      "value": 1
+    }
+  }
+}
