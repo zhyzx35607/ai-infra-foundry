@@ -1,6 +1,6 @@
 # Python Async Cancellation Analyzer
 
-A dependency-free Python AST analyzer for cancellation behavior in coroutine code. It extracts async function declarations, task creation sites, and await sites, then reports cancellation handlers that appear to consume cancellation, shield-like awaits, and cleanup paths that can defer delivery. Findings include line numbers, bounded path evidence, and confidence classifications. The analyzer reports syntax failures and selected unsupported control flow explicitly.
+A dependency-free Python AST analyzer for cancellation behavior in coroutine code. It extracts async function declarations, cancellation handlers, task creation sites, and await sites. Findings classify cancellation paths as swallowed, deferred, or converted, with source lines, bounded path evidence, and confidence levels. The analyzer reports syntax failures and selected unsupported control flow explicitly.
 
 ## Usage
 
