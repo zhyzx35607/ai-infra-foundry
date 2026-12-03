@@ -1,0 +1,7 @@
+{"key":{"tenant_id":7,"id":42},"payload":{"op":"r","before":null,"after":{"tenant_id":7,"id":42,"name":"snapshot"},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":0},"table":"customers"}}}
+{"type":"begin","transaction":{"id":"tx-sample"},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":1}}}
+{"key":{"tenant_id":7,"id":42},"payload":{"op":"c","before":null,"after":{"tenant_id":7,"id":42,"name":"Ada"},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":2},"table":"customers"},"transaction":{"id":"tx-sample","total_order":0}}}
+{"key":{"tenant_id":7,"id":42},"payload":{"op":"u","before":{"tenant_id":7,"id":42,"name":"Ada"},"after":{"tenant_id":7,"id":42,"name":"Ada Lovelace"},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":3},"table":"customers"},"transaction":{"id":"tx-sample","total_order":1}}}
+{"key":{"tenant_id":7,"id":42},"payload":{"op":"d","before":{"tenant_id":7,"id":42,"name":"Ada Lovelace"},"after":null,"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":4},"table":"customers"},"transaction":{"id":"tx-sample","total_order":2}}}
+{"type":"end","transaction":{"id":"tx-sample","event_count":3},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":5}}}
+{"type":"tombstone","key":{"tenant_id":7,"id":42},"source":{"partition":{"topic":"db.customers","partition":0},"offset":{"pos":6}}}

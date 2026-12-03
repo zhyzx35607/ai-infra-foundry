@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdc-transaction-materializer"
+version = "0.1.0"
+description = "Restart-safe transactional CDC materialization with atomic SQLite checkpoints"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cdc-materializer = "cdc_materializer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cdc_materializer*"]
