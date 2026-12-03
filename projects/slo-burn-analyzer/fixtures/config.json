@@ -1,0 +1,14 @@
+{
+  "service": "payments-api",
+  "sli": {"event_semantics": "disjoint_good_bad_counts"},
+  "target": 0.99,
+  "fast_window_ms": 2000,
+  "slow_window_ms": 4000,
+  "evaluation_interval_ms": 1000,
+  "slo_period_ms": 100000,
+  "fast_burn_threshold": 2.0,
+  "slow_burn_threshold": 2.0,
+  "allowed_lateness_ms": 2000,
+  "missing_data_policy": "skip",
+  "late_event_policy": "drop"
+}

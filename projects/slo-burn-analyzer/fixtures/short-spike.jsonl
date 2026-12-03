@@ -1,0 +1,6 @@
+{"timestamp_ms":0,"good":99,"bad":1}
+{"timestamp_ms":1000,"good":99,"bad":1}
+{"timestamp_ms":2000,"good":99,"bad":1}
+{"timestamp_ms":3000,"good":99,"bad":1}
+{"timestamp_ms":4000,"good":97,"bad":3}
+{"timestamp_ms":5000,"good":99,"bad":1}
