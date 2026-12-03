@@ -28,7 +28,7 @@ type output struct {
 
 func main() {
 	var size, slide, lateness int64
-	var limit, seed, records int
+	var limit, seed, records, watermarkEvery int
 	var policy string
 	flag.Int64Var(&size, "size", 10, "window size in event-time units")
 	flag.Int64Var(&slide, "slide", 10, "window slide in event-time units")
@@ -37,6 +37,7 @@ func main() {
 	flag.StringVar(&policy, "late-policy", "drop", "drop, side-output, or correction")
 	flag.IntVar(&seed, "seed", 1, "seed for generated disorder workload")
 	flag.IntVar(&records, "records", 0, "generate this many events instead of reading JSONL")
+	flag.IntVar(&watermarkEvery, "watermark-every", 10, "advance a generated-workload watermark after this many shuffled events")
 	flag.Parse()
 	policies := map[string]engine.LatePolicy{"drop": engine.LateDrop, "side-output": engine.LateSideOutput, "correction": engine.LateCorrection}
 	p, ok := policies[policy]
@@ -80,18 +81,44 @@ func main() {
 		}
 	}
 	if records > 0 {
+		if watermarkEvery <= 0 {
+			fatal(fmt.Errorf("-watermark-every must be positive"))
+		}
 		rng := rand.New(rand.NewSource(int64(seed)))
 		events := make([]input, records)
 		for i := range events {
 			events[i] = input{Type: "event", Key: fmt.Sprintf("key-%02d", i%4), EventTime: int64(i), ProcessingTime: int64(i), Value: 1}
 		}
 		rng.Shuffle(len(events), func(i, j int) { events[i], events[j] = events[j], events[i] })
-		for _, in := range events {
+		// A high timestamp starts the replay to make the subsequent shuffled
+		// records exercise late handling once a completed window is observed.
+		maxIndex := 0
+		for i := 1; i < len(events); i++ {
+			if events[i].EventTime > events[maxIndex].EventTime {
+				maxIndex = i
+			}
+		}
+		events[0], events[maxIndex] = events[maxIndex], events[0]
+		cadence := watermarkEvery
+		if cadence > records {
+			cadence = 1
+		}
+		maxEventTime := int64(0)
+		for i, in := range events {
+			in.ProcessingTime = int64(i)
 			if err := consume(in); err != nil {
 				fatal(err)
 			}
+			if in.EventTime > maxEventTime {
+				maxEventTime = in.EventTime
+			}
+			if (i+1)%cadence == 0 {
+				if err := consume(input{Type: "watermark", Watermark: maxEventTime}); err != nil {
+					fatal(err)
+				}
+			}
 		}
-		if err := consume(input{Type: "watermark", Watermark: int64(records) + lateness + size}); err != nil {
+		if err := consume(input{Type: "watermark", Watermark: saturatingAdd(saturatingAdd(int64(records), lateness), size)}); err != nil {
 			fatal(err)
 		}
 	} else {
@@ -117,3 +144,15 @@ func main() {
 }
 func emit(w io.Writer, v output) error { return json.NewEncoder(w).Encode(v) }
 func fatal(err error)                  { fmt.Fprintln(os.Stderr, err); os.Exit(2) }
+
+func saturatingAdd(a, b int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	const minInt64 = -maxInt64 - 1
+	if b > 0 && a > maxInt64-b {
+		return maxInt64
+	}
+	if b < 0 && a < minInt64-b {
+		return minInt64
+	}
+	return a + b
+}

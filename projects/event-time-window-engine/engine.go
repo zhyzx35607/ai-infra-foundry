@@ -38,10 +38,13 @@ const (
 
 var ErrInvalidConfig = errors.New("invalid window engine configuration")
 var ErrStateLimit = errors.New("per-key window state limit reached")
+var ErrTimestampRange = errors.New("event timestamp cannot be represented by configured window")
+var ErrInvalidSnapshot = errors.New("invalid engine snapshot")
 
 type Reducer[T, A any] struct {
 	Initial func() A
 	Add     func(A, T) A
+	Clone   func(A) A
 }
 
 type Config struct {
@@ -53,14 +56,16 @@ type Config struct {
 }
 
 type Metrics struct {
-	Watermark       int64  `json:"watermark"`
-	ProcessingTime  int64  `json:"processing_time"`
-	RetainedWindows int    `json:"retained_windows"`
-	PeakWindows     int    `json:"peak_windows"`
-	LateRecords     uint64 `json:"late_records"`
-	DroppedLate     uint64 `json:"dropped_late"`
-	SideOutputLate  uint64 `json:"side_output_late"`
-	Corrections     uint64 `json:"corrections"`
+	Watermark                int64  `json:"watermark"`
+	ProcessingTime           int64  `json:"processing_time"`
+	RetainedWindows          int    `json:"retained_windows"`
+	PeakWindows              int    `json:"peak_windows"`
+	LateRecords              uint64 `json:"late_records"`
+	DroppedLate              uint64 `json:"dropped_late"`
+	SideOutputLate           uint64 `json:"side_output_late"`
+	Corrections              uint64 `json:"corrections"`
+	ExpiredWindowMemberships uint64 `json:"expired_window_memberships"`
+	UncorrectableLate        uint64 `json:"uncorrectable_late_records"`
 }
 
 type state[A any] struct {
@@ -90,7 +95,7 @@ type Output[T, A any] struct {
 }
 
 func New[T, A any](cfg Config, reducer Reducer[T, A]) (*Engine[T, A], error) {
-	if cfg.Size <= 0 || cfg.Slide <= 0 || cfg.AllowedLateness < 0 || cfg.MaxWindowsPerKey <= 0 || cfg.LatePolicy > LateCorrection || reducer.Initial == nil || reducer.Add == nil {
+	if err := cfg.Validate(); err != nil || reducer.Initial == nil || reducer.Add == nil {
 		return nil, ErrInvalidConfig
 	}
 	return &Engine[T, A]{cfg: cfg, reducer: reducer, states: make(map[string]map[Window]*state[A])}, nil
@@ -102,16 +107,26 @@ func (e *Engine[T, A]) Process(event Event[T], processingTime int64) (Output[T, 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.metrics.ProcessingTime = processingTime
-	windows := e.windowsFor(event.EventTime)
+	windows, err := e.windowsFor(event.EventTime)
+	if err != nil {
+		return Output[T, A]{}, err
+	}
+	late, expired := false, 0
 	eligible := make([]Window, 0, len(windows))
 	for _, w := range windows {
-		if e.started && e.watermark >= saturatingAdd(w.End, e.cfg.AllowedLateness) {
+		closed := e.started && e.watermark >= w.End
+		if closed {
+			late = true
+		}
+		if e.started && windowExpired(e.watermark, w.End, e.cfg.AllowedLateness) {
+			expired++
 			continue
 		}
 		eligible = append(eligible, w)
 	}
-	if len(eligible) == 0 {
+	if late {
 		e.metrics.LateRecords++
+		e.metrics.ExpiredWindowMemberships += uint64(expired)
 		switch e.cfg.LatePolicy {
 		case LateDrop:
 			e.metrics.DroppedLate++
@@ -121,9 +136,14 @@ func (e *Engine[T, A]) Process(event Event[T], processingTime int64) (Output[T, 
 			copy := event
 			return Output[T, A]{Late: &copy}, nil
 		case LateCorrection:
-			// Once a window is evicted its aggregate cannot be corrected.
-			return Output[T, A]{}, nil
+			if len(eligible) == 0 {
+				e.metrics.UncorrectableLate++
+				return Output[T, A]{}, nil
+			}
 		}
+	}
+	if len(eligible) == 0 {
+		return Output[T, A]{}, nil
 	}
 	keyStates := e.states[event.Key]
 	newWindows := 0
@@ -143,16 +163,17 @@ func (e *Engine[T, A]) Process(event Event[T], processingTime int64) (Output[T, 
 	for _, w := range eligible {
 		s := keyStates[w]
 		if s == nil {
-			s = &state[A]{value: e.reducer.Initial()}
+			s = &state[A]{value: e.cloneValue(e.reducer.Initial()), closed: e.started && e.watermark >= w.End}
 			keyStates[w] = s
 		}
 		s.value = e.reducer.Add(s.value, event.Value)
-		if s.closed {
+		if late && s.closed {
 			s.revision++
 			e.metrics.Corrections++
-			out.Results = append(out.Results, Result[A]{Key: event.Key, Window: w, Value: s.value, Revision: s.revision, Corrected: true})
+			out.Results = append(out.Results, Result[A]{Key: event.Key, Window: w, Value: e.cloneValue(s.value), Revision: s.revision, Corrected: true})
 		}
 	}
+	sortResults(out.Results)
 	e.updateRetained()
 	return out, nil
 }
@@ -171,9 +192,9 @@ func (e *Engine[T, A]) AdvanceWatermark(watermark int64) []Result[A] {
 		for w, s := range windows {
 			if !s.closed && watermark >= w.End {
 				s.closed = true
-				out = append(out, Result[A]{Key: key, Window: w, Value: s.value, Revision: s.revision})
+				out = append(out, Result[A]{Key: key, Window: w, Value: e.cloneValue(s.value), Revision: s.revision})
 			}
-			if watermark >= saturatingAdd(w.End, e.cfg.AllowedLateness) {
+			if windowExpired(watermark, w.End, e.cfg.AllowedLateness) {
 				delete(windows, w)
 			}
 		}
@@ -192,7 +213,7 @@ func (e *Engine[T, A]) Snapshot() Snapshot[A] {
 	var rows []Result[A]
 	for key, windows := range e.states {
 		for w, s := range windows {
-			rows = append(rows, Result[A]{Key: key, Window: w, Value: s.value, Revision: s.revision})
+			rows = append(rows, Result[A]{Key: key, Window: w, Value: e.cloneValue(s.value), Revision: s.revision})
 		}
 	}
 	sortResults(rows)
@@ -204,10 +225,19 @@ func (e *Engine[T, A]) Snapshot() Snapshot[A] {
 func (e *Engine[T, A]) Restore(snapshot Snapshot[A]) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if snapshot.Metrics.RetainedWindows != len(snapshot.Windows) || snapshot.Metrics.PeakWindows < len(snapshot.Windows) {
+		return fmt.Errorf("%w: retained-window metrics do not match state", ErrInvalidSnapshot)
+	}
+	if snapshot.Started && snapshot.Metrics.Watermark != snapshot.Watermark {
+		return fmt.Errorf("%w: watermark metrics do not match state", ErrInvalidSnapshot)
+	}
 	states := make(map[string]map[Window]*state[A])
 	for _, row := range snapshot.Windows {
-		if row.Window.End <= row.Window.Start {
-			return fmt.Errorf("invalid snapshot window %v", row.Window)
+		if row.Window.End <= row.Window.Start || row.Window.End-row.Window.Start != e.cfg.Size || floorMod(row.Window.Start, e.cfg.Slide) != 0 {
+			return fmt.Errorf("%w: invalid window %v", ErrInvalidSnapshot, row.Window)
+		}
+		if snapshot.Started && windowExpired(snapshot.Watermark, row.Window.End, e.cfg.AllowedLateness) {
+			return fmt.Errorf("%w: expired window %v is retained", ErrInvalidSnapshot, row.Window)
 		}
 		windows := states[row.Key]
 		if windows == nil {
@@ -215,9 +245,12 @@ func (e *Engine[T, A]) Restore(snapshot Snapshot[A]) error {
 			states[row.Key] = windows
 		}
 		if _, exists := windows[row.Window]; exists {
-			return fmt.Errorf("duplicate snapshot window %v", row.Window)
+			return fmt.Errorf("%w: duplicate window %v", ErrInvalidSnapshot, row.Window)
 		}
-		windows[row.Window] = &state[A]{value: row.Value, revision: row.Revision, closed: snapshot.Started && snapshot.Watermark >= row.Window.End}
+		if len(windows) >= e.cfg.MaxWindowsPerKey {
+			return fmt.Errorf("%w: key %q exceeds configured state limit", ErrInvalidSnapshot, row.Key)
+		}
+		windows[row.Window] = &state[A]{value: e.cloneValue(row.Value), revision: row.Revision, closed: snapshot.Started && snapshot.Watermark >= row.Window.End}
 	}
 	e.states = states
 	e.started = snapshot.Started
@@ -229,18 +262,45 @@ func (e *Engine[T, A]) Restore(snapshot Snapshot[A]) error {
 
 func (e *Engine[T, A]) Metrics() Metrics { e.mu.Lock(); defer e.mu.Unlock(); return e.metrics }
 
-func (e *Engine[T, A]) windowsFor(t int64) []Window {
-	latest := floorDiv(t, e.cfg.Slide) * e.cfg.Slide
+func (e *Engine[T, A]) cloneValue(value A) A {
+	if e.reducer.Clone != nil {
+		return e.reducer.Clone(value)
+	}
+	return value
+}
+
+func (e *Engine[T, A]) windowsFor(t int64) ([]Window, error) {
+	rem := t % e.cfg.Slide
+	if rem < 0 {
+		rem += e.cfg.Slide
+	}
+	latest, ok := checkedSub(t, rem)
+	if !ok {
+		if rem < e.cfg.Size {
+			return nil, ErrTimestampRange
+		}
+		return nil, nil
+	}
 	count := int((e.cfg.Size-1)/e.cfg.Slide) + 1
 	out := make([]Window, 0, count)
 	for i := 0; i < count; i++ {
-		start := latest - int64(i)*e.cfg.Slide
-		end := saturatingAdd(start, e.cfg.Size)
+		delta := int64(i) * e.cfg.Slide // bounded by the validated membership count
+		start, ok := checkedSub(latest, delta)
+		if !ok {
+			if delta < e.cfg.Size-rem {
+				return nil, ErrTimestampRange
+			}
+			break // older starts are outside int64 and cannot form representable windows
+		}
+		end, ok := checkedAdd(start, e.cfg.Size)
+		if !ok {
+			return nil, ErrTimestampRange
+		}
 		if t >= start && t < end {
 			out = append(out, Window{Start: start, End: end})
 		}
 	}
-	return out
+	return out, nil
 }
 func (e *Engine[T, A]) updateRetained() {
 	n := 0
@@ -263,26 +323,36 @@ func sortResults[A any](rows []Result[A]) {
 		return rows[i].Window.End < rows[j].Window.End
 	})
 }
-func floorDiv(a, b int64) int64 {
-	q := a / b
-	if a%b < 0 {
-		q--
+func floorMod(a, b int64) int64 {
+	r := a % b
+	if r < 0 {
+		r += b
 	}
-	return q
+	return r
 }
-func saturatingAdd(a, b int64) int64 {
-	if b > 0 && a > int64(^uint64(0)>>1)-b {
-		return int64(^uint64(0) >> 1)
+func checkedAdd(a, b int64) (int64, bool) {
+	result := a + b
+	if b > 0 && result < a || b < 0 && result > a {
+		return 0, false
 	}
-	if b < 0 && a < (-int64(^uint64(0)>>1)-1)-b {
-		return -int64(^uint64(0)>>1) - 1
+	return result, true
+}
+func checkedSub(a, b int64) (int64, bool) {
+	result := a - b
+	if b > 0 && result > a || b < 0 && result < a {
+		return 0, false
 	}
-	return a + b
+	return result, true
+}
+func windowExpired(watermark, end, allowedLateness int64) bool {
+	deadline, ok := checkedAdd(end, allowedLateness)
+	return ok && watermark >= deadline
 }
 
 // Validate makes configuration errors easier to report from command-line tools.
 func (c Config) Validate() error {
-	if c.Size <= 0 || c.Slide <= 0 || c.AllowedLateness < 0 || c.MaxWindowsPerKey <= 0 || c.LatePolicy > LateCorrection {
+	if c.Size <= 0 || c.Slide <= 0 || c.AllowedLateness < 0 || c.MaxWindowsPerKey <= 0 || c.LatePolicy > LateCorrection ||
+		(c.Size-1)/c.Slide+1 > int64(c.MaxWindowsPerKey) {
 		return fmt.Errorf("%w: size, slide, lateness, limit, or policy", ErrInvalidConfig)
 	}
 	return nil
