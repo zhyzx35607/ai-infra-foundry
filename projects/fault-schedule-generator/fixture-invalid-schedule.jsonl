@@ -1,0 +1,4 @@
+{"record":"schedule","seed":476,"duration":12,"nodes":["api-1","api-2","db-1"]}
+{"record":"event","start":2,"end":6,"order":0,"target":{"kind":"link","from":"api-1","to":"api-2"},"fault":{"type":"loss"}}
+{"record":"event","start":4,"end":5,"order":1,"target":{"kind":"link","from":"api-1","to":"api-2"},"fault":{"type":"delay","millis":5}}
+{"record":"event","start":11,"end":13,"order":2,"target":{"kind":"node","node":"api-1"},"fault":{"type":"delay","millis":0}}

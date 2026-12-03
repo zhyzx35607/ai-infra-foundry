@@ -1,12 +1,12 @@
 {
   "seed": 476,
   "duration": 12,
+  "max_duration": 1000,
   "event_rate": 0.5,
   "burst_probability": 0.25,
-  "max_burst": 2,
+  "burst_distribution": {"kind": "uniform", "min": 2, "max": 3},
   "scope": "per_link",
   "nodes": ["api-1", "api-2", "db-1"],
-  "link_probability": 0.5,
   "fault_weights": {"delay": 1.0, "loss": 1.0, "duplicate": 1.0, "restart": 1.0},
   "max_events": 64,
   "max_delay_millis": 25
