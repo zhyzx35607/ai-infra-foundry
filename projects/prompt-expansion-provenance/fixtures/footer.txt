@@ -1,0 +1,2 @@
+Truncated={{ user.name | truncate(7) }}
+{{> suffix}}

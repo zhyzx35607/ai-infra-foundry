@@ -1,0 +1,4 @@
+User={{ user.name | html | policy(sensitive) }}
+{{> footer}}
+missing={{ absent }}
+{% if policy.enabled %}enabled{% else %}policy-off{% endif %}

@@ -1,0 +1,3 @@
+{
+  "user.name": {"source": "request.json", "pointer": "/user/name"}
+}
