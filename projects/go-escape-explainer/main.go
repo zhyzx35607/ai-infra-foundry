@@ -348,7 +348,7 @@ func collectSites(fi *fnInfo, fset *token.FileSet, info *types.Info, funcs map[s
 	ast.Inspect(fi.decl.Body, func(n ast.Node) bool {
 		r, ok := n.(*ast.ReturnStmt)
 		if ok {
-			for _, e := range r.Results {
+			for resultIndex, e := range r.Results {
 				returned[e] = true
 				if id, ok := e.(*ast.Ident); ok {
 					ast.Inspect(fi.decl.Body, func(candidate ast.Node) bool {
@@ -368,7 +368,9 @@ func collectSites(fi *fnInfo, fset *token.FileSet, info *types.Info, funcs map[s
 						return true
 					})
 				}
-				if call, ok := e.(*ast.CallExpr); ok && info.Types[call.Fun].IsType() {
+				if resultUsesInterface(fi.decl, resultIndex, info) && expressionIsConcrete(e, info) {
+					add(e, exprName(e), "interface_conversion", "concrete value is returned through an interface", true)
+				} else if call, ok := e.(*ast.CallExpr); ok && info.Types[call.Fun].IsType() {
 					if tv, ok := info.Types[call]; ok && tv.Type != nil {
 						if _, isInterface := tv.Type.Underlying().(*types.Interface); isInterface {
 							add(e, exprName(e), "interface_conversion", "concrete value is returned through an interface", true)
@@ -435,6 +437,35 @@ func collectSites(fi *fnInfo, fset *token.FileSet, info *types.Info, funcs map[s
 		return true
 	})
 	return out
+}
+
+func resultUsesInterface(fn *ast.FuncDecl, resultIndex int, info *types.Info) bool {
+	index := 0
+	for _, field := range fn.Type.Results.List {
+		count := len(field.Names)
+		if count == 0 {
+			count = 1
+		}
+		if resultIndex >= index && resultIndex < index+count {
+			tv, ok := info.Types[field.Type]
+			if !ok || tv.Type == nil {
+				return false
+			}
+			_, yes := tv.Type.Underlying().(*types.Interface)
+			return yes
+		}
+		index += count
+	}
+	return false
+}
+
+func expressionIsConcrete(expr ast.Expr, info *types.Info) bool {
+	tv, ok := info.Types[expr]
+	if !ok || tv.Type == nil {
+		return true
+	}
+	_, isInterface := tv.Type.Underlying().(*types.Interface)
+	return !isInterface
 }
 func isInsideReturn(n ast.Node, returns map[ast.Expr]bool, body *ast.BlockStmt) bool {
 	inside := false

@@ -23,3 +23,8 @@ func LocalPointerOnly() {
 	pointer := &value
 	_ = pointer
 }
+
+func InterfaceReturn() any {
+	value := 23
+	return value
+}

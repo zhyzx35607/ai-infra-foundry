@@ -18,6 +18,7 @@ func TestAnalyzeReportsReturnedAddressAndClosureCapture(t *testing.T) {
 	for _, key := range []string{
 		"ReturnedAddress:returned_address",
 		"CapturedClosure:closure_capture",
+		"InterfaceReturn:interface_conversion",
 	} {
 		if !found[key] {
 			t.Errorf("missing escape site %q in %+v", key, report.Sites)
