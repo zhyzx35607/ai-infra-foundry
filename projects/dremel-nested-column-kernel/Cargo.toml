@@ -1,0 +1,16 @@
+[package]
+name = "dremel-nested-column-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "A focused kernel for reconstructing nullable lists from Dremel levels"
+license = "MIT"
+
+[lib]
+name = "dremel_nested_column_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dremel-nested-column-kernel"
+path = "src/main.rs"
+
+[dependencies]
