@@ -1,0 +1,16 @@
+{
+  "workload": {
+    "layers": 48,
+    "batch": 1,
+    "sequence": 8192,
+    "kv_heads": 16,
+    "head_dim": 128,
+    "precision": "bf16",
+    "block_tokens": 128,
+    "quant_group_size": 64
+  },
+  "hardware": {
+    "capacity_bytes": 51539607552,
+    "reserved_bytes": 4294967296
+  }
+}

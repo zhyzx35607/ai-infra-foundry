@@ -1,0 +1,20 @@
+{
+  "workload": {
+    "layers": 32,
+    "batch": 4,
+    "sequence": 1025,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "precision": "int4",
+    "block_tokens": 16,
+    "quant_group_size": 64
+  },
+  "hardware": {
+    "capacity_bytes": 17179869184,
+    "reserved_bytes": 1073741824
+  },
+  "error_proxy": {
+    "int4_normalized_mse": 0.035,
+    "int8_normalized_mse": 0.0015
+  }
+}
