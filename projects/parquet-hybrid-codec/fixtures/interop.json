@@ -1,0 +1,67 @@
+{
+  "vectors": [
+    {
+      "name": "zero_width_rle",
+      "format": "raw",
+      "bit_width": 0,
+      "values": [0, 0, 0, 0, 0, 0, 0, 0],
+      "encoded_hex": "10"
+    },
+    {
+      "name": "one_bit_alternating_group",
+      "format": "raw",
+      "bit_width": 1,
+      "values": [0, 1, 0, 1, 0, 1, 0, 1],
+      "encoded_hex": "03aa"
+    },
+    {
+      "name": "three_bit_repeated_run",
+      "format": "raw",
+      "bit_width": 3,
+      "values": [5, 5, 5, 5, 5, 5, 5, 5, 5],
+      "encoded_hex": "1205"
+    },
+    {
+      "name": "two_bit_group_lsb_first",
+      "format": "raw",
+      "bit_width": 2,
+      "values": [0, 1, 2, 3, 1, 0, 2, 3],
+      "encoded_hex": "03e4e1"
+    },
+    {
+      "name": "packed_then_repeated",
+      "format": "raw",
+      "bit_width": 2,
+      "values": [0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2],
+      "encoded_hex": "03e4e41002"
+    },
+    {
+      "name": "five_bit_final_group_padding",
+      "format": "raw",
+      "bit_width": 5,
+      "values": [1, 2, 3],
+      "encoded_hex": "03410c000000"
+    },
+    {
+      "name": "thirty_two_bit_rle_little_endian",
+      "format": "raw",
+      "bit_width": 32,
+      "values": [305419896, 305419896, 305419896, 305419896, 305419896, 305419896, 305419896, 305419896],
+      "encoded_hex": "1078563412"
+    },
+    {
+      "name": "length_prefixed_levels",
+      "format": "levels",
+      "bit_width": 1,
+      "values": [0, 1, 0, 1, 0, 1, 0, 1],
+      "encoded_hex": "0200000003aa"
+    },
+    {
+      "name": "dictionary_indices_with_width_byte",
+      "format": "dictionary",
+      "bit_width": 2,
+      "values": [3, 3, 3, 3, 3, 3, 3, 3, 3],
+      "encoded_hex": "021203"
+    }
+  ]
+}

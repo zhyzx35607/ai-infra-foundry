@@ -1,0 +1,17 @@
+[package]
+name = "parquet-hybrid-codec"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded Apache Parquet RLE/bit-packed hybrid codec"
+license = "MIT"
+
+[lib]
+name = "parquet_hybrid_codec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "parquet-hybrid-codec"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
