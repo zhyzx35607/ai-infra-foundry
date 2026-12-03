@@ -1,4 +1,6 @@
-use columnar_dictionary_planner::{analyze_workload, ColumnStats, CostConfig};
+use columnar_dictionary_planner::{
+    aggregate_workload, analyze_workload, ColumnStats, CostConfig, MAX_WORKLOAD_COLUMNS,
+};
 use serde::Deserialize;
 use std::{
     env,
@@ -28,11 +30,22 @@ fn run() -> Result<(), String> {
         return Err("input exceeds 16 MiB limit".into());
     }
     let input: Input = serde_json::from_str(&raw).map_err(|e| format!("invalid input: {e}"))?;
-    if input.columns.is_empty() || input.columns.len() > 10_000 {
-        return Err("columns must contain 1..=10000 entries".into());
+    if input.columns.is_empty() || input.columns.len() > MAX_WORKLOAD_COLUMNS {
+        return Err(format!(
+            "columns must contain 1..={MAX_WORKLOAD_COLUMNS} entries"
+        ));
     }
     let analyses = analyze_workload(&input.columns, input.config)?;
-    let result = serde_json::json!({"columns": analyses, "recommendations": analyses.iter().map(|a| (&a.name, &a.recommendation)).collect::<std::collections::BTreeMap<_,_>>()});
+    let aggregate = aggregate_workload(&analyses)?;
+    let recommendations = analyses
+        .iter()
+        .map(|analysis| (analysis.name.as_str(), analysis.recommendation.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let result = serde_json::json!({
+        "columns": analyses,
+        "aggregate": aggregate,
+        "recommendations": recommendations
+    });
     let output = if args.get(1).is_some() {
         serde_json::to_string_pretty(&result)
     } else {

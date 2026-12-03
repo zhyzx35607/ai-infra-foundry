@@ -1,0 +1,30 @@
+{
+  "columns": [
+    {
+      "name": "low_cardinality",
+      "row_count": 1000,
+      "cardinality": 2,
+      "value_width_bytes": 4
+    },
+    {
+      "name": "balanced_wide",
+      "row_count": 1000,
+      "cardinality": 2,
+      "value_width_bytes": 64,
+      "frequency_histogram": [500, 500]
+    },
+    {
+      "name": "high_cardinality",
+      "row_count": 1000,
+      "cardinality": 1000,
+      "value_width_bytes": 4
+    },
+    {
+      "name": "skewed",
+      "row_count": 1000,
+      "cardinality": 2,
+      "value_width_bytes": 64,
+      "frequency_histogram": [999, 1]
+    }
+  ]
+}
