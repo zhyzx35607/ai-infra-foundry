@@ -1,1 +1,1 @@
-{"max_capacity":64,"max_instructions":8,"encoder":[63,33,64,1,97,0,0,0,0,0,0,0,0,0,0,0],"decoder":[0],"sections":[{"stream_id":19,"required_insert_count":9,"references":[9]}]}
+{"max_capacity":64,"max_instructions":8,"encoder":[63,33,64,1,97,0,5,31],"decoder":[0],"sections":[{"stream_id":17,"required_insert_count":2,"references":[1],"encoder_offset":6},{"stream_id":19,"required_insert_count":3,"references":[3],"encoder_offset":7}]}

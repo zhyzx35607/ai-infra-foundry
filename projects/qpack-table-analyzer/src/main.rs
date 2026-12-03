@@ -4,20 +4,31 @@ use std::{
     io::{self, Read},
     process::ExitCode,
 };
+
+const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
+
 fn run() -> Result<(), String> {
-    let arg = env::args().nth(1);
-    if env::args().len() > 2 {
+    let mut args = env::args().skip(1);
+    let arg = args.next();
+    if args.next().is_some() {
         return Err("usage: qpack-table-analyzer [FILE]".into());
     }
-    let mut text = String::new();
-    if let Some(path) = arg {
-        text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut input: Box<dyn Read> = if let Some(path) = arg {
+        Box::new(fs::File::open(path).map_err(|e| e.to_string())?)
     } else {
-        io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
+        Box::new(io::stdin())
+    };
+    let mut bytes = Vec::new();
+    input
+        .by_ref()
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return Err(format!("JSON input exceeds {MAX_JSON_BYTES} bytes"));
     }
-    let input: Input = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let input: Input = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let report = analyze(&input);
     println!(
         "{}",
