@@ -1,0 +1,25 @@
+[package]
+name = "vectorized-hash-join"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-light vectorized hash joins for nullable columnar keys"
+license = "MIT"
+
+[lib]
+name = "vectorized_hash_join"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vectorized-hash-join"
+path = "src/main.rs"
+
+[[bench]]
+name = "join_bench"
+harness = false
+
+[dependencies]
+csv = "1.3"
+serde_json = "1"
+
+[dev-dependencies]
+criterion = "0.5"
