@@ -1,18 +1,71 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, process::ExitCode};
 use wasm_component_fuel_attributor::{analyze, CostModel, Limits};
 
-struct Args {
-    module: PathBuf,
-    costs: Option<PathBuf>,
-    pretty: bool,
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, message)) => {
+            eprintln!("{message}");
+            ExitCode::from(code)
+        }
+    }
 }
-fn main() {
-    let mut args=std::env::args().skip(1);
-    let mut module=None; let mut costs=None; let mut pretty=false;
-    while let Some(arg)=args.next() { match arg.as_str() { "--costs"=>costs=args.next().map(PathBuf::from), "--pretty"=>pretty=true, "-h"|"--help"=>{println!("Usage: wasm-component-fuel-attributor MODULE.wasm [--costs MODEL.json] [--pretty]\nAttribute configurable fuel estimates across exported WebAssembly call graphs.");return}, _ if arg.starts_with('-')=>{eprintln!("unknown option {arg}");std::process::exit(2)}, _ if module.is_none()=>module=Some(PathBuf::from(arg)), _=>{eprintln!("unexpected extra positional argument");std::process::exit(2)} } }
-    let Some(module)=module else { eprintln!("usage: wasm-component-fuel-attributor MODULE.wasm [--costs MODEL.json] [--pretty]"); std::process::exit(2) };
-    let args=Args{module,costs,pretty};
-    let bytes=fs::read(&args.module).unwrap_or_else(|e|{eprintln!("cannot read module: {e}");std::process::exit(2)});
-    let model=args.costs.map(|p|fs::read(p).unwrap_or_else(|e|{eprintln!("cannot read cost model: {e}");std::process::exit(2)})).map(|b|serde_json::from_slice::<CostModel>(&b).unwrap_or_else(|e|{eprintln!("invalid cost model JSON: {e}");std::process::exit(2)})).unwrap_or_default();
-    match analyze(&bytes,&model,&Limits::default()) { Ok(report)=>{let result=if args.pretty{serde_json::to_string_pretty(&report)}else{serde_json::to_string(&report)}.expect("serializing report");println!("{result}");},Err(e)=>{eprintln!("analysis error: {e}");std::process::exit(1)} }
+
+fn run() -> Result<(), (u8, String)> {
+    let mut arguments = std::env::args().skip(1);
+    let mut module = None;
+    let mut costs = None;
+    let mut pretty = false;
+
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--costs" => {
+                let path = arguments
+                    .next()
+                    .ok_or_else(|| (2, "missing path after --costs".to_owned()))?;
+                costs = Some(PathBuf::from(path));
+            }
+            "--pretty" => pretty = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: wasm-component-fuel-attributor MODULE.wasm [--costs MODEL.json] [--pretty]\nAnalyze a WebAssembly core module and attribute configured costs to exported functions."
+                );
+                return Ok(());
+            }
+            _ if argument.starts_with('-') => {
+                return Err((2, format!("unknown option {argument}")));
+            }
+            _ if module.is_none() => module = Some(PathBuf::from(argument)),
+            _ => return Err((2, "unexpected extra positional argument".into())),
+        }
+    }
+
+    let module = module.ok_or_else(|| {
+        (
+            2,
+            "usage: wasm-component-fuel-attributor MODULE.wasm [--costs MODEL.json] [--pretty]"
+                .to_owned(),
+        )
+    })?;
+    let bytes = fs::read(&module).map_err(|error| (2, format!("cannot read module: {error}")))?;
+    let model = match costs {
+        Some(path) => {
+            let contents =
+                fs::read(path).map_err(|error| (2, format!("cannot read cost model: {error}")))?;
+            serde_json::from_slice::<CostModel>(&contents)
+                .map_err(|error| (2, format!("invalid cost model JSON: {error}")))?
+        }
+        None => CostModel::default(),
+    };
+
+    let report = analyze(&bytes, &model, &Limits::default())
+        .map_err(|error| (1, format!("analysis error: {error}")))?;
+    let result = if pretty {
+        serde_json::to_string_pretty(&report)
+    } else {
+        serde_json::to_string(&report)
+    }
+    .map_err(|error| (1, format!("cannot encode report: {error}")))?;
+    println!("{result}");
+    Ok(())
 }
