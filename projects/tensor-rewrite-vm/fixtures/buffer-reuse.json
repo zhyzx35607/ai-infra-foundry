@@ -1,0 +1,16 @@
+{
+  "inputs": [
+    {"name": "a", "shape": [64, 64]},
+    {"name": "b", "shape": [64, 64]},
+    {"name": "c", "shape": [64, 64]},
+    {"name": "d", "shape": [64, 64]}
+  ],
+  "nodes": [
+    {"id": "first_product", "op": "mat_mul", "lhs": "a", "rhs": "b"},
+    {"id": "first_sum", "op": "reduce_sum", "input": "first_product", "axes": [1]},
+    {"id": "second_product", "op": "mat_mul", "lhs": "c", "rhs": "d"},
+    {"id": "second_sum", "op": "reduce_sum", "input": "second_product", "axes": [1]},
+    {"id": "out", "op": "add", "lhs": "first_sum", "rhs": "second_sum"}
+  ],
+  "outputs": ["out"]
+}

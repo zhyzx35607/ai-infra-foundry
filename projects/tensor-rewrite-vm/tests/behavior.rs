@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use tensor_rewrite_vm::verify::{compare_execution, verify_seeded};
 use tensor_rewrite_vm::{
-    execute_optimized, execute_reference, optimize, ConstantDef, Graph, InputDef, Node, Op, Tensor,
+    compilation_stats, execute_optimized, execute_reference, optimize, ConstantDef, Graph,
+    InputDef, Node, Op, Tensor,
 };
 
 #[test]
@@ -107,6 +108,10 @@ fn liveness_planner_reuses_a_released_intermediate_slot() {
     assert_eq!(optimized.dispatch_count, 5);
     assert_eq!(reference.intermediate_allocations, 4);
     assert_eq!(optimized.intermediate_allocations, 3);
+    let compiled = compilation_stats(&optimize(&graph).unwrap().graph).unwrap();
+    assert_eq!(compiled.planned_intermediate_buffers, 3);
+    assert_eq!(compiled.buffer_reuses, 1);
+    assert!(compiled.decisions[0].contains("reused 1 scratch buffer slot"));
     assert_eq!(reference.outputs["out"].data, vec![9.0, 21.0]);
 }
 

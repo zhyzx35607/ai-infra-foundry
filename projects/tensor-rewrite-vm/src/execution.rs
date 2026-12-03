@@ -38,6 +38,8 @@ pub struct CompilationStats {
     pub fused_groups: usize,
     pub fused_elementwise_nodes: usize,
     pub planned_intermediate_buffers: usize,
+    /// Number of intermediate values assigned to an already-planned scratch slot.
+    pub buffer_reuses: usize,
     pub decisions: Vec<String>,
 }
 
@@ -311,16 +313,16 @@ pub fn execute_optimized_graph(
                 .ok_or_else(|| ExecutionError::Runtime("live byte count overflow".into()))?,
         );
         for input in &command.inputs {
-            if last_use.get(input) == Some(&index) {
-                if matches!(sources.remove(input), Some(SourceLocation::Slot(_))) {
-                    let input_elements = element_count(
-                        inferred
-                            .shapes
-                            .get(input)
-                            .expect("validated command input has inferred shape"),
-                    )?;
-                    live_slot_bytes = live_slot_bytes.saturating_sub(byte_len(input_elements)?);
-                }
+            if last_use.get(input) == Some(&index)
+                && matches!(sources.remove(input), Some(SourceLocation::Slot(_)))
+            {
+                let input_elements = element_count(
+                    inferred
+                        .shapes
+                        .get(input)
+                        .expect("validated command input has inferred shape"),
+                )?;
+                live_slot_bytes = live_slot_bytes.saturating_sub(byte_len(input_elements)?);
             }
         }
     }
@@ -354,9 +356,20 @@ pub fn compilation_stats(graph: &Graph) -> Result<CompilationStats, ExecutionErr
     let commands = compile_commands(&nodes, &output_names);
     let last_use = command_last_uses_commands(&commands);
     let slots = plan_slots(&commands, &last_use, &output_names, &inferred.shapes)?;
+    let intermediate_values = slots
+        .output_slots
+        .iter()
+        .filter(|slot| slot.is_some())
+        .count();
+    let buffer_reuses = intermediate_values.saturating_sub(slots.slot_capacities.len());
     let mut fused_groups = 0;
     let mut fused_elementwise_nodes = 0;
     let mut decisions = Vec::new();
+    if buffer_reuses > 0 {
+        decisions.push(format!(
+            "reused {buffer_reuses} scratch buffer slot(s) across {intermediate_values} intermediate values"
+        ));
+    }
     for command in &commands {
         if let CommandKind::Elementwise(instructions, _) = &command.kind {
             let operator_count = instructions
@@ -378,6 +391,7 @@ pub fn compilation_stats(graph: &Graph) -> Result<CompilationStats, ExecutionErr
         fused_groups,
         fused_elementwise_nodes,
         planned_intermediate_buffers: slots.slot_capacities.len(),
+        buffer_reuses,
         decisions,
     })
 }

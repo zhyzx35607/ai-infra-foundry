@@ -32,10 +32,11 @@ Run commands from this crate directory.
 ```sh
 cargo run --release -- compile fixtures/fusion.json
 cargo run --release -- run fixtures/fusion.json --seed 48
+cargo run --release -- bench fixtures/buffer-reuse.json --seed 48 --iterations 1000
 cargo run --release -- verify --seed 48 --graphs 500
 ```
 
-`compile` prints inferred shapes, the rewritten graph, and optimization decisions. `run` generates deterministic input tensors from the seed and prints optimized outputs, peak live bytes, dispatch count, intermediate buffer allocations, and rewrites. `verify` compares the optimized interpreter with the unfused reference interpreter using absolute and relative tolerances of `1e-5`. It also checks incompatible-shape rejection and requires the fixed fusion fixture to reduce both dispatches and intermediate allocations.
+`compile` prints inferred shapes, the rewritten graph, and optimization decisions. `run` generates deterministic input tensors from the seed and prints optimized outputs, peak live bytes, dispatch count, intermediate buffer allocations, and rewrites. `bench` checks seeded reference/optimized equivalence before timing both interpreters, then reports per-execution time, dispatches, peak live bytes, intermediate buffers, buffer reuses, and compiler decisions without dumping tensor data. Each timed call includes graph validation and command planning. Timing varies by host; the counters and decisions are deterministic. `verify` compares the optimized interpreter with the unfused reference interpreter using absolute and relative tolerances of `1e-5`. It also checks incompatible-shape rejection and requires the fixed fusion fixture to reduce both dispatches and intermediate allocations.
 
 Optimization performs bounded float32 constant folding, common-subexpression elimination, and exact identity removal for no-op reshape, identity transpose, and empty-axis reduction. Numeric identities such as adding zero or multiplying by one are retained. Elementwise chains with single-use intermediates compile to stack bytecode evaluated in one scalar loop. Other nodes execute as separate kernels. Scratch buffers are assigned by last-use intervals and reused when a prior value is no longer live.
 
