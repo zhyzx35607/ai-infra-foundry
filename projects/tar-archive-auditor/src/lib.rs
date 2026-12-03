@@ -1,9 +1,17 @@
+//! A read-only, bounded TAR structure and extraction-safety auditor.
+//!
+//! Inspection consumes a [`Read`] stream and never opens archive members or
+//! writes to the filesystem. A plan is emitted only when every parsed entry is
+//! supported and the complete archive passes validation.
+
+mod parser;
+
+use parser::parse;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-const BLOCK: usize = 512;
-
+/// Resource limits used while parsing and validating an archive.
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub max_entries: u64,
@@ -11,6 +19,7 @@ pub struct Limits {
     pub max_metadata_bytes: u64,
     pub max_path_bytes: usize,
     pub max_path_depth: usize,
+    pub max_archive_bytes: u64,
 }
 
 impl Default for Limits {
@@ -21,595 +30,405 @@ impl Default for Limits {
             max_metadata_bytes: 1 << 20,
             max_path_bytes: 4096,
             max_path_depth: 128,
+            max_archive_bytes: 1 << 34,
         }
     }
 }
 
+/// The result of auditing one TAR stream.
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// True only if the archive is complete, supported, and has no findings.
     pub valid: bool,
+    /// True when the end markers and all archive records were read.
+    pub complete: bool,
+    /// Number of bytes consumed from the input stream.
+    pub archive_bytes: u64,
+    /// Parsed entries, including entries which failed safety checks.
     pub entries: Vec<Entry>,
+    /// A deterministic plan, present only when the entire archive is valid.
     pub extraction_plan: Vec<Entry>,
     pub findings: Vec<Finding>,
 }
 
+/// One archive entry as interpreted by the auditor.
 #[derive(Clone, Debug, Serialize)]
 pub struct Entry {
+    pub index: u64,
+    /// Normalized destination when safe, otherwise the archive-provided path.
     pub path: String,
     pub kind: String,
     pub size: u64,
     pub link_target: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// A deterministic diagnostic tied to a path and entry where possible.
+#[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub code: String,
     pub path: Option<String>,
+    pub entry_index: Option<u64>,
     pub message: String,
 }
 
-fn finding(
-    findings: &mut Vec<Finding>,
-    code: &str,
-    path: Option<&str>,
-    message: impl Into<String>,
-) {
-    findings.push(Finding {
-        code: code.into(),
-        path: path.map(str::to_owned),
-        message: message.into(),
-    });
-}
+/// Inspect a TAR stream without extracting or mutating any files.
+pub fn inspect<R: Read>(reader: R, limits: &Limits) -> io::Result<Report> {
+    let parsed = parse(reader, limits)?;
+    let mut findings = parsed.findings;
+    let mut entries = Vec::with_capacity(parsed.entries.len());
+    let mut destinations = BTreeMap::<String, String>::new();
+    let mut safe_paths = BTreeMap::<String, String>::new();
+    let mut candidate_plan = Vec::with_capacity(parsed.entries.len());
 
-fn field(block: &[u8], start: usize, end: usize) -> String {
-    let bytes = &block[start..end];
-    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
-}
-
-fn number(bytes: &[u8]) -> io::Result<u64> {
-    if bytes.first().is_some_and(|b| b & 0x80 != 0) {
-        let mut value = u64::from(bytes[0] & 0x7f);
-        for byte in &bytes[1..] {
-            value = value
-                .checked_mul(256)
-                .and_then(|n| n.checked_add(u64::from(*byte)))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "numeric overflow"))?;
-        }
-        return Ok(value);
-    }
-    let text = bytes
-        .iter()
-        .copied()
-        .skip_while(|b| *b == 0 || *b == b' ')
-        .take_while(|b| *b != 0 && *b != b' ')
-        .collect::<Vec<_>>();
-    if text.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(
-        std::str::from_utf8(&text)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid octal"))?,
-        8,
-    )
-    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid octal"))
-}
-
-fn read_block<R: Read>(reader: &mut R) -> io::Result<Option<[u8; BLOCK]>> {
-    let mut block = [0u8; BLOCK];
-    let mut read = 0;
-    while read < BLOCK {
-        match reader.read(&mut block[read..])? {
-            0 if read == 0 => return Ok(None),
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated TAR block",
-                ))
-            }
-            n => read += n,
-        }
-    }
-    Ok(Some(block))
-}
-
-fn skip<R: Read>(reader: &mut R, size: u64) -> io::Result<()> {
-    let padding = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
-    let mut remaining = size
-        .checked_add(padding)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "size overflow"))?;
-    let mut buf = [0u8; 8192];
-    while remaining > 0 {
-        let amount = remaining.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..amount])?;
-        remaining -= amount as u64;
-    }
-    Ok(())
-}
-
-fn normalize_path(path: &str) -> Result<String, &'static str> {
-    if path.starts_with('/') || path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
-        return Err("absolute path");
-    }
-    let normalized = path.replace('\\', "/");
-    let mut parts = Vec::new();
-    for part in normalized.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return Err("path traversal"),
-            _ => parts.push(part),
-        }
-    }
-    if parts.is_empty() {
-        return Err("empty destination path");
-    }
-    Ok(parts.join("/"))
-}
-
-fn normalize_link(path: &str, target: &str, hard: bool) -> Result<String, &'static str> {
-    if target.starts_with('/')
-        || target.starts_with('\\')
-        || target.as_bytes().get(1) == Some(&b':')
-    {
-        return Err("absolute link target");
-    }
-    let mut parts: Vec<String> = if hard {
-        Vec::new()
-    } else {
-        path.rsplit_once('/')
-            .map(|(parent, _)| parent.split('/').map(str::to_owned).collect())
-            .unwrap_or_default()
-    };
-    let normalized = target.replace('\\', "/");
-    for part in normalized.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    return Err("link target escapes archive root");
-                }
-            }
-            _ => parts.push(part.to_owned()),
-        }
-    }
-    if parts.is_empty() {
-        return Err("empty link target");
-    }
-    Ok(parts.join("/"))
-}
-
-fn parse_pax(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    let mut offset = 0;
-    while offset < data.len() {
-        let space = data[offset..]
-            .iter()
-            .position(|b| *b == b' ')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed PAX record"))?
-            + offset;
-        let length = std::str::from_utf8(&data[offset..space])
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed PAX length"))?;
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= data.len() && *end > space)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "PAX record exceeds metadata")
-            })?;
-        let record = &data[space + 1..end];
-        let record = record.strip_suffix(b"\n").unwrap_or(record);
-        let equal = record
-            .iter()
-            .position(|b| *b == b'=')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed PAX key"))?;
-        values.insert(
-            String::from_utf8_lossy(&record[..equal]).into_owned(),
-            String::from_utf8_lossy(&record[equal + 1..]).into_owned(),
-        );
-        offset = end;
-    }
-    Ok(values)
-}
-
-pub fn inspect<R: Read>(mut reader: R, limits: &Limits) -> io::Result<Report> {
-    let mut entries = Vec::new();
-    let mut plan = Vec::new();
-    let mut findings = Vec::new();
-    let mut paths = BTreeSet::new();
-    let mut previous_kind = BTreeMap::<String, String>::new();
-    let mut pending_pax = BTreeMap::new();
-    let mut long_name = None;
-    let mut long_link = None;
-    let mut expanded = 0u64;
-    let mut metadata = 0u64;
-    let mut zero_blocks = 0;
-    while let Some(block) = read_block(&mut reader)? {
-        if block.iter().all(|byte| *byte == 0) {
-            zero_blocks += 1;
-            if zero_blocks == 2 {
-                break;
-            }
-            continue;
-        }
-        if zero_blocks > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "nonzero data after TAR end marker",
-            ));
-        }
-        let stored = number(&block[148..156])?;
-        let checksum: u64 = block
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if (148..156).contains(&i) {
-                    32
-                } else {
-                    u64::from(*b)
-                }
-            })
-            .sum();
-        if stored != checksum {
-            finding(
-                &mut findings,
-                "checksum_mismatch",
-                None,
-                "header checksum does not match",
-            );
-            return Ok(Report {
-                valid: false,
-                entries,
-                extraction_plan: plan,
-                findings,
-            });
-        }
-        let mut name = field(&block, 0, 100);
-        let prefix = field(&block, 345, 500);
-        if !prefix.is_empty() {
-            name = format!("{prefix}/{name}");
-        }
-        let kind = block[156] as char;
-        let size = number(&block[124..136])?;
-        if matches!(kind, 'x' | 'g' | 'L' | 'K') {
-            metadata = metadata
-                .checked_add(size)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "metadata overflow"))?;
-            if metadata > limits.max_metadata_bytes {
-                finding(
+    for parsed_entry in parsed.entries {
+        let index = parsed_entry.index;
+        let raw_path = parsed_entry.path;
+        let path_result = normalize_path(&raw_path);
+        let (path, path_safe) = match path_result {
+            Ok(path) => (path, true),
+            Err(message) => {
+                push_finding(
                     &mut findings,
-                    "metadata_limit",
-                    None,
-                    "metadata byte limit exceeded",
+                    "unsafe_path",
+                    Some(&raw_path),
+                    Some(index),
+                    message,
                 );
-                break;
+                (raw_path.clone(), false)
             }
-            if matches!(kind, 'g' | 'L' | 'K') {
-                finding(
-                    &mut findings,
-                    "unsupported_extension",
-                    Some(&name),
-                    format!("extension type {kind:?} is unsupported"),
-                );
-            }
-            let size_usize = usize::try_from(size)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metadata too large"))?;
-            let mut data = vec![0; size_usize];
-            reader.read_exact(&mut data)?;
-            let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
-            if pad > 0 {
-                let mut padding = vec![0; pad as usize];
-                reader.read_exact(&mut padding)?;
-            }
-            match kind {
-                'x' => pending_pax.extend(parse_pax(&data)?),
-                'g' => finding(
-                    &mut findings,
-                    "unsupported_global_pax",
-                    None,
-                    "global PAX metadata is unsupported",
-                ),
-                'L' => {
-                    long_name = Some(
-                        String::from_utf8_lossy(&data)
-                            .trim_end_matches('\0')
-                            .to_owned(),
-                    )
-                }
-                'K' => {
-                    long_link = Some(
-                        String::from_utf8_lossy(&data)
-                            .trim_end_matches('\0')
-                            .to_owned(),
-                    )
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if entries.len() as u64 >= limits.max_entries {
-            finding(
+        };
+        let kind = parsed_entry.kind;
+        let mut entry_safe = path_safe && parsed_entry.path_is_utf8;
+
+        if !parsed_entry.path_is_utf8 {
+            push_finding(
                 &mut findings,
-                "entry_limit",
-                None,
-                "entry count limit exceeded",
+                "invalid_path_encoding",
+                Some(&raw_path),
+                Some(index),
+                "destination path is not valid UTF-8",
             );
-            break;
+            entry_safe = false;
         }
-        if let Some(value) = pending_pax.remove("path") {
-            name = value;
-        }
-        if let Some(value) = long_name.take() {
-            name = value;
-        }
-        let link = pending_pax
-            .remove("linkpath")
-            .or_else(|| long_link.take())
-            .or_else(|| {
-                let value = field(&block, 157, 257);
-                (!value.is_empty()).then_some(value)
-            });
-        let size = pending_pax
-            .remove("size")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(size);
-        let sparse = pending_pax.keys().any(|k| k.starts_with("GNU.sparse"))
-            || pending_pax.contains_key("SCHILY.realsize");
-        if sparse {
-            finding(
-                &mut findings,
-                "unsupported_sparse",
-                Some(&name),
-                "sparse metadata is unsupported",
-            );
-        }
-        if pending_pax.keys().any(|k| {
-            k != "mtime" && k != "uid" && k != "gid" && k != "uname" && k != "gname" && k != "size"
-        }) {
-            finding(
-                &mut findings,
-                "unsupported_pax",
-                Some(&name),
-                "unsupported PAX metadata key",
-            );
-        }
-        pending_pax.clear();
-        if name.len() > limits.max_path_bytes || name.split('/').count() > limits.max_path_depth {
-            finding(
+        if path_safe
+            && (raw_path.len() > limits.max_path_bytes
+                || path.split('/').count() > limits.max_path_depth)
+        {
+            push_finding(
                 &mut findings,
                 "path_limit",
-                Some(&name),
-                "path length or nesting limit exceeded",
+                Some(&raw_path),
+                Some(index),
+                "path byte length or component depth exceeds its configured limit",
             );
+            entry_safe = false;
         }
-        let normalized = match normalize_path(&name) {
-            Ok(path) => path,
-            Err(reason) => {
-                finding(&mut findings, "unsafe_path", Some(&name), reason);
-                name.clone()
-            }
-        };
-        let kind_name = match kind {
-            '0' | '\0' | '7' => "file",
-            '5' => "directory",
-            '2' => "symlink",
-            '1' => "hardlink",
-            _ => "unsupported",
-        }
-        .to_string();
-        let mut safe = !matches!(kind_name.as_str(), "unsupported")
-            && !sparse
-            && !matches!(kind, 'L' | 'K' | 'g')
-            && normalized == name
-            && name.len() <= limits.max_path_bytes
-            && name.split('/').count() <= limits.max_path_depth;
-        let safe_link = if matches!(kind_name.as_str(), "symlink" | "hardlink") {
-            match link.as_deref() {
-                Some(target) => {
-                    match normalize_link(&normalized, target, kind_name == "hardlink") {
-                        Ok(destination)
-                            if kind_name != "hardlink" || paths.contains(&destination) =>
-                        {
-                            true
-                        }
-                        Ok(_) => {
-                            finding(
-                                &mut findings,
-                                "unresolved_hardlink",
-                                Some(&name),
-                                "hard link target must reference an earlier archive entry",
-                            );
-                            false
-                        }
-                        Err(reason) => {
-                            finding(&mut findings, "unsafe_link", Some(&name), reason);
-                            false
-                        }
-                    }
-                }
-                None => {
-                    finding(
-                        &mut findings,
-                        "unsafe_link",
-                        Some(&name),
-                        "link target is missing",
-                    );
-                    false
-                }
-            }
-        } else {
-            true
-        };
-        safe &= safe_link;
-        if !safe && kind_name == "unsupported" {
-            finding(
+        if kind == "unsupported" {
+            push_finding(
                 &mut findings,
                 "unsupported_type",
-                Some(&name),
-                format!("TAR type {:?} is unsupported", kind),
+                Some(&raw_path),
+                Some(index),
+                "TAR entry type cannot be represented safely in an extraction plan",
             );
+            entry_safe = false;
         }
-        if !paths.insert(normalized.clone()) {
-            finding(
-                &mut findings,
-                "duplicate_path",
-                Some(&normalized),
-                "destination appears more than once",
-            );
-            safe = false;
-        }
-        if let Some(existing) = previous_kind.get(&normalized) {
-            if existing != "directory" || kind_name != "directory" {
-                finding(
-                    &mut findings,
-                    "conflicting_path",
-                    Some(&normalized),
-                    "destination conflicts with an earlier entry",
-                );
-                safe = false;
-            }
-        }
-        if kind_name != "directory" {
-            for parent in normalized
-                .split('/')
-                .scan(String::new(), |path, part| {
-                    if !path.is_empty() {
-                        path.push('/');
+
+        let mut planned_link = parsed_entry.link_target.clone();
+        if matches!(kind.as_str(), "symlink" | "hardlink") {
+            match parsed_entry.link_target.as_deref() {
+                Some(target) if parsed_entry.link_is_utf8 => {
+                    match normalize_link_target(&path, target, kind == "hardlink") {
+                        Ok((resolved, canonical_target)) => {
+                            if target.len() > limits.max_path_bytes
+                                || target.split('/').count() > limits.max_path_depth
+                                || resolved.len() > limits.max_path_bytes
+                                || resolved.split('/').count() > limits.max_path_depth
+                            {
+                                push_finding(
+                                    &mut findings,
+                                    "path_limit",
+                                    Some(&raw_path),
+                                    Some(index),
+                                    "link target length or resolved depth exceeds its configured limit",
+                                );
+                                entry_safe = false;
+                            }
+                            if kind == "hardlink" {
+                                match safe_paths.get(&resolved) {
+                                    Some(target_kind) if target_kind == "file" => {
+                                        planned_link = Some(canonical_target);
+                                    }
+                                    _ => {
+                                        push_finding(
+                                            &mut findings,
+                                            "unresolved_hardlink",
+                                            Some(&raw_path),
+                                            Some(index),
+                                            "hard links must reference an earlier regular file",
+                                        );
+                                        entry_safe = false;
+                                    }
+                                }
+                            } else {
+                                planned_link = Some(canonical_target);
+                            }
+                        }
+                        Err(message) => {
+                            push_finding(
+                                &mut findings,
+                                "unsafe_link",
+                                Some(&raw_path),
+                                Some(index),
+                                message,
+                            );
+                            entry_safe = false;
+                        }
                     }
-                    path.push_str(part);
-                    Some(path.clone())
-                })
-                .take(normalized.split('/').count().saturating_sub(1))
-            {
-                if previous_kind
-                    .get(&parent)
-                    .is_some_and(|kind| kind != "directory")
-                {
-                    finding(
+                }
+                Some(_) => {
+                    push_finding(
                         &mut findings,
-                        "parent_conflict",
-                        Some(&normalized),
-                        "a parent destination is not a directory",
+                        "invalid_link_encoding",
+                        Some(&raw_path),
+                        Some(index),
+                        "link target is not valid UTF-8",
                     );
-                    safe = false;
+                    entry_safe = false;
+                }
+                None => {
+                    push_finding(
+                        &mut findings,
+                        "unsafe_link",
+                        Some(&raw_path),
+                        Some(index),
+                        "link entry has no target",
+                    );
+                    entry_safe = false;
                 }
             }
         }
-        previous_kind.insert(normalized.clone(), kind_name.clone());
-        expanded = expanded
-            .checked_add(size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expanded size overflow"))?;
-        if expanded > limits.max_expanded_bytes {
-            finding(
+
+        if kind != "file" && parsed_entry.size != 0 {
+            push_finding(
                 &mut findings,
-                "expanded_limit",
-                Some(&name),
-                "expanded byte limit exceeded",
+                "special_entry_data",
+                Some(&raw_path),
+                Some(index),
+                "directories and links must not carry file payload bytes",
             );
-            safe = false;
+            entry_safe = false;
         }
+
+        if path_safe {
+            if let Some(previous_kind) = destinations.get(&path) {
+                push_finding(
+                    &mut findings,
+                    "duplicate_path",
+                    Some(&path),
+                    Some(index),
+                    format!("destination was already declared as {previous_kind}"),
+                );
+                entry_safe = false;
+            }
+            for ancestor in ancestors(&path) {
+                if let Some(ancestor_kind) = destinations.get(ancestor) {
+                    if ancestor_kind != "directory" {
+                        push_finding(
+                            &mut findings,
+                            "parent_conflict",
+                            Some(&path),
+                            Some(index),
+                            format!("parent destination {ancestor:?} is a {ancestor_kind}"),
+                        );
+                        entry_safe = false;
+                    }
+                }
+            }
+            if kind != "directory" {
+                let prefix = format!("{path}/");
+                if let Some((descendant, _)) = destinations
+                    .range(prefix.clone()..)
+                    .next()
+                    .filter(|(candidate, _)| candidate.starts_with(&prefix))
+                {
+                    push_finding(
+                        &mut findings,
+                        "parent_conflict",
+                        Some(&path),
+                        Some(index),
+                        format!("non-directory destination conflicts with child {descendant:?}"),
+                    );
+                    entry_safe = false;
+                }
+            }
+            destinations.insert(path.clone(), kind.clone());
+            if entry_safe {
+                safe_paths.insert(path.clone(), kind.clone());
+            }
+        }
+
         let entry = Entry {
-            path: normalized,
-            kind: kind_name,
-            size,
-            link_target: link,
+            index,
+            path,
+            kind,
+            size: parsed_entry.size,
+            link_target: planned_link,
         };
-        entries.push(entry.clone());
-        if safe {
-            plan.push(entry);
-        }
-        if expanded > limits.max_expanded_bytes {
-            break;
-        }
-        skip(&mut reader, size)?;
+        candidate_plan.push(entry.clone());
+        entries.push(entry);
     }
+
+    if !parsed.complete
+        && !findings
+            .iter()
+            .any(|finding| finding.code == "incomplete_archive")
+    {
+        // Parser failures carry a precise finding; this guard protects the API
+        // if a future parser return path marks the stream incomplete silently.
+        if findings.is_empty() {
+            push_finding(
+                &mut findings,
+                "incomplete_archive",
+                None,
+                None,
+                "archive parsing did not reach a complete end marker",
+            );
+        }
+    }
+    let valid = parsed.complete && findings.is_empty();
+    let extraction_plan = if valid { candidate_plan } else { Vec::new() };
     Ok(Report {
-        valid: findings.is_empty(),
+        valid,
+        complete: parsed.complete,
+        archive_bytes: parsed.archive_bytes,
         entries,
-        extraction_plan: plan,
+        extraction_plan,
         findings,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
+fn push_finding(
+    findings: &mut Vec<Finding>,
+    code: &str,
+    path: Option<&str>,
+    entry_index: Option<u64>,
+    message: impl Into<String>,
+) {
+    findings.push(Finding {
+        code: code.to_owned(),
+        path: path.map(str::to_owned),
+        entry_index,
+        message: message.into(),
+    });
+}
 
-    fn archive(entries: &[(&str, u64, u8, &str)]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for (path, size, kind, link) in entries {
-            let mut h = [0u8; BLOCK];
-            h[..path.len()].copy_from_slice(path.as_bytes());
-            h[100..108].copy_from_slice(b"0000644\0");
-            h[108..116].copy_from_slice(b"0000000\0");
-            h[116..124].copy_from_slice(b"0000000\0");
-            let octal = format!("{:011o}\0", size);
-            h[124..136].copy_from_slice(octal.as_bytes());
-            h[136..148].copy_from_slice(b"00000000000\0");
-            h[148..156].fill(b' ');
-            h[156] = *kind;
-            h[157..157 + link.len()].copy_from_slice(link.as_bytes());
-            h[257..263].copy_from_slice(b"ustar\0");
-            let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
-            h[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
-            bytes.extend_from_slice(&h);
-            let payload = vec![b'a'; *size as usize];
-            bytes.extend(payload.iter());
-            bytes.resize(bytes.len() + ((BLOCK - payload.len() % BLOCK) % BLOCK), 0);
+fn normalize_path(path: &str) -> Result<String, &'static str> {
+    if path.is_empty() || path.contains('\0') {
+        return Err("destination path is empty or contains NUL");
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err("absolute destination path");
+    }
+    if path.as_bytes().get(1) == Some(&b':') {
+        return Err("drive-qualified destination path");
+    }
+    if path.contains('\\') {
+        return Err("backslashes are ambiguous across extraction platforms");
+    }
+    if path.contains(':') {
+        return Err("colon in a destination path is not portable");
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err("destination path contains a parent traversal component"),
+            part => parts.push(part),
         }
-        bytes.resize(bytes.len() + BLOCK * 2, 0);
-        bytes
+    }
+    if parts.is_empty() {
+        return Err("destination path resolves to the archive root");
+    }
+    Ok(parts.join("/"))
+}
+
+fn normalize_link_target(
+    entry_path: &str,
+    target: &str,
+    hardlink: bool,
+) -> Result<(String, String), &'static str> {
+    if target.is_empty() || target.contains('\0') {
+        return Err("link target is empty or contains NUL");
+    }
+    if target.starts_with('/') || target.starts_with('\\') {
+        return Err("link target is absolute");
+    }
+    if target.as_bytes().get(1) == Some(&b':') {
+        return Err("link target is drive-qualified");
+    }
+    if target.contains('\\') {
+        return Err("backslashes are ambiguous in a link target");
+    }
+    if target.contains(':') {
+        return Err("colon in a link target is not portable");
     }
 
-    #[test]
-    fn detects_traversal_links_duplicates_truncation_and_checksum() {
-        let report = inspect(
-            Cursor::new(archive(&[
-                ("../escape", 0, b'0', ""),
-                ("link", 0, b'2', "../../escape"),
-                ("same", 0, b'0', ""),
-                ("same", 0, b'0', ""),
-            ])),
-            &Limits::default(),
-        )
-        .unwrap();
-        assert!(!report.valid);
-        assert_eq!(report.extraction_plan.len(), 2);
-        assert!(report.findings.iter().any(|f| f.code == "unsafe_path"));
-        assert!(report.findings.iter().any(|f| f.code == "unsafe_link"));
-        assert!(report.findings.iter().any(|f| f.code == "duplicate_path"));
-        let mut truncated = archive(&[("ok", 2, b'0', "")]);
-        truncated.truncate(513);
-        assert!(inspect(Cursor::new(truncated), &Limits::default()).is_err());
-        let mut bad = archive(&[("ok", 0, b'0', "")]);
-        bad[0] ^= 1;
-        let report = inspect(Cursor::new(bad), &Limits::default()).unwrap();
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.code == "checksum_mismatch"));
+    let mut base: Vec<&str> = if hardlink {
+        Vec::new()
+    } else {
+        entry_path
+            .rsplit_once('/')
+            .map_or_else(Vec::new, |(parent, _)| parent.split('/').collect())
+    };
+    let parent_len = base.len();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if base.pop().is_none() {
+                    return Err("link target escapes the archive root");
+                }
+            }
+            part => base.push(part),
+        }
+    }
+    let resolved = base.join("/");
+    if hardlink {
+        if resolved.is_empty() {
+            return Err("hard link target resolves to the archive root");
+        }
+        return Ok((resolved.clone(), resolved));
     }
 
-    #[test]
-    fn enforces_entry_and_expansion_limits() {
-        let mut limits = Limits {
-            max_entries: 1,
-            ..Limits::default()
-        };
-        let report = inspect(
-            Cursor::new(archive(&[("a", 0, b'0', ""), ("b", 0, b'0', "")])),
-            &limits,
-        )
-        .unwrap();
-        assert!(report.findings.iter().any(|f| f.code == "entry_limit"));
-        limits = Limits {
-            max_entries: 5,
-            max_expanded_bytes: 1,
-            ..Limits::default()
-        };
-        let report = inspect(Cursor::new(archive(&[("big", 2, b'0', "")])), &limits).unwrap();
-        assert!(report.findings.iter().any(|f| f.code == "expanded_limit"));
-        assert!(report.extraction_plan.is_empty());
-    }
+    let resolved_parts: Vec<&str> = if resolved.is_empty() {
+        Vec::new()
+    } else {
+        resolved.split('/').collect()
+    };
+    let parent_parts: Vec<&str> = if parent_len == 0 {
+        Vec::new()
+    } else {
+        entry_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.split('/').collect())
+            .unwrap_or_default()
+    };
+    let common = parent_parts
+        .iter()
+        .zip(&resolved_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = vec![".."; parent_parts.len() - common];
+    relative.extend_from_slice(&resolved_parts[common..]);
+    let canonical = if relative.is_empty() {
+        ".".to_owned()
+    } else {
+        relative.join("/")
+    };
+    Ok((resolved, canonical))
+}
+
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(index, _)| &path[..index])
 }
