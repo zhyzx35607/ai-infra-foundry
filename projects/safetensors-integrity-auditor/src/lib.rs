@@ -1,12 +1,13 @@
 use serde::de::{MapAccess, Visitor};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-struct Header(Vec<(String, Value)>);
+struct Header(Vec<(String, Box<RawValue>)>);
 
-impl<'de> serde::Deserialize<'de> for Header {
+impl<'de> Deserialize<'de> for Header {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -62,6 +63,8 @@ pub struct Diagnostic {
     pub file: Option<String>,
     pub tensor: Option<String>,
     pub byte_offset: Option<u64>,
+    /// Absolute file byte interval `[start, end)` when the finding concerns a range.
+    pub byte_range: Option<[u64; 2]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +100,25 @@ fn diagnostic(
         file,
         tensor,
         byte_offset,
+        byte_range: None,
+    }
+}
+
+fn range_diagnostic(
+    code: &'static str,
+    message: impl Into<String>,
+    file: Option<String>,
+    tensor: Option<String>,
+    byte_offset: Option<u64>,
+    byte_range: [u64; 2],
+) -> Diagnostic {
+    Diagnostic {
+        code,
+        message: message.into(),
+        file,
+        tensor,
+        byte_offset,
+        byte_range: Some(byte_range),
     }
 }
 
@@ -137,43 +159,119 @@ fn nesting_depth(bytes: &[u8]) -> usize {
     maximum
 }
 
-fn object_key_offsets(bytes: &[u8]) -> BTreeMap<String, usize> {
-    let mut offsets = BTreeMap::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        let mut escaped = false;
-        while i < bytes.len() {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == b'"' {
-                break;
-            }
-            i += 1;
-        }
-        if i >= bytes.len() {
+fn skip_string(bytes: &[u8], index: &mut usize) {
+    *index += 1;
+    let mut escaped = false;
+    while *index < bytes.len() {
+        let byte = bytes[*index];
+        *index += 1;
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
             break;
         }
-        let end = i;
-        i += 1;
-        let mut colon = i;
-        while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
-            colon += 1;
-        }
-        if colon < bytes.len() && bytes[colon] == b':' {
-            if let Ok(key) = serde_json::from_slice::<String>(&bytes[start..=end]) {
-                offsets.entry(key).or_insert(start);
+    }
+}
+
+fn skip_value(bytes: &[u8], index: &mut usize) {
+    if *index >= bytes.len() {
+        return;
+    }
+    if bytes[*index] == b'"' {
+        skip_string(bytes, index);
+        return;
+    }
+    if bytes[*index] == b'{' || bytes[*index] == b'[' {
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        while *index < bytes.len() {
+            let byte = bytes[*index];
+            *index += 1;
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = false;
+                }
+            } else if byte == b'"' {
+                quoted = true;
+            } else if byte == b'{' || byte == b'[' {
+                depth += 1;
+            } else if byte == b'}' || byte == b']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
             }
         }
+        return;
+    }
+    while *index < bytes.len()
+        && !bytes[*index].is_ascii_whitespace()
+        && bytes[*index] != b','
+        && bytes[*index] != b'}'
+    {
+        *index += 1;
+    }
+}
+
+fn object_key_offsets(bytes: &[u8]) -> BTreeMap<String, Vec<usize>> {
+    let mut offsets = BTreeMap::<String, Vec<usize>>::new();
+    let mut index = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'{') {
+        return offsets;
+    }
+    index += 1;
+    loop {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b',') {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] == b'}' || bytes[index] != b'"' {
+            break;
+        }
+        let start = index;
+        skip_string(bytes, &mut index);
+        let Some(key) = bytes
+            .get(start..index)
+            .and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+        else {
+            break;
+        };
+        offsets.entry(key).or_default().push(start);
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b':') {
+            break;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        skip_value(bytes, &mut index);
     }
     offsets
+}
+
+fn json_error_offset(header: &[u8], line: usize, column: usize) -> u64 {
+    let mut offset = 0usize;
+    for _ in 1..line {
+        let Some(relative) = header[offset..].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        offset = offset.saturating_add(relative).saturating_add(1);
+    }
+    (8usize
+        .saturating_add(offset)
+        .saturating_add(column.saturating_sub(1))) as u64
 }
 
 pub fn inspect(data: &[u8], file: Option<&str>, limits: Limits) -> Report {
@@ -302,7 +400,7 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
                 format!("invalid header JSON: {error}"),
                 file_name,
                 None,
-                Some(8 + error.column().saturating_sub(1) as u64),
+                Some(json_error_offset(header, error.line(), error.column())),
             ));
             return Report {
                 file_size,
@@ -334,10 +432,30 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
     let key_offsets = object_key_offsets(header);
     let mut ranges: Vec<(u64, u64, String)> = Vec::new();
     let mut names = BTreeSet::new();
+    let mut metadata_seen = false;
+    let mut key_occurrences = BTreeMap::<String, usize>::new();
     let mut count = 0usize;
-    for (name, value) in parsed.0 {
+    for (name, raw_value) in parsed.0 {
+        let occurrence = key_occurrences.entry(name.clone()).or_default();
+        let key_offset = key_offsets
+            .get(&name)
+            .and_then(|offsets| offsets.get(*occurrence))
+            .copied()
+            .unwrap_or(0);
+        *occurrence += 1;
+        let provenance = Some(8 + key_offset as u64);
         if name == "__metadata__" {
-            let metadata_bytes = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
+            if metadata_seen {
+                diagnostics.push(diagnostic(
+                    "duplicate_metadata",
+                    "header contains more than one __metadata__ entry",
+                    file_name.clone(),
+                    None,
+                    provenance,
+                ));
+            }
+            metadata_seen = true;
+            let metadata_bytes = raw_value.get().len();
             if metadata_bytes > limits.max_metadata_bytes {
                 diagnostics.push(diagnostic(
                     "metadata_too_large",
@@ -347,12 +465,32 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
                     ),
                     file_name.clone(),
                     None,
-                    Some(8 + key_offsets.get(&name).copied().unwrap_or(0) as u64),
+                    provenance,
                 ));
+                continue;
+            }
+            match serde_json::from_str::<Value>(raw_value.get()) {
+                Ok(Value::Object(metadata)) => {
+                    if metadata.values().any(|value| !value.is_string()) {
+                        diagnostics.push(diagnostic(
+                            "invalid_metadata",
+                            "metadata values must be strings",
+                            file_name.clone(),
+                            None,
+                            provenance,
+                        ));
+                    }
+                }
+                _ => diagnostics.push(diagnostic(
+                    "invalid_metadata",
+                    "metadata must be an object of string values",
+                    file_name.clone(),
+                    None,
+                    provenance,
+                )),
             }
             continue;
         }
-        let provenance = Some(8 + key_offsets.get(&name).copied().unwrap_or(0) as u64);
         count += 1;
         if count > limits.max_tensors {
             diagnostics.push(diagnostic(
@@ -364,6 +502,15 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
             ));
             break;
         }
+        if name.is_empty() || name.chars().any(char::is_control) {
+            diagnostics.push(diagnostic(
+                "invalid_tensor_name",
+                "tensor name must be nonempty and contain no control characters",
+                file_name.clone(),
+                Some(name.clone()),
+                provenance,
+            ));
+        }
         if !names.insert(name.clone()) {
             diagnostics.push(diagnostic(
                 "duplicate_tensor_name",
@@ -373,6 +520,19 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
                 provenance,
             ));
         }
+        let value: Value = match serde_json::from_str(raw_value.get()) {
+            Ok(value) => value,
+            Err(error) => {
+                diagnostics.push(diagnostic(
+                    "invalid_tensor",
+                    format!("invalid tensor descriptor: {error}"),
+                    file_name.clone(),
+                    Some(name.clone()),
+                    provenance,
+                ));
+                continue;
+            }
+        };
         let Some(desc) = value.as_object() else {
             diagnostics.push(diagnostic(
                 "invalid_tensor",
@@ -445,27 +605,23 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
             ));
             continue;
         };
+        let absolute_range = [
+            (header_end as u64).saturating_add(start),
+            (header_end as u64).saturating_add(end),
+        ];
         if start > end || end > data_size {
-            diagnostics.push(diagnostic(
+            diagnostics.push(range_diagnostic(
                 "offset_out_of_bounds",
                 format!("range [{start}, {end}) exceeds data region of {data_size} bytes"),
                 file_name.clone(),
                 Some(name.clone()),
-                provenance,
-            ));
-        }
-        if start % size != 0 {
-            diagnostics.push(diagnostic(
-                "misaligned_offset",
-                format!("start offset {start} is not aligned to dtype size {size}"),
-                file_name.clone(),
-                Some(name.clone()),
-                provenance,
+                Some(absolute_range[0]),
+                absolute_range,
             ));
         }
         if let Some(expected) = expected {
             if end.saturating_sub(start) != expected {
-                diagnostics.push(diagnostic(
+                diagnostics.push(range_diagnostic(
                     "size_mismatch",
                     format!(
                         "range contains {} bytes but shape and dtype require {expected}",
@@ -473,11 +629,14 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
                     ),
                     file_name.clone(),
                     Some(name.clone()),
-                    provenance,
+                    Some(absolute_range[0]),
+                    absolute_range,
                 ));
             }
         }
-        ranges.push((start, end, name.clone()));
+        if start <= end && end <= data_size {
+            ranges.push((start, end, name.clone()));
+        }
         tensors.push(TensorInfo {
             name: name.clone(),
             dtype: dtype.to_owned(),
@@ -490,32 +649,48 @@ pub fn inspect_sized(data: &[u8], file_size: u64, file: Option<&str>, limits: Li
     ranges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut covered = 0u64;
     for (start, end, name) in ranges {
-        if start < covered {
-            diagnostics.push(diagnostic(
+        if start < covered && start != end {
+            let overlap_end = end.min(covered);
+            let overlap_range = [
+                (header_end as u64).saturating_add(start),
+                (header_end as u64).saturating_add(overlap_end),
+            ];
+            diagnostics.push(range_diagnostic(
                 "overlap",
                 format!("tensor range begins at {start}, before prior coverage ends at {covered}"),
                 file_name.clone(),
                 Some(name),
-                Some(8),
+                Some(overlap_range[0]),
+                overlap_range,
             ));
         } else if start > covered {
-            diagnostics.push(diagnostic(
+            let gap_range = [
+                (header_end as u64).saturating_add(covered),
+                (header_end as u64).saturating_add(start),
+            ];
+            diagnostics.push(range_diagnostic(
                 "data_gap",
                 format!("unclaimed data bytes [{covered}, {start})"),
                 file_name.clone(),
                 None,
-                Some(header_end as u64 + covered),
+                Some(gap_range[0]),
+                gap_range,
             ));
         }
         covered = covered.max(end);
     }
     if covered < data_size {
-        diagnostics.push(diagnostic(
+        let gap_range = [
+            (header_end as u64).saturating_add(covered),
+            (header_end as u64).saturating_add(data_size),
+        ];
+        diagnostics.push(range_diagnostic(
             "data_gap",
             format!("unclaimed data bytes [{covered}, {data_size})"),
             file_name.clone(),
             None,
-            Some(header_end as u64 + covered),
+            Some(gap_range[0]),
+            gap_range,
         ));
     }
     tensors.sort_by(|a, b| a.name.cmp(&b.name));

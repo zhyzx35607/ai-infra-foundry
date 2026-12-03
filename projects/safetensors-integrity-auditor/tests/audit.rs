@@ -15,15 +15,22 @@ fn validates_full_coverage_and_rejects_overlaps_and_oversized_header() {
         &[0; 8],
     );
     assert!(inspect(&good, None, Limits::default()).valid);
-    let bad = file(
-        r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}}"#,
-        &[0; 3],
-    );
+    let overlap_header = r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}}"#;
+    let bad = file(overlap_header, &[0; 3]);
     let report = inspect(&bad, Some("fixture.safetensors"), Limits::default());
-    assert!(report
+    let overlap = report
         .diagnostics
         .iter()
-        .any(|item| item.code == "overlap" && item.file.as_deref() == Some("fixture.safetensors")));
+        .find(|item| item.code == "overlap" && item.file.as_deref() == Some("fixture.safetensors"))
+        .unwrap();
+    assert_eq!(overlap.tensor.as_deref(), Some("b"));
+    assert_eq!(
+        overlap.byte_range,
+        Some([
+            (8 + overlap_header.len() + 1) as u64,
+            (8 + overlap_header.len() + 2) as u64,
+        ])
+    );
     let rejected = inspect(
         &good,
         None,
@@ -33,14 +40,65 @@ fn validates_full_coverage_and_rejects_overlaps_and_oversized_header() {
         },
     );
     assert_eq!(rejected.diagnostics[0].code, "header_too_large");
-    let duplicate = file(
-        r#"{"same":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"same":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
-        &[0; 2],
-    );
-    assert!(inspect(&duplicate, None, Limits::default())
+    let duplicate_header = r#"{"same":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"same":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#;
+    let duplicate = file(duplicate_header, &[0; 2]);
+    let duplicate_report = inspect(&duplicate, None, Limits::default());
+    let finding = duplicate_report
         .diagnostics
         .iter()
-        .any(|item| item.code == "duplicate_tensor_name"));
+        .find(|item| item.code == "duplicate_tensor_name")
+        .unwrap();
+    assert_eq!(
+        finding.byte_offset,
+        Some((8 + duplicate_header.rfind("\"same\"").unwrap()) as u64)
+    );
+
+    let empty_name = file(
+        r#"{"":{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#,
+        &[],
+    );
+    assert!(inspect(&empty_name, None, Limits::default())
+        .diagnostics
+        .iter()
+        .any(|item| item.code == "invalid_tensor_name"));
+
+    let out_of_bounds = file(
+        r#"{"x":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}}"#,
+        &[0; 2],
+    );
+    assert!(inspect(&out_of_bounds, None, Limits::default())
+        .diagnostics
+        .iter()
+        .any(|item| item.code == "offset_out_of_bounds"));
+}
+
+#[test]
+fn accepts_unaligned_byte_ranges_and_bounds_metadata_as_encoded() {
+    let unaligned = file(
+        r#"{"byte":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"float":{"dtype":"F32","shape":[1],"data_offsets":[1,5]}}"#,
+        &[0; 5],
+    );
+    assert!(inspect(&unaligned, None, Limits::default()).valid);
+
+    let encoded_metadata = file(r#"{"__metadata__":{"key":"\u0061"}}"#, &[]);
+    let limited = inspect(
+        &encoded_metadata,
+        None,
+        Limits {
+            max_metadata_bytes: 10,
+            ..Limits::default()
+        },
+    );
+    assert!(limited
+        .diagnostics
+        .iter()
+        .any(|finding| finding.code == "metadata_too_large"));
+
+    let invalid_metadata = file(r#"{"__metadata__":{"key":1}}"#, &[]);
+    assert!(inspect(&invalid_metadata, None, Limits::default())
+        .diagnostics
+        .iter()
+        .any(|finding| finding.code == "invalid_metadata"));
 }
 
 #[test]
