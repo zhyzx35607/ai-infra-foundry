@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "tokens": [
+    {"token": "a", "id": 0},
+    {"token": "b", "id": 1}
+  ],
+  "merges": [
+    {"left": "a", "right": "b", "rank": 0}
+  ]
+}
