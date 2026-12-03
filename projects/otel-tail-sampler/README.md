@@ -1,37 +1,53 @@
-# OTLP tail sampler
+# OpenTelemetry tail sampler
 
-`otel-tail-sampler` accepts OTLP/HTTP protobuf trace exports at `/v1/traces`, buffers spans by trace ID, and makes one sampling decision per trace. Kept traces are forwarded as OTLP/HTTP protobuf to the configured upstream. It uses only the Go standard library.
+This project contains a bounded trace-level sampling engine and a JSONL replay
+CLI in Rust, alongside the existing Go OTLP/HTTP sampler. The Rust engine buffers
+spans by trace ID, then makes one deterministic decision for the assembled trace.
+Error, trace-duration, attribute, and seeded probabilistic policies are
+evaluated in that precedence order. Trace duration is the greatest observed
+span end minus the earliest observed span start. Every decision includes the
+result and explanation for each policy.
 
-Build and validate configuration:
+The replay CLI accepts one span JSON object per line. Timestamps are integer
+milliseconds: `start_ms` and `end_ms` describe the span interval, and
+`event_time_ms` describes when the sampler received it. Trace IDs are 32 hex
+characters; span and parent span IDs are 16 hex characters. `status: 2` denotes
+an OpenTelemetry error. Example:
 
-```sh
-go test ./...
-go run ./cmd/otel-tail-sampler -validate -max-traces 10000 -max-bytes 67108864 -max-trace-bytes 1048576
+```json
+{"trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","start_ms":10,"end_ms":15,"event_time_ms":20,"status":2,"attributes":{"service":"checkout"}}
 ```
 
-Run the proxy with an OTLP/HTTP receiver as upstream:
+Run a replay from a file or standard input:
 
 ```sh
-go run ./cmd/otel-tail-sampler -listen :4318 -upstream http://collector:4318 -keep-errors -latency 500ms -keep-status 2 -keep-attribute tier=gold
+cargo run --offline --manifest-path projects/otel-tail-sampler/Cargo.toml -- \
+  --input projects/otel-tail-sampler/fixtures/error.jsonl \
+  --max-traces 10000 --max-buffered-bytes 67108864 \
+  --max-spans-per-trace 1000 --idle-timeout-ms 5000 \
+  --latency-threshold-ms 500 --attribute service=checkout \
+  --sample-rate 0.05 --seed 335
 ```
 
-Policy predicates compose with OR: an error span, configured status code, longest span duration at or above `-latency`, any matching `-keep-attribute key=value`, matching root-span `-keep-root-attribute key=value`, or deterministic trace-ID sampling with `-sample-rate 0.05 -seed 335` keeps the complete trace. Probabilistic sampling is stable across process restarts for a given seed. Traces without a matching policy are dropped when their idle timeout expires; the decision hook reports policy keep/drop, incomplete-timeout, shutdown, or overflow reasons. `/metrics` exposes Prometheus text counters and current buffered trace/byte gauges.
+Each decision is emitted as JSONL with a trace-level reason and per-policy
+explanations. A final summary reports retained and dropped traces, received
+spans, memory-pressure evictions, and any remaining buffer usage. When a trace
+is idle for the configured timeout, the sampler evaluates the spans it has
+received so far and marks the decision as incomplete. At end of input, buffered
+traces are evaluated as an explicit shutdown flush.
 
-`-max-traces`, `-max-bytes`, and `-max-trace-bytes` bound all trace state. `-overflow oldest` evicts the globally oldest incomplete trace; `-overflow drop-newest` rejects the most recently observed trace. A trace exceeding its own byte limit is dropped as a whole. SIGINT/SIGTERM stops accepting requests and flushes buffered traces through the same policies within the shutdown deadline; unmatched traces are counted as shutdown drops. Requests are limited to 16 MiB.
+The engine bounds the number of buffered traces, total accounted span bytes,
+spans per trace, and idle lifetime. Capacity pressure deterministically evicts
+the oldest buffered trace, breaking timestamp ties by trace ID. A single trace
+that exceeds its span or byte bound is dropped as a whole. Trace decisions and
+fallback sampling are stable for a given seed and trace ID.
 
-The concurrent local load sender accepts `-url`, `-requests`, and `-concurrency`:
+Verify the Rust crate and strict lints with:
 
 ```sh
-go run ./cmd/load -url http://127.0.0.1:4318/v1/traces -requests 500 -concurrency 16
+cargo test --manifest-path projects/otel-tail-sampler/Cargo.toml --offline
+cargo clippy --manifest-path projects/otel-tail-sampler/Cargo.toml --offline --all-targets -- -D warnings
 ```
 
-`ReadJSONL` reads offline span records, one JSON object per line. Required fields are `trace_id` (32 hex characters), `span_id` (16 hex characters), `start` and `end` (RFC3339Nano); `parent_span_id`, `status` (OTel status code), and string `attributes` are optional. A zero/missing parent span ID marks the root. Invalid IDs, timestamps, and reversed intervals are rejected with line numbers.
-
-Run the seeded benchmark twice to compare deterministic decision summaries. Timing is informational and naturally varies; retained distribution and counts must match:
-
-```sh
-go run ./cmd/bench -seed 335 -traces 10000 > run1.json
-go run ./cmd/bench -seed 335 -traces 10000 > run2.json
-```
-
-The JSON summary reports decision latency, buffered-byte high-water mark, and retained trace span-count distribution. Buffer bounds, expiry, late arrivals (which form a new trace after expiry), and all-or-none forwarding are covered by tests.
+The Go OTLP/HTTP proxy remains available through `go test ./...` and
+`go run ./cmd/otel-tail-sampler`; see its flags in that command's `--help` output.

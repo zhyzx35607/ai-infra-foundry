@@ -1,0 +1,2 @@
+{"trace_id":"55555555555555555555555555555555","span_id":"eeeeeeeeeeeeeeee","parent_span_id":"ffffffffffffffff","start_ms":100,"end_ms":180,"event_time_ms":1,"status":0,"attributes":{"tier":"gold"}}
+{"trace_id":"55555555555555555555555555555555","span_id":"ffffffffffffffff","start_ms":90,"end_ms":110,"event_time_ms":2,"status":0,"attributes":{"service":"checkout"}}

@@ -1,0 +1,9 @@
+[package]
+name = "otel-tail-sampler"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic bounded OpenTelemetry trace tail sampler"
+
+[[bin]]
+name = "otel-tail-sampler"
+path = "src/main.rs"

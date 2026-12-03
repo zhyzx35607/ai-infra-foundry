@@ -1,0 +1,2 @@
+{"trace_id":"22222222222222222222222222222222","span_id":"bbbbbbbbbbbbbbbb","start_ms":100,"end_ms":225,"event_time_ms":1,"status":0,"attributes":{"operation":"query"}}
+{"trace_id":"22222222222222222222222222222222","span_id":"cccccccccccccccc","parent_span_id":"bbbbbbbbbbbbbbbb","start_ms":225,"end_ms":350,"event_time_ms":2,"status":0,"attributes":{"operation":"database"}}
