@@ -11,8 +11,14 @@ cargo run --offline --manifest-path projects/rust-abi-auditor/Cargo.toml -- comp
 
 Capture writes a normalized JSON inventory. Compare emits JSON with added, removed, and changed symbols, severity, and evidence. Exit status is 0 for compatible changes, 1 for breaking changes, and 2 for input or command errors.
 
-The portable JSON inventory format is an object with `format`, optional `architecture`, and `exports`. Each export has `name`, `visibility`, and optional `binding`, `symbol_type`, `calling_convention`, `version`, `version_default`, and `size` fields. `version_default` is a boolean for versioned ELF exports and null when the input has no default-version metadata.
+The portable JSON inventory format is an object with `format`, optional `architecture`, and `exports`. Each export has `name`, `visibility`, and optional `binding`, `symbol_type`, `calling_convention`, `version`, `version_default`, and `size` fields. `version_default` is a boolean for versioned ELF exports and null when the input has no default-version metadata. Captured exports are sorted by name and version, and unspecified metadata is emitted explicitly as null. A null default-version status means unknown; it is compared only when both inventories provide a value.
 
 Removed exports, architecture changes, calling-convention or symbol-type changes, symbol-version changes, binding changes, and data-symbol size changes are reported as breaking. Added exports are informational. Visibility changes and size changes without enough type metadata are warnings. Function size changes alone are ignored.
 
-Run the library and CLI tests with `cargo test --offline --manifest-path projects/rust-abi-auditor/Cargo.toml`.
+Check formatting, tests, and strict linting with:
+
+```sh
+cargo fmt --manifest-path projects/rust-abi-auditor/Cargo.toml -- --check
+cargo test --locked --offline --manifest-path projects/rust-abi-auditor/Cargo.toml
+cargo clippy --locked --offline --manifest-path projects/rust-abi-auditor/Cargo.toml --all-targets -- -D warnings
+```

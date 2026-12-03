@@ -140,17 +140,21 @@ pub fn inventory_from_json(value: json::Value) -> Result<Inventory, AuditError> 
         });
     }
     let mut identities = BTreeSet::new();
-    if exports.iter().any(|export| {
-        !identities.insert((
-            export.name.as_str(),
-            export.version.as_deref(),
-            export.version_default,
-        ))
-    }) {
+    if exports
+        .iter()
+        .any(|export| !identities.insert((export.name.as_str(), export.version.as_deref())))
+    {
         return Err(AuditError(
             "inventory contains duplicate symbol names with the same version".into(),
         ));
     }
+    exports.sort_by(|left, right| {
+        (&left.name, &left.version, left.version_default).cmp(&(
+            &right.name,
+            &right.version,
+            right.version_default,
+        ))
+    });
     Ok(Inventory {
         format,
         architecture,
@@ -229,7 +233,7 @@ pub mod json {
             while self
                 .bytes
                 .get(self.pos)
-                .is_some_and(u8::is_ascii_whitespace)
+                .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
             {
                 self.pos += 1;
             }
@@ -746,11 +750,10 @@ fn normalize_elf_exports(mut exports: Vec<Export>) -> Result<Vec<Export>, AuditE
         ))
     });
     exports.dedup_by(|left, right| left == right);
-    if exports.windows(2).any(|pair| {
-        pair[0].name == pair[1].name
-            && pair[0].version == pair[1].version
-            && pair[0].version_default == pair[1].version_default
-    }) {
+    if exports
+        .windows(2)
+        .any(|pair| pair[0].name == pair[1].name && pair[0].version == pair[1].version)
+    {
         return Err(AuditError(
             "ELF contains duplicate exported symbols with the same version".into(),
         ));
@@ -1357,7 +1360,7 @@ pub fn compare(baseline: &Inventory, candidate: &Inventory) -> Comparison {
     for name in names {
         let old_versions = before.get(name);
         let new_versions = after.get(name);
-        let versions: BTreeSet<(Option<&str>, Option<bool>)> = old_versions
+        let versions: BTreeSet<Option<&str>> = old_versions
             .into_iter()
             .flat_map(|exports| exports.keys().copied())
             .chain(
@@ -1433,7 +1436,7 @@ pub fn compare(baseline: &Inventory, candidate: &Inventory) -> Comparison {
     }
 }
 
-type ExportVersions<'a> = BTreeMap<(Option<&'a str>, Option<bool>), &'a Export>;
+type ExportVersions<'a> = BTreeMap<Option<&'a str>, &'a Export>;
 type ExportsByName<'a> = BTreeMap<&'a str, ExportVersions<'a>>;
 
 fn exports_by_name(exports: &[Export]) -> ExportsByName<'_> {
@@ -1442,7 +1445,7 @@ fn exports_by_name(exports: &[Export]) -> ExportsByName<'_> {
         result
             .entry(export.name.as_str())
             .or_insert_with(BTreeMap::new)
-            .insert((export.version.as_deref(), export.version_default), export);
+            .insert(export.version.as_deref(), export);
     }
     result
 }
@@ -1633,14 +1636,25 @@ mod tests {
     #[test]
     fn json_inventory_round_trips_abi_metadata() {
         let parsed = inventory(
-            br#"{"unused":-1.25e+3,"exports":[{"name":"api","calling_convention":"C","version":"LIB_1","version_default":true}]}"#,
+            br#"{"unused":-1.25e+3,"exports":[{"name":"z"},{"name":"api","calling_convention":"C","version":"LIB_1","version_default":true},{"name":"api","version":"LIB_0"}]}"#,
         )
         .unwrap();
-        assert_eq!(parsed.exports[0].calling_convention.as_deref(), Some("C"));
-        assert_eq!(parsed.exports[0].version.as_deref(), Some("LIB_1"));
-        assert_eq!(parsed.exports[0].version_default, Some(true));
+        assert_eq!(parsed.exports[0].name, "api");
+        assert_eq!(parsed.exports[0].version.as_deref(), Some("LIB_0"));
+        assert_eq!(parsed.exports[1].calling_convention.as_deref(), Some("C"));
+        assert_eq!(parsed.exports[1].version_default, Some(true));
+        assert_eq!(parsed.exports[2].name, "z");
+        assert_eq!(parsed.exports[2].visibility, "default");
         let encoded = inventory_json(&parsed);
         assert_eq!(inventory(encoded.as_bytes()).unwrap(), parsed);
+        assert!(encoded.contains("\"binding\":null"));
+        assert!(encoded.contains("\"version_default\":null"));
+    }
+
+    #[test]
+    fn json_rejects_nonstandard_whitespace() {
+        assert!(json::parse(b"\x0bnull").is_err());
+        assert!(json::parse(b"\x0cnull").is_err());
     }
 
     #[test]
@@ -1704,10 +1718,34 @@ mod tests {
 
     #[test]
     fn duplicate_json_symbol_identity_is_rejected() {
-        let result = inventory(br#"{"exports":[{"name":"api"},{"name":"api"}]}"#);
+        let result = inventory(
+            br#"{"exports":[{"name":"api","version":"LIB_1","version_default":true},{"name":"api","version":"LIB_1","version_default":false}]}"#,
+        );
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("duplicate symbol names"));
+    }
+
+    #[test]
+    fn unknown_version_default_metadata_does_not_split_symbol_identity() {
+        let mut before = export("api");
+        before.version = Some("LIB_1".into());
+        let mut after = before.clone();
+        after.version_default = Some(true);
+        let report = compare(
+            &Inventory {
+                format: "ELF64".into(),
+                architecture: None,
+                exports: vec![before],
+            },
+            &Inventory {
+                format: "ELF64".into(),
+                architecture: None,
+                exports: vec![after],
+            },
+        );
+        assert!(report.compatible);
+        assert!(report.changes.is_empty());
     }
 }

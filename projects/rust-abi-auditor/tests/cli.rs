@@ -132,7 +132,11 @@ fn cli_distinguishes_compatible_and_breaking_inventory_changes() {
         .output()
         .unwrap();
     assert_eq!(compatible_run.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&compatible_run.stdout).contains("\"compatible\": true"));
+    let compatible_json = rust_abi_auditor::json::parse(&compatible_run.stdout).unwrap();
+    assert_eq!(
+        compatible_json.object().unwrap().get("compatible"),
+        Some(&rust_abi_auditor::json::Value::Bool(true))
+    );
 
     let breaking_run = Command::new(binary)
         .args(["compare"])
@@ -141,7 +145,17 @@ fn cli_distinguishes_compatible_and_breaking_inventory_changes() {
         .output()
         .unwrap();
     assert_eq!(breaking_run.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&breaking_run.stdout).contains("\"severity\":\"breaking\""));
+    let breaking_json = rust_abi_auditor::json::parse(&breaking_run.stdout).unwrap();
+    let changes = breaking_json
+        .object()
+        .unwrap()
+        .get("changes")
+        .and_then(rust_abi_auditor::json::Value::array)
+        .unwrap();
+    assert_eq!(
+        changes[0].object().unwrap().get("severity"),
+        Some(&rust_abi_auditor::json::Value::String("breaking".into()))
+    );
 
     for path in [baseline, compatible, breaking] {
         fs::remove_file(path).unwrap();
@@ -150,6 +164,8 @@ fn cli_distinguishes_compatible_and_breaking_inventory_changes() {
 
 #[test]
 fn capture_normalizes_portable_inventory() {
+    use rust_abi_auditor::inventory;
+
     let input = fixture(
         "capture-input",
         r#"{"architecture":"x86_64","exports":[{"name":"api","visibility":"default","calling_convention":"C"}]}"#,
@@ -165,9 +181,14 @@ fn capture_normalizes_portable_inventory() {
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(0));
-    let normalized = fs::read_to_string(&output).unwrap();
-    assert!(normalized.contains("\"calling_convention\":\"C\""));
-    assert!(normalized.contains("\"architecture\": \"x86_64\""));
+    let normalized = inventory(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(normalized.format, "json");
+    assert_eq!(normalized.architecture.as_deref(), Some("x86_64"));
+    assert_eq!(normalized.exports[0].visibility, "default");
+    assert_eq!(
+        normalized.exports[0].calling_convention.as_deref(),
+        Some("C")
+    );
     fs::remove_file(input).unwrap();
     fs::remove_file(output).unwrap();
 }
