@@ -348,7 +348,6 @@ dependencies = [
 name = "parquet-pruning-planner"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "parquet",
  "serde",
  "serde_json",

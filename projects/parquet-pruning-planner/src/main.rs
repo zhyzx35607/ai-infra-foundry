@@ -1,5 +1,17 @@
 use parquet_pruning_planner::{plan_file, plan_metadata, Metadata, Predicate};
-use std::{env, path::PathBuf, process};
+use std::{env, io::Read, path::PathBuf, process};
+
+fn read_manifest(path: &str, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("metadata bound exceeded".into());
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -33,16 +45,7 @@ fn main() {
         process::exit(2)
     };
     let result = if path.ends_with(".json") {
-        std::fs::metadata(&path)
-            .and_then(|m| {
-                if m.len() <= max_bytes {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("metadata bound exceeded"))
-                }
-            })
-            .map_err(|e| e.to_string())
-            .and_then(|_| std::fs::read_to_string(&path).map_err(|e| e.to_string()))
+        read_manifest(&path, max_bytes)
             .and_then(|data| serde_json::from_str::<Metadata>(&data).map_err(|e| e.to_string()))
             .and_then(|metadata| plan_metadata(&metadata, &predicate, max_terms))
     } else {

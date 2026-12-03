@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -48,9 +49,10 @@ pub enum Predicate {
         predicates: Vec<Predicate>,
     },
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {
+    Integer(i64),
     Number(f64),
     Text(String),
     Bool(bool),
@@ -106,6 +108,11 @@ pub struct Evidence {
 
 fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     match (a, b) {
+        (Scalar::Integer(x), Scalar::Integer(y)) => Some(x.cmp(y)),
+        (Scalar::Integer(x), Scalar::Number(y)) => compare_integer_float(*x, *y),
+        (Scalar::Number(x), Scalar::Integer(y)) => {
+            compare_integer_float(*y, *x).map(Ordering::reverse)
+        }
         (Scalar::Number(x), Scalar::Number(y)) if x.is_finite() && y.is_finite() => {
             x.partial_cmp(y)
         }
@@ -114,23 +121,53 @@ fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         _ => None,
     }
 }
-fn leaves<'a>(p: &'a Predicate, out: &mut Vec<&'a Predicate>) {
-    match p {
-        Predicate::And { predicates } => {
-            for p in predicates {
-                leaves(p, out)
-            }
-        }
-        _ => out.push(p),
+
+// Keep comparisons exact when an integer statistic lies beyond f64's exact
+// integer range. Casting both sides to f64 can otherwise erase a real range
+// boundary and incorrectly prune a matching row group.
+fn compare_integer_float(integer: i64, float: f64) -> Option<Ordering> {
+    if !float.is_finite() {
+        return None;
+    }
+    const I64_UPPER_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+    const I64_LOWER_INCLUSIVE: f64 = -9_223_372_036_854_775_808.0;
+    if float >= I64_UPPER_EXCLUSIVE {
+        return Some(Ordering::Less);
+    }
+    if float < I64_LOWER_INCLUSIVE {
+        return Some(Ordering::Greater);
+    }
+
+    let integral = float.trunc() as i64;
+    match integer.cmp(&integral) {
+        Ordering::Equal if float.fract() > 0.0 => Some(Ordering::Less),
+        Ordering::Equal if float.fract() < 0.0 => Some(Ordering::Greater),
+        ordering => Some(ordering),
     }
 }
-fn node_count(p: &Predicate) -> usize {
-    match p {
-        Predicate::And { predicates } => predicates
-            .iter()
-            .fold(1usize, |n, child| n.saturating_add(node_count(child))),
-        _ => 1,
+fn predicate_terms(p: &Predicate, max_terms: usize) -> Result<Vec<&Predicate>, String> {
+    let mut pending = vec![p];
+    let mut terms = Vec::new();
+    let mut processed = 0usize;
+    while let Some(node) = pending.pop() {
+        if processed == max_terms {
+            return Err("predicate term limit exceeded".into());
+        }
+        processed += 1;
+        match node {
+            Predicate::And { predicates } => {
+                let remaining = max_terms
+                    .saturating_sub(processed)
+                    .saturating_sub(pending.len());
+                if predicates.len() > remaining {
+                    return Err("predicate term limit exceeded".into());
+                }
+                pending.extend(predicates.iter().rev());
+            }
+            _ => terms.push(node),
+        }
     }
+    Ok(terms)
 }
 fn column(p: &Predicate) -> &str {
     match p {
@@ -224,15 +261,14 @@ fn evidence(
             reason: "column statistics are missing".into(),
         };
     };
-    if group.row_count < 0
-        || stats
-            .null_count
-            .is_some_and(|count| count < 0 || count > group.row_count)
+    if stats
+        .null_count
+        .is_some_and(|count| count < 0 || count > group.row_count)
     {
         return Evidence {
             column: col.into(),
             decision: "unknown".into(),
-            reason: "row count or null_count is invalid".into(),
+            reason: "null_count is invalid".into(),
         };
     }
     if let Predicate::IsNull { .. } = p {
@@ -329,25 +365,28 @@ fn report(
     predicate: &Predicate,
     max_terms: usize,
 ) -> Result<Report, String> {
-    if node_count(predicate) > max_terms {
-        return Err("predicate term limit exceeded".into());
-    }
-    let mut terms = Vec::new();
-    leaves(predicate, &mut terms);
-    if terms.len() > max_terms {
-        return Err("predicate term limit exceeded".into());
-    }
+    let terms = predicate_terms(predicate, max_terms)?;
     let mut output = Vec::new();
     let (mut total, mut selected_bytes, mut count, mut uncertainty) = (0i64, 0i64, 0usize, false);
     for (index, g) in groups.iter().enumerate() {
+        if g.row_count < 0 {
+            return Err(format!("row group {index} has negative row_count"));
+        }
+        if g.scan_bytes < 0 {
+            return Err(format!("row group {index} has negative scan_bytes"));
+        }
         let evidence: Vec<_> = terms.iter().map(|p| evidence(p, g, partitions)).collect();
         let selected = !evidence.iter().any(|e| e.decision == "pruned");
         let group_uncertainty = evidence.iter().any(|e| e.decision == "unknown");
         uncertainty |= group_uncertainty;
-        total = total.saturating_add(g.scan_bytes.max(0));
+        total = total
+            .checked_add(g.scan_bytes)
+            .ok_or_else(|| "total scan_bytes overflow".to_string())?;
         if selected {
             count += 1;
-            selected_bytes = selected_bytes.saturating_add(g.scan_bytes.max(0));
+            selected_bytes = selected_bytes
+                .checked_add(g.scan_bytes)
+                .ok_or_else(|| "selected scan_bytes overflow".to_string())?;
         }
         output.push(GroupReport {
             index,
@@ -388,13 +427,13 @@ pub fn plan_metadata(
 fn decode(s: &Statistics) -> Option<ColumnStatistics> {
     let (min, max, null_count) = match s {
         Statistics::Int32(v) => (
-            Some(Scalar::Number(*v.min_opt()? as f64)),
-            Some(Scalar::Number(*v.max_opt()? as f64)),
+            Some(Scalar::Integer(*v.min_opt()? as i64)),
+            Some(Scalar::Integer(*v.max_opt()? as i64)),
             v.null_count_opt().map(|n| n as i64),
         ),
         Statistics::Int64(v) => (
-            Some(Scalar::Number(*v.min_opt()? as f64)),
-            Some(Scalar::Number(*v.max_opt()? as f64)),
+            Some(Scalar::Integer(*v.min_opt()?)),
+            Some(Scalar::Integer(*v.max_opt()?)),
             v.null_count_opt().map(|n| n as i64),
         ),
         Statistics::Float(v) => (
@@ -430,16 +469,31 @@ fn decode(s: &Statistics) -> Option<ColumnStatistics> {
         truncated: false,
     })
 }
-fn read_metadata<R: Read + Seek>(mut input: R, max: u64) -> Result<Vec<u8>, String> {
-    let len = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-    if len > max {
-        return Err(format!("file metadata bound exceeded: {len} > {max} bytes"));
+fn check_metadata_bound<R: Read + Seek>(mut input: R, max: u64) -> Result<R, String> {
+    let file_len = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if file_len < 8 {
+        return Err("Parquet footer is missing".into());
+    }
+    input.seek(SeekFrom::End(-8)).map_err(|e| e.to_string())?;
+    let mut footer = [0; 8];
+    input.read_exact(&mut footer).map_err(|e| e.to_string())?;
+    if &footer[4..] != b"PAR1" {
+        return Err("Parquet footer magic is invalid".into());
+    }
+    let metadata_len = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]) as u64;
+    let bounded_len = metadata_len
+        .checked_add(8)
+        .ok_or_else(|| "Parquet metadata length overflow".to_string())?;
+    if bounded_len > file_len {
+        return Err("Parquet metadata length exceeds file size".into());
+    }
+    if bounded_len > max {
+        return Err(format!(
+            "file metadata bound exceeded: {bounded_len} > {max} bytes"
+        ));
     }
     input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let cap = usize::try_from(len).map_err(|_| "file too large to buffer")?;
-    let mut data = Vec::with_capacity(cap);
-    input.read_to_end(&mut data).map_err(|e| e.to_string())?;
-    Ok(data)
+    Ok(input)
 }
 pub fn plan_file(
     path: impl AsRef<Path>,
@@ -448,11 +502,9 @@ pub fn plan_file(
     max_predicate_terms: usize,
 ) -> Result<Report, String> {
     let path = path.as_ref();
-    let data = read_metadata(
-        std::fs::File::open(path).map_err(|e| e.to_string())?,
-        max_metadata_bytes,
-    )?;
-    let reader = SerializedFileReader::new(bytes::Bytes::from(data)).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file = check_metadata_bound(file, max_metadata_bytes)?;
+    let reader = SerializedFileReader::new(file).map_err(|e| e.to_string())?;
     let md = reader.metadata();
     if md.num_row_groups() > 100_000 {
         return Err("row-group limit exceeded".into());
@@ -461,14 +513,18 @@ pub fn plan_file(
     let mut groups = Vec::new();
     for rg in md.row_groups() {
         let mut columns = BTreeMap::new();
+        let mut scan_bytes = 0i64;
         for (i, c) in names.iter().enumerate() {
+            scan_bytes = scan_bytes
+                .checked_add(rg.column(i).compressed_size())
+                .ok_or_else(|| "row-group compressed size overflow".to_string())?;
             if let Some(s) = rg.column(i).statistics().and_then(decode) {
                 columns.insert(c.name().to_string(), s);
             }
         }
         groups.push(MetadataGroup {
             row_count: rg.num_rows(),
-            scan_bytes: rg.total_byte_size(),
+            scan_bytes,
             columns,
         });
     }
@@ -614,6 +670,120 @@ mod tests {
         assert_eq!(
             plan_metadata(&metadata, &predicate, 1).unwrap_err(),
             "predicate term limit exceeded"
+        );
+    }
+
+    #[test]
+    fn int64_statistics_keep_precision_at_f64_boundaries() {
+        let boundary = 9_007_199_254_740_992i64;
+        let columns_with_matching_value = BTreeMap::from([(
+            "x".into(),
+            ColumnStatistics {
+                min: Some(Scalar::Integer(boundary)),
+                max: Some(Scalar::Integer(boundary + 1)),
+                null_count: Some(0),
+                truncated: false,
+            },
+        )]);
+        let columns_without_matching_value = BTreeMap::from([(
+            "x".into(),
+            ColumnStatistics {
+                min: Some(Scalar::Integer(boundary - 1)),
+                max: Some(Scalar::Integer(boundary)),
+                null_count: Some(0),
+                truncated: false,
+            },
+        )]);
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![
+                group(columns_with_matching_value),
+                group(columns_without_matching_value),
+            ],
+            partitions: BTreeMap::new(),
+        };
+        let predicate = Predicate::Gt {
+            column: "x".into(),
+            value: Scalar::Number(boundary as f64),
+        };
+
+        let report = plan_metadata(&metadata, &predicate, 8).unwrap();
+        assert_eq!(report.selected_row_groups, 1);
+        assert_eq!(report.estimated_scan_bytes, 100);
+        assert_eq!(report.estimated_bytes_avoided, 100);
+        assert_eq!(report.row_groups[0].evidence[0].decision, "possible");
+        assert_eq!(report.row_groups[1].evidence[0].decision, "pruned");
+
+        let parsed: Scalar = serde_json::from_str("9007199254740993").unwrap();
+        assert_eq!(parsed, Scalar::Integer(boundary + 1));
+    }
+
+    #[test]
+    fn partial_nulls_and_truncated_ranges_remain_conservative() {
+        let partial_null = ColumnStatistics {
+            min: Some(Scalar::Integer(10)),
+            max: Some(Scalar::Integer(20)),
+            null_count: Some(9),
+            truncated: false,
+        };
+        let truncated = ColumnStatistics {
+            truncated: true,
+            ..partial_null.clone()
+        };
+        let metadata = Metadata {
+            file: "fixture.parquet".into(),
+            row_groups: vec![group(BTreeMap::from([
+                ("x".into(), partial_null),
+                ("y".into(), truncated),
+            ]))],
+            partitions: BTreeMap::new(),
+        };
+
+        let is_null = Predicate::IsNull { column: "x".into() };
+        let report = plan_metadata(&metadata, &is_null, 8).unwrap();
+        assert!(report.row_groups[0].selected);
+        assert_eq!(report.row_groups[0].evidence[0].decision, "possible");
+        assert!(!report.uncertainty);
+
+        let outside = Predicate::And {
+            predicates: vec![
+                Predicate::Gt {
+                    column: "x".into(),
+                    value: Scalar::Integer(20),
+                },
+                Predicate::Gt {
+                    column: "y".into(),
+                    value: Scalar::Integer(20),
+                },
+            ],
+        };
+        let report = plan_metadata(&metadata, &outside, 8).unwrap();
+        assert!(!report.row_groups[0].selected);
+        assert_eq!(report.row_groups[0].evidence[0].decision, "pruned");
+        assert_eq!(report.row_groups[0].evidence[1].decision, "unknown");
+        assert!(report.uncertainty);
+        assert_eq!(report.estimated_scan_bytes, 0);
+        assert_eq!(report.estimated_bytes_avoided, 100);
+    }
+
+    #[test]
+    fn negative_scan_bytes_are_rejected_before_cost_reporting() {
+        let metadata = Metadata {
+            file: "invalid.json".into(),
+            row_groups: vec![MetadataGroup {
+                row_count: 1,
+                scan_bytes: -1,
+                columns: BTreeMap::new(),
+            }],
+            partitions: BTreeMap::new(),
+        };
+        let predicate = Predicate::Eq {
+            column: "x".into(),
+            value: Scalar::Integer(1),
+        };
+        assert_eq!(
+            plan_metadata(&metadata, &predicate, 8).unwrap_err(),
+            "row group 0 has negative scan_bytes"
         );
     }
 }
