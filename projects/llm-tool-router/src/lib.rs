@@ -65,7 +65,11 @@ pub struct RouteRequest {
 pub struct ScoreComponents {
     pub estimated_cost_micros: u64,
     pub latency_ms: u64,
+    /// 1 for degraded endpoints, 0 for healthy endpoints.
     pub health_penalty: u8,
+    pub cost_weight: u32,
+    pub latency_weight: u32,
+    pub health_weight: u32,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -95,6 +99,7 @@ pub enum RouteOutcome {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case", tag = "reason", content = "detail")]
 pub enum RejectionReason {
+    EmptyRegistry,
     Excluded,
     Unavailable,
     Unhealthy,
@@ -156,7 +161,10 @@ impl RegistrySnapshot {
         }
         let mut ids = BTreeSet::new();
         for e in &self.endpoints {
-            if e.id.trim().is_empty() || !ids.insert(&e.id) {
+            if e.id.trim().is_empty() {
+                return Err(ValidationError::EmptyId);
+            }
+            if !ids.insert(&e.id) {
                 return Err(ValidationError::DuplicateEndpoint(e.id.clone()));
             }
             if e.max_context_tokens == 0
@@ -192,20 +200,10 @@ pub fn route(
     if request.request_id.trim().is_empty()
         || request.input_tokens == 0
         || request.output_tokens == 0
-        || request
-            .input_tokens
-            .checked_add(request.output_tokens)
-            .is_none()
     {
         return Err(ValidationError::InvalidRequest);
     }
-    if config
-        .cost_weight
-        .checked_add(config.latency_weight)
-        .and_then(|x| x.checked_add(config.health_weight))
-        .unwrap_or(0)
-        == 0
-    {
+    if config.cost_weight == 0 && config.latency_weight == 0 && config.health_weight == 0 {
         return Err(ValidationError::InvalidWeights);
     }
     let mut accepted = Vec::new();
@@ -229,8 +227,8 @@ pub fn route(
         {
             reasons.push(RejectionReason::MissingCapability(capability.clone()));
         }
-        if request.input_tokens.saturating_add(request.output_tokens) > endpoint.max_context_tokens
-        {
+        let context_tokens = u64::from(request.input_tokens) + u64::from(request.output_tokens);
+        if context_tokens > u64::from(endpoint.max_context_tokens) {
             reasons.push(RejectionReason::ContextLimit);
         }
         if request.output_tokens > endpoint.max_output_tokens {
@@ -277,6 +275,9 @@ pub fn route(
                         } else {
                             0
                         },
+                        cost_weight: config.cost_weight,
+                        latency_weight: config.latency_weight,
+                        health_weight: config.health_weight,
                     },
                 },
             ));
@@ -286,7 +287,7 @@ pub fn route(
     }
     if accepted.is_empty() {
         let global_reasons = if snapshot.endpoints.is_empty() {
-            vec![RejectionReason::Unavailable]
+            vec![RejectionReason::EmptyRegistry]
         } else {
             Vec::new()
         };
@@ -298,8 +299,8 @@ pub fn route(
         });
     }
     accepted.sort_by(|(ea, a), (eb, b)| {
-        let ascore = weighted_score(&a.score, config);
-        let bscore = weighted_score(&b.score, config);
+        let ascore = weighted_score(&a.score);
+        let bscore = weighted_score(&b.score);
         ascore
             .cmp(&bscore)
             .then_with(|| {
@@ -324,10 +325,10 @@ pub fn route(
     })
 }
 
-fn weighted_score(s: &ScoreComponents, c: &RouterConfig) -> u128 {
-    u128::from(s.estimated_cost_micros) * u128::from(c.cost_weight)
-        + u128::from(s.latency_ms) * u128::from(c.latency_weight)
-        + u128::from(s.health_penalty) * 1_000_000 * u128::from(c.health_weight)
+fn weighted_score(s: &ScoreComponents) -> u128 {
+    u128::from(s.estimated_cost_micros) * u128::from(s.cost_weight)
+        + u128::from(s.latency_ms) * u128::from(s.latency_weight)
+        + u128::from(s.health_penalty) * 1_000_000 * u128::from(s.health_weight)
 }
 
 #[cfg(test)]
@@ -421,6 +422,120 @@ mod tests {
             matches!(actual, RouteOutcome::Routed { endpoint_id, .. } if endpoint_id == "alpha")
         );
     }
+
+    #[test]
+    fn equal_weighted_scores_use_cost_latency_health_then_id_tiebreaks() {
+        let cheaper_slower = endpoint("beta", &[Capability::Text], Health::Healthy, true, 1, 21);
+        let costlier_faster = endpoint("alpha", &[Capability::Text], Health::Healthy, true, 2, 1);
+        let mut r = request();
+        r.max_latency_ms = Some(21);
+        let result = route(
+            &snapshot(vec![costlier_faster, cheaper_slower]),
+            &r,
+            &RouterConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(result, RouteOutcome::Routed { endpoint_id, .. } if endpoint_id == "beta")
+        );
+    }
+
+    #[test]
+    fn degraded_endpoints_remain_eligible_and_return_the_applied_weights() {
+        let s = snapshot(vec![
+            endpoint(
+                "degraded",
+                &[Capability::Text],
+                Health::Degraded,
+                true,
+                1,
+                5,
+            ),
+            endpoint("healthy", &[Capability::Text], Health::Healthy, true, 1, 5),
+        ]);
+        let config = RouterConfig {
+            schema_version: SCHEMA_VERSION,
+            cost_weight: 2,
+            latency_weight: 3,
+            health_weight: 4,
+        };
+        let result = route(&s, &request(), &config).unwrap();
+        match result {
+            RouteOutcome::Routed {
+                ranked_candidates, ..
+            } => {
+                assert_eq!(ranked_candidates[0].endpoint_id, "healthy");
+                assert_eq!(ranked_candidates[1].endpoint_id, "degraded");
+                let degraded = &ranked_candidates[1].score;
+                assert_eq!(degraded.health_penalty, 1);
+                assert_eq!(degraded.cost_weight, 2);
+                assert_eq!(degraded.latency_weight, 3);
+                assert_eq!(degraded.health_weight, 4);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_route_explains_unhealthy_unavailable_and_latency_rejections() {
+        let s = snapshot(vec![
+            endpoint("sick", &[Capability::Text], Health::Unhealthy, true, 1, 5),
+            endpoint("offline", &[Capability::Text], Health::Healthy, false, 1, 5),
+            endpoint("slow", &[Capability::Text], Health::Healthy, true, 1, 20),
+        ]);
+        let mut r = request();
+        r.max_latency_ms = Some(10);
+        match route(&s, &r, &RouterConfig::default()).unwrap() {
+            RouteOutcome::NoRoute { rejected, .. } => {
+                assert!(rejected["sick"].contains(&RejectionReason::Unhealthy));
+                assert!(rejected["offline"].contains(&RejectionReason::Unavailable));
+                assert!(rejected["slow"].contains(&RejectionReason::LatencyBudget {
+                    estimated: 20,
+                    limit: 10,
+                }));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_nonzero_weights_are_valid() {
+        let s = snapshot(vec![endpoint(
+            "edge",
+            &[Capability::Text],
+            Health::Healthy,
+            true,
+            1,
+            1,
+        )]);
+        let config = RouterConfig {
+            schema_version: SCHEMA_VERSION,
+            cost_weight: u32::MAX,
+            latency_weight: u32::MAX,
+            health_weight: u32::MAX,
+        };
+        assert!(matches!(
+            route(&s, &request(), &config),
+            Ok(RouteOutcome::Routed { .. })
+        ));
+    }
+
+    #[test]
+    fn context_sums_are_checked_without_u32_overflow() {
+        let mut endpoint = endpoint("edge", &[Capability::Text], Health::Healthy, true, 0, 1);
+        endpoint.max_context_tokens = u32::MAX;
+        endpoint.max_output_tokens = u32::MAX;
+        let mut r = request();
+        r.input_tokens = u32::MAX;
+        r.output_tokens = 1;
+        match route(&snapshot(vec![endpoint]), &r, &RouterConfig::default()).unwrap() {
+            RouteOutcome::NoRoute { rejected, .. } => {
+                assert!(rejected["edge"].contains(&RejectionReason::ContextLimit));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
     #[test]
     fn exclusions_and_empty_registry_return_structured_reasons() {
         let s = snapshot(vec![endpoint(
@@ -437,7 +552,20 @@ mod tests {
             matches!(route(&s, &r, &RouterConfig::default()).unwrap(), RouteOutcome::NoRoute { rejected, .. } if rejected["alpha"].contains(&RejectionReason::Excluded))
         );
         assert!(
-            matches!(route(&snapshot(vec![]), &request(), &RouterConfig::default()).unwrap(), RouteOutcome::NoRoute { global_reasons, .. } if global_reasons == vec![RejectionReason::Unavailable])
+            matches!(route(&snapshot(vec![]), &request(), &RouterConfig::default()).unwrap(), RouteOutcome::NoRoute { global_reasons, .. } if global_reasons == vec![RejectionReason::EmptyRegistry])
         );
+    }
+
+    #[test]
+    fn blank_endpoint_ids_have_a_specific_validation_error() {
+        let invalid = snapshot(vec![endpoint(
+            " ",
+            &[Capability::Text],
+            Health::Healthy,
+            true,
+            1,
+            5,
+        )]);
+        assert_eq!(invalid.validate(), Err(ValidationError::EmptyId));
     }
 }
