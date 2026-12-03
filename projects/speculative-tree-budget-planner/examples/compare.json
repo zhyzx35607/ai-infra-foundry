@@ -1,0 +1,44 @@
+{
+  "workload": {
+    "max_depth": 4,
+    "max_branching": 3,
+    "draft_accuracy": 0.72,
+    "context_tokens": 2048,
+    "kv_bytes_per_token": 65536
+  },
+  "budgets": [
+    {
+      "name": "constrained",
+      "hardware": {
+        "memory_limit_bytes": 140000000,
+        "draft_tokens_per_second": 12000.0,
+        "verifier_tokens_per_second": 8000.0,
+        "memory_bandwidth_bytes_per_second": 450000000000.0,
+        "draft_launch_latency_ms": 0.15,
+        "verifier_launch_latency_ms": 0.35
+      }
+    },
+    {
+      "name": "balanced",
+      "hardware": {
+        "memory_limit_bytes": 268435456,
+        "draft_tokens_per_second": 12000.0,
+        "verifier_tokens_per_second": 8000.0,
+        "memory_bandwidth_bytes_per_second": 900000000000.0,
+        "draft_launch_latency_ms": 0.15,
+        "verifier_launch_latency_ms": 0.35
+      }
+    },
+    {
+      "name": "memory-rich",
+      "hardware": {
+        "memory_limit_bytes": 536870912,
+        "draft_tokens_per_second": 12000.0,
+        "verifier_tokens_per_second": 12000.0,
+        "memory_bandwidth_bytes_per_second": 1400000000000.0,
+        "draft_launch_latency_ms": 0.15,
+        "verifier_launch_latency_ms": 0.35
+      }
+    }
+  ]
+}

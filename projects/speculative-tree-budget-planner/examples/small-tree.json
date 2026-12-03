@@ -1,0 +1,17 @@
+{
+  "workload": {
+    "max_depth": 2,
+    "max_branching": 2,
+    "draft_accuracy": 0.5,
+    "context_tokens": 4,
+    "kv_bytes_per_token": 10
+  },
+  "hardware": {
+    "memory_limit_bytes": 1000,
+    "draft_tokens_per_second": 1000.0,
+    "verifier_tokens_per_second": 1000.0,
+    "memory_bandwidth_bytes_per_second": 100000.0,
+    "draft_launch_latency_ms": 1.0,
+    "verifier_launch_latency_ms": 1.0
+  }
+}
