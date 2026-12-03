@@ -1,10 +1,11 @@
 use lsm_compaction_planner::{
-    evaluate, plan, sweep, synthetic, CompactionPolicy, Config, Metadata, Policy, Scenario,
+    evaluate, plan, simulate, sweep, synthetic, CompactionPolicy, Config, LsmPolicy, LsmScenario,
+    Metadata, Policy, Scenario,
 };
 use std::{env, fs, process};
 
 fn usage() -> ! {
-    eprintln!("usage: lsm-compaction-planner benchmark|compare <seed> <segments> | plan <metadata.json> <config.json> <policy> | evaluate <scenario.json> <leveled|tiered> | sweep <scenario.json> <ratio,...>");
+    eprintln!("usage: lsm-compaction-planner benchmark|compare <seed> <segments> | plan <metadata.json> <config.json> <policy> | evaluate <scenario.json> <leveled|tiered> | sweep <scenario.json> <ratio,...> | compare-lsm <lsm-scenario.json> | sweep-lsm <lsm-scenario.json> <ratio,...>");
     process::exit(2);
 }
 fn parse_policy(value: &str) -> Policy {
@@ -50,24 +51,8 @@ fn main() {
             );
         }
         Some("plan") if args.len() == 5 => {
-            let metadata: Metadata =
-                serde_json::from_str(&fs::read_to_string(&args[2]).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    process::exit(2)
-                }))
-                .unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    process::exit(2)
-                });
-            let config: Config =
-                serde_json::from_str(&fs::read_to_string(&args[3]).unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    process::exit(2)
-                }))
-                .unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    process::exit(2)
-                });
+            let metadata: Metadata = read_json(&args[2]);
+            let config: Config = read_json(&args[3]);
             let result = plan(&metadata, &config, parse_policy(&args[4])).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 process::exit(2)
@@ -95,6 +80,52 @@ fn main() {
             emit(&sweep(&scenario, &ratios).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 process::exit(2)
+            }));
+        }
+        Some("compare-lsm") if args.len() == 3 => {
+            let scenario: LsmScenario = read_json(&args[2]);
+            let leveled = simulate(&scenario, LsmPolicy::Leveled).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(2)
+            });
+            let tiered = simulate(&scenario, LsmPolicy::Tiered).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(2)
+            });
+            emit(&serde_json::json!({
+                "scenario": scenario,
+                "results": [leveled, tiered]
+            }));
+        }
+        Some("sweep-lsm") if args.len() == 4 => {
+            let scenario: LsmScenario = read_json(&args[2]);
+            let ratios: Vec<u32> = args[3]
+                .split(',')
+                .map(|value| value.parse().unwrap_or_else(|_| usage()))
+                .collect();
+            if ratios.is_empty() || ratios.len() > 64 {
+                eprintln!("LSM sweep must contain 1..=64 ratios");
+                process::exit(2);
+            }
+            let mut results = Vec::with_capacity(ratios.len() * 2);
+            for ratio in ratios {
+                let mut candidate = scenario.clone();
+                candidate.size_ratio = ratio;
+                for policy in [LsmPolicy::Leveled, LsmPolicy::Tiered] {
+                    let plan = simulate(&candidate, policy).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        process::exit(2)
+                    });
+                    results.push(serde_json::json!({
+                        "size_ratio": ratio,
+                        "policy": policy,
+                        "plan": plan
+                    }));
+                }
+            }
+            emit(&serde_json::json!({
+                "scenario": scenario,
+                "results": results
             }));
         }
         _ => usage(),

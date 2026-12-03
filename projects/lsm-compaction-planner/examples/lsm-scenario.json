@@ -1,0 +1,24 @@
+{
+  "name": "write-heavy-service",
+  "level_count": 5,
+  "base_level_bytes": 65536,
+  "size_ratio": 4,
+  "overlap": 0.25,
+  "workload": {
+    "ingest_bytes_per_sec": 4096,
+    "point_reads_per_sec": 100,
+    "range_reads_per_sec": 2,
+    "horizon_seconds": 3600,
+    "tombstone_fraction": 0.1
+  },
+  "storage_costs": {
+    "read_cost_per_byte": 1.0,
+    "write_cost_per_byte": 1.0,
+    "storage_cost_per_byte_second": 0.000000001
+  },
+  "constraints": {
+    "max_write_amp": 20,
+    "max_read_amp": 20,
+    "max_space_amp": 12
+  }
+}

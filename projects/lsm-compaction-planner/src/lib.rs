@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod model;
+pub mod simulator;
+
+pub use model::{
+    Constraints as LsmConstraints, Policy as LsmPolicy, Scenario as LsmScenario,
+    StorageCosts as LsmStorageCosts, Workload as LsmWorkload,
+};
+pub use simulator::{
+    simulate, LevelMetrics as LsmLevelMetrics, Plan as LsmPlan, PlanMetrics as LsmPlanMetrics,
+};
+
 /// Long-run workload used to compare compaction policies. Values are normalized
 /// rates per ingested byte; cost weights are dimensionless.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
