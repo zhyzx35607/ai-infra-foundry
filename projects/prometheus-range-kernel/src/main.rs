@@ -102,6 +102,11 @@ fn run_verify(mut arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn
     }
     if fixture.prometheus_source
         != "https://github.com/prometheus/prometheus/blob/v2.55.0/promql/functions.go"
+        || fixture.prometheus_release
+            != "https://github.com/prometheus/prometheus/releases/tag/v2.55.0"
+        || fixture.prometheus_release_artifact != "prometheus-2.55.0.linux-amd64.tar.gz"
+        || fixture.prometheus_release_artifact_sha256
+            != "7a6b6d5ea003e8d59def294392c64e28338da627bf760cf268e788d6a8832a23"
         || fixture.generation.trim().is_empty()
     {
         return Err("golden fixture must identify the pinned source and generation method".into());
@@ -364,6 +369,9 @@ struct SampleInput {
 #[serde(deny_unknown_fields)]
 struct GoldenFixture {
     prometheus_version: String,
+    prometheus_release: String,
+    prometheus_release_artifact: String,
+    prometheus_release_artifact_sha256: String,
     prometheus_source: String,
     generation: String,
     absolute_tolerance: f64,

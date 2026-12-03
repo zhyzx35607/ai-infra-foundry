@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::functions::{evaluate_range, EvalOutcome, RangeFunction};
-use crate::model::{EvalConfig, ModelError, RangeWindow, Series};
+use crate::model::{CursorError, EvalConfig, ModelError, RangeWindow, Series};
 
 /// One function result at one evaluation timestamp.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,7 @@ pub struct SeriesEvaluation {
 pub enum EvaluationError {
     InvalidConfiguration(ModelError),
     InvalidWindow(ModelError),
+    Cursor(CursorError),
 }
 
 impl fmt::Display for EvaluationError {
@@ -35,6 +36,7 @@ impl fmt::Display for EvaluationError {
                 write!(formatter, "invalid evaluation configuration: {error}")
             }
             Self::InvalidWindow(error) => write!(formatter, "invalid range window: {error}"),
+            Self::Cursor(error) => write!(formatter, "range cursor error: {error}"),
         }
     }
 }
@@ -43,6 +45,7 @@ impl Error for EvaluationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidConfiguration(error) | Self::InvalidWindow(error) => Some(error),
+            Self::Cursor(error) => Some(error),
         }
     }
 }
@@ -89,25 +92,18 @@ pub fn evaluate_sliding(
 ) -> Result<SeriesEvaluation, EvaluationError> {
     validate_config(config)?;
 
-    let samples = series.samples();
-    let mut first = 0;
-    let mut end = 0;
+    let mut cursor = series.cursor();
     let mut points = Vec::new();
 
     for timestamp_ms in config.steps() {
         let window = RangeWindow::ending_at(timestamp_ms, range_ms)
             .map_err(EvaluationError::InvalidWindow)?;
 
-        while first < samples.len() && samples[first].timestamp_ms <= window.start_exclusive_ms {
-            first += 1;
-        }
-        while end < samples.len() && samples[end].timestamp_ms <= window.end_inclusive_ms {
-            end += 1;
-        }
+        let selected = cursor.select(window).map_err(EvaluationError::Cursor)?;
 
         points.push(EvaluationPoint {
             timestamp_ms,
-            outcome: evaluate_range(function, &samples[first..end], window),
+            outcome: evaluate_range(function, selected, window),
         });
     }
 

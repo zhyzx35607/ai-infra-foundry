@@ -4,8 +4,10 @@
 //! Prometheus range selector `(evaluation-range, evaluation]` before it is
 //! evaluated. Explicit stale markers are omitted from range-function input,
 //! matching Prometheus range-vector handling. A window containing stale
-//! markers but no float samples produces a stale-series result. Float NaNs
-//! and infinities are reported as nonfinite input.
+//! markers but no float samples produces a stale-series result. NaNs and
+//! infinities are reported only when a function consumes them: extrapolated
+//! functions consume all selected floats, `irate` consumes the last two, and
+//! `last_over_time` consumes the last float.
 
 use std::fmt;
 use std::str::FromStr;
@@ -101,26 +103,13 @@ pub fn evaluate_range(
     let contains_stale = selected
         .iter()
         .any(|sample| matches!(sample.value, SampleValue::Stale));
-    let filtered;
-    let selected = if contains_stale {
-        filtered = selected
-            .iter()
-            .copied()
-            .filter(|sample| matches!(sample.value, SampleValue::Float(_)))
-            .collect::<Vec<_>>();
-        filtered.as_slice()
-    } else {
-        selected
-    };
-
-    if contains_stale && selected.is_empty() {
-        return EvalOutcome::StaleSeries;
-    }
-    if selected
+    let float_count = selected
         .iter()
-        .any(|sample| matches!(sample.value, SampleValue::Float(value) if !value.is_finite()))
-    {
-        return EvalOutcome::NonFiniteInput;
+        .filter(|sample| matches!(sample.value, SampleValue::Float(_)))
+        .count();
+
+    if contains_stale && float_count == 0 {
+        return EvalOutcome::StaleSeries;
     }
 
     match function {
@@ -128,10 +117,7 @@ pub fn evaluate_range(
         RangeFunction::Increase => extrapolated_value(selected, window, true, false),
         RangeFunction::Delta => extrapolated_value(selected, window, false, false),
         RangeFunction::Irate => irate_value(selected),
-        RangeFunction::LastOverTime => selected
-            .last()
-            .and_then(float_value)
-            .map_or(EvalOutcome::InsufficientSamples, EvalOutcome::Value),
+        RangeFunction::LastOverTime => last_over_time_value(selected),
     }
 }
 
@@ -145,15 +131,36 @@ fn extrapolated_value(
         return EvalOutcome::InsufficientSamples;
     }
 
-    let Some(first_value) = samples.first().and_then(float_value) else {
+    let first_sample = samples
+        .iter()
+        .find(|sample| matches!(sample.value, SampleValue::Float(_)));
+    let last_sample = samples
+        .iter()
+        .rev()
+        .find(|sample| matches!(sample.value, SampleValue::Float(_)));
+    let float_count = samples
+        .iter()
+        .filter(|sample| matches!(sample.value, SampleValue::Float(_)))
+        .count();
+    if float_count < 2 {
+        return EvalOutcome::InsufficientSamples;
+    }
+
+    let Some(first_sample) = first_sample else {
+        return EvalOutcome::InsufficientSamples;
+    };
+    let Some(last_sample) = last_sample else {
+        return EvalOutcome::InsufficientSamples;
+    };
+    let Some(first_value) = float_value(first_sample) else {
         return EvalOutcome::NonFiniteInput;
     };
-    let Some(last_value) = samples.last().and_then(float_value) else {
+    let Some(last_value) = float_value(last_sample) else {
         return EvalOutcome::NonFiniteInput;
     };
 
-    let first_timestamp = samples[0].timestamp_ms;
-    let last_timestamp = samples[samples.len() - 1].timestamp_ms;
+    let first_timestamp = first_sample.timestamp_ms;
+    let last_timestamp = last_sample.timestamp_ms;
     let sampled_interval = seconds_between(first_timestamp, last_timestamp);
     let range_duration = seconds_between(window.start_exclusive_ms, window.end_inclusive_ms);
     if sampled_interval <= 0.0 || range_duration <= 0.0 {
@@ -162,20 +169,27 @@ fn extrapolated_value(
 
     let mut result = last_value - first_value;
     if is_counter {
-        for pair in samples.windows(2) {
-            let Some(previous) = float_value(&pair[0]) else {
-                return EvalOutcome::NonFiniteInput;
+        let mut previous = first_value;
+        for sample in samples {
+            let SampleValue::Float(current) = sample.value else {
+                continue;
             };
-            let Some(current) = float_value(&pair[1]) else {
+            if !current.is_finite() {
                 return EvalOutcome::NonFiniteInput;
-            };
+            }
             if current < previous {
                 result += previous;
             }
+            previous = current;
         }
+    } else if samples
+        .iter()
+        .any(|sample| matches!(sample.value, SampleValue::Float(value) if !value.is_finite()))
+    {
+        return EvalOutcome::NonFiniteInput;
     }
 
-    let average_sample_interval = sampled_interval / (samples.len() - 1) as f64;
+    let average_sample_interval = sampled_interval / (float_count - 1) as f64;
     let extrapolation_threshold = average_sample_interval * 1.1;
     let duration_to_start = seconds_between(window.start_exclusive_ms, first_timestamp);
     let duration_to_end = seconds_between(last_timestamp, window.end_inclusive_ms);
@@ -210,11 +224,16 @@ fn extrapolated_value(
 }
 
 fn irate_value(samples: &[Sample]) -> EvalOutcome {
-    if samples.len() < 2 {
+    let mut floats = samples
+        .iter()
+        .filter(|sample| matches!(sample.value, SampleValue::Float(_)))
+        .rev();
+    let Some(current_sample) = floats.next() else {
         return EvalOutcome::InsufficientSamples;
-    }
-    let previous_sample = &samples[samples.len() - 2];
-    let current_sample = &samples[samples.len() - 1];
+    };
+    let Some(previous_sample) = floats.next() else {
+        return EvalOutcome::InsufficientSamples;
+    };
     let Some(previous) = float_value(previous_sample) else {
         return EvalOutcome::NonFiniteInput;
     };
@@ -237,6 +256,17 @@ fn irate_value(samples: &[Sample]) -> EvalOutcome {
     } else {
         EvalOutcome::NonFiniteInput
     }
+}
+
+fn last_over_time_value(samples: &[Sample]) -> EvalOutcome {
+    let Some(sample) = samples
+        .iter()
+        .rev()
+        .find(|sample| matches!(sample.value, SampleValue::Float(_)))
+    else {
+        return EvalOutcome::InsufficientSamples;
+    };
+    float_value(sample).map_or(EvalOutcome::NonFiniteInput, EvalOutcome::Value)
 }
 
 fn float_value(sample: &Sample) -> Option<f64> {
@@ -349,6 +379,29 @@ mod tests {
                 RangeWindow::new(0, 20).unwrap()
             ),
             EvalOutcome::InsufficientSamples
+        );
+    }
+
+    #[test]
+    fn nonfinite_status_depends_on_samples_consumed_by_the_function() {
+        let samples = [
+            float(0, f64::NAN),
+            float(1_000, 5.0),
+            float(2_000, 7.0),
+            float(3_000, 11.0),
+        ];
+        let window = RangeWindow::new(-1, 3_000).unwrap();
+        assert_eq!(
+            evaluate_range(RangeFunction::LastOverTime, &samples, window),
+            EvalOutcome::Value(11.0)
+        );
+        assert_eq!(
+            evaluate_range(RangeFunction::Irate, &samples, window),
+            EvalOutcome::Value(4.0)
+        );
+        assert_eq!(
+            evaluate_range(RangeFunction::Delta, &samples, window),
+            EvalOutcome::NonFiniteInput
         );
     }
 }

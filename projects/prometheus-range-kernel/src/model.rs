@@ -75,7 +75,96 @@ impl Series {
     pub fn samples_in(&self, window: RangeWindow) -> &[Sample] {
         &self.samples[self.range_indices(window)]
     }
+
+    /// Create a reusable forward-only cursor over this series.
+    pub fn cursor(&self) -> RangeCursor<'_> {
+        RangeCursor::new(self)
+    }
 }
+
+/// A bounded, reusable cursor over ordered samples. Each selection borrows
+/// only the sample slice inside its range and advances both indices in O(1)
+/// amortized time across monotonically advancing windows.
+pub struct RangeCursor<'a> {
+    samples: &'a [Sample],
+    first: usize,
+    end: usize,
+    previous_window: Option<RangeWindow>,
+}
+
+impl<'a> RangeCursor<'a> {
+    fn new(series: &'a Series) -> Self {
+        Self {
+            samples: series.samples(),
+            first: 0,
+            end: 0,
+            previous_window: None,
+        }
+    }
+
+    /// Select a left-open, right-closed range. Windows may repeat or move
+    /// forward; moving either boundary backward is rejected because this
+    /// cursor intentionally does not retain history for rewinding.
+    pub fn select(&mut self, window: RangeWindow) -> Result<&'a [Sample], CursorError> {
+        if window.end_inclusive_ms <= window.start_exclusive_ms {
+            return Err(CursorError::InvalidWindow(window));
+        }
+        if let Some(previous) = self.previous_window {
+            if window.start_exclusive_ms < previous.start_exclusive_ms
+                || window.end_inclusive_ms < previous.end_inclusive_ms
+            {
+                return Err(CursorError::WindowMovedBackward {
+                    previous,
+                    next: window,
+                });
+            }
+        }
+
+        while self.first < self.samples.len()
+            && self.samples[self.first].timestamp_ms <= window.start_exclusive_ms
+        {
+            self.first += 1;
+        }
+        while self.end < self.samples.len()
+            && self.samples[self.end].timestamp_ms <= window.end_inclusive_ms
+        {
+            self.end += 1;
+        }
+        self.previous_window = Some(window);
+        Ok(&self.samples[self.first..self.end])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorError {
+    InvalidWindow(RangeWindow),
+    WindowMovedBackward {
+        previous: RangeWindow,
+        next: RangeWindow,
+    },
+}
+
+impl fmt::Display for CursorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidWindow(window) => write!(
+                formatter,
+                "range window end {} ms must be after start {} ms",
+                window.end_inclusive_ms, window.start_exclusive_ms
+            ),
+            Self::WindowMovedBackward { previous, next } => write!(
+                formatter,
+                "range cursor cannot move backward from ({}, {}] to ({}, {}]",
+                previous.start_exclusive_ms,
+                previous.end_inclusive_ms,
+                next.start_exclusive_ms,
+                next.end_inclusive_ms
+            ),
+        }
+    }
+}
+
+impl Error for CursorError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RangeWindow {
@@ -234,7 +323,7 @@ impl Error for ModelError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{EvalConfig, ModelError, RangeWindow, Sample, SampleValue, Series};
+    use super::{CursorError, EvalConfig, ModelError, RangeWindow, Sample, SampleValue, Series};
     use std::collections::BTreeMap;
 
     fn sample(timestamp_ms: i64, value: f64) -> Sample {
@@ -273,5 +362,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![8]
         );
+    }
+
+    #[test]
+    fn reusable_cursor_advances_bounded_slices_and_rejects_rewind() {
+        let series = Series::new(
+            BTreeMap::new(),
+            vec![sample(0, 0.0), sample(10, 1.0), sample(20, 2.0)],
+        )
+        .unwrap();
+        let mut cursor = series.cursor();
+        assert_eq!(
+            cursor.select(RangeWindow::new(-1, 10).unwrap()).unwrap(),
+            &[sample(0, 0.0), sample(10, 1.0)]
+        );
+        assert_eq!(
+            cursor.select(RangeWindow::new(0, 20).unwrap()).unwrap(),
+            &[sample(10, 1.0), sample(20, 2.0)]
+        );
+        assert!(matches!(
+            cursor.select(RangeWindow::new(-1, 30).unwrap()),
+            Err(CursorError::WindowMovedBackward { .. })
+        ));
     }
 }
