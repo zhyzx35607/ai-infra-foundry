@@ -1,0 +1,13 @@
+[package]
+name = "wasm-snapshot-diff"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded, runtime-neutral WebAssembly state snapshot diff and restore planner"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
