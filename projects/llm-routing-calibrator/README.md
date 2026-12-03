@@ -1,21 +1,23 @@
 # LLM Routing Calibrator
 
-A provider-independent offline replay engine for comparing model-routing policies against bounded request metadata and recorded provider outcomes. Replay never calls provider APIs. A route is eligible when its successful recorded outcome satisfies request capabilities and per-request ceilings. The simulator tries eligible routes in policy fallback order and respects the aggregate policy budget in request input order.
+This provider-independent replay engine compares ordered model-routing policies against bounded request metadata and recorded outcomes. It only reads fixture data and never calls a provider. Each request is replayed in input order: the first successful outcome that satisfies the request's capabilities, cost and latency ceilings, and remaining policy budget is selected.
 
 ## Commands
 
-Generate deterministic synthetic fixtures and compare three example policies with a seed and optional request count.
+Generate synthetic fixtures and compare three example policies with a seed and optional request count (default `100`, maximum `500000`). The same seed and count produce byte-identical JSON output.
 
 ```sh
 cargo run --manifest-path projects/llm-routing-calibrator/Cargo.toml --offline -- sweep 42 100
 ```
 
-Replay newline-delimited request and outcome events using a JSON policy.
+Replay newline-delimited request and outcome events with a JSON policy.
 
 ```sh
-cargo run --manifest-path projects/llm-routing-calibrator/Cargo.toml --offline -- replay fixtures/policy.json fixtures/requests.jsonl fixtures/outcomes.jsonl
+cargo run --manifest-path projects/llm-routing-calibrator/Cargo.toml --offline -- replay projects/llm-routing-calibrator/fixtures/policy.json projects/llm-routing-calibrator/fixtures/requests.jsonl projects/llm-routing-calibrator/fixtures/outcomes.jsonl
 ```
 
-The event schema is versioned at `1`. Requests include token counts, required capabilities, and optional cost and latency ceilings. Outcomes include provider/model identity, observed tokens, latency, cost, supported capabilities, and success status. A policy lists ordered fallback routes and an optional aggregate cost ceiling. JSON output uses stable field ordering and deterministic assignments.
+## Data and metrics
 
-`policy_violations` counts fallback route attempts rejected by the aggregate policy budget. Requests are replayed in input order because budget consumption is cumulative.
+Schema version `1` requires explicit event versions, token counts, capability sets, outcome success state, and route identities. Requests may set per-request cost and latency ceilings; policies may set an aggregate cost ceiling and an ordered fallback list. Unknown JSON fields are rejected. Event IDs, provider/model names, and policy names are limited to 128 UTF-8 bytes; each token count is limited to 1,000,000; each input stream is limited to one million events; and policies may contain at most 1,024 routes. Costs are integer micro-units and latencies are integer milliseconds.
+
+Output reports assignments, estimated spend, routed and unrouteable counts, integer mean latency, and p50/p95/p99 latency. Percentiles use the nearest-rank convention. `policy_violations` counts fallback candidate attempts rejected because selecting them would exceed the cumulative policy budget; an over-budget candidate can be skipped in favor of a later fallback. Assignments identify the selected provider and model as separate JSON fields, so route names containing `/` remain unambiguous. BTree-based collections and stable request/policy order keep JSON output deterministic.

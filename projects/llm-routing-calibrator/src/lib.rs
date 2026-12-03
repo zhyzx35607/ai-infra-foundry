@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_EVENTS: usize = 1_000_000;
+pub const MAX_SYNTHETIC_REQUESTS: usize = MAX_EVENTS / 2;
+pub const MAX_ROUTES: usize = 1_024;
+pub const MAX_LABEL_BYTES: usize = 128;
+pub const MAX_TOKENS_PER_DIRECTION: u32 = 1_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -15,20 +19,19 @@ pub enum Capability {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestEvent {
     pub schema_version: u32,
     pub id: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
-    #[serde(default)]
     pub required: BTreeSet<Capability>,
-    #[serde(default)]
     pub max_cost_micros: Option<u64>,
-    #[serde(default)]
     pub max_latency_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutcomeEvent {
     pub schema_version: u32,
     pub request_id: String,
@@ -38,31 +41,30 @@ pub struct OutcomeEvent {
     pub output_tokens: u32,
     pub latency_ms: u64,
     pub cost_micros: u64,
-    #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
-    #[serde(default)]
     pub success: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Route {
     pub provider: String,
     pub model: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub schema_version: u32,
     pub name: String,
     pub fallback: Vec<Route>,
-    #[serde(default)]
     pub budget_micros: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Assignment {
     pub request_id: String,
-    pub selected: Option<String>,
+    pub selected: Option<Route>,
     pub cost_micros: u64,
     pub latency_ms: Option<u64>,
     pub reason: Option<String>,
@@ -89,8 +91,10 @@ pub struct Sweep {
     pub results: Vec<Metrics>,
 }
 
-fn route_key(provider: &str, model: &str) -> String {
-    format!("{provider}/{model}")
+fn valid_label(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_LABEL_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 impl Policy {
@@ -98,17 +102,20 @@ impl Policy {
         if self.schema_version != SCHEMA_VERSION {
             return Err("unsupported policy schema_version".into());
         }
-        if self.name.trim().is_empty() || self.fallback.is_empty() {
+        if !valid_label(&self.name) || self.fallback.is_empty() {
             return Err("policy name and fallback routes must be nonempty".into());
+        }
+        if self.fallback.len() > MAX_ROUTES {
+            return Err("policy exceeds route limit".into());
         }
         let mut seen = BTreeSet::new();
         for route in &self.fallback {
-            if route.provider.trim().is_empty()
-                || route.model.trim().is_empty()
-                || !seen.insert(route_key(&route.provider, &route.model))
+            if !valid_label(&route.provider)
+                || !valid_label(&route.model)
+                || !seen.insert((&route.provider, &route.model))
             {
                 return Err(
-                    "fallback routes must have unique nonempty provider/model names".into(),
+                    "fallback routes must have unique, bounded provider/model names".into(),
                 );
             }
         }
@@ -124,10 +131,9 @@ fn validate_events(requests: &[RequestEvent], outcomes: &[OutcomeEvent]) -> Resu
     let mut request_tokens = BTreeMap::new();
     for r in requests {
         if r.schema_version != SCHEMA_VERSION
-            || r.id.trim().is_empty()
-            || r.input_tokens == 0
-            || r.output_tokens == 0
-            || r.input_tokens.checked_add(r.output_tokens).is_none()
+            || !valid_label(&r.id)
+            || r.input_tokens > MAX_TOKENS_PER_DIRECTION
+            || r.output_tokens > MAX_TOKENS_PER_DIRECTION
             || !ids.insert(&r.id)
         {
             return Err(format!("invalid or duplicate request event {:?}", r.id));
@@ -137,12 +143,11 @@ fn validate_events(requests: &[RequestEvent], outcomes: &[OutcomeEvent]) -> Resu
     let mut outcome_keys = BTreeSet::new();
     for o in outcomes {
         if o.schema_version != SCHEMA_VERSION
-            || o.request_id.trim().is_empty()
-            || o.provider.trim().is_empty()
-            || o.model.trim().is_empty()
-            || o.input_tokens == 0
-            || o.output_tokens == 0
-            || o.latency_ms == 0
+            || !valid_label(&o.request_id)
+            || !valid_label(&o.provider)
+            || !valid_label(&o.model)
+            || o.input_tokens > MAX_TOKENS_PER_DIRECTION
+            || o.output_tokens > MAX_TOKENS_PER_DIRECTION
             || !outcome_keys.insert((&o.request_id, &o.provider, &o.model))
         {
             return Err(format!(
@@ -241,7 +246,10 @@ pub fn replay(
             latencies.push(outcome.latency_ms);
             assignments.push(Assignment {
                 request_id: request.id.clone(),
-                selected: Some(route_key(&outcome.provider, &outcome.model)),
+                selected: Some(Route {
+                    provider: outcome.provider.clone(),
+                    model: outcome.model.clone(),
+                }),
                 cost_micros: outcome.cost_micros,
                 latency_ms: Some(outcome.latency_ms),
                 reason: None,
@@ -342,7 +350,7 @@ pub fn synthetic_fixture(seed: u64, count: usize) -> (Vec<RequestEvent>, Vec<Out
             .wrapping_add(1442695040888963407);
         state
     };
-    let n = count.min(MAX_EVENTS / 2);
+    let n = count.min(MAX_SYNTHETIC_REQUESTS);
     let mut requests = Vec::with_capacity(n);
     let mut outcomes = Vec::with_capacity(n * 2);
     for i in 0..n {
@@ -399,6 +407,41 @@ pub fn synthetic_fixture(seed: u64, count: usize) -> (Vec<RequestEvent>, Vec<Out
 mod tests {
     use super::*;
 
+    fn event_request(id: &str, required: &[Capability]) -> RequestEvent {
+        RequestEvent {
+            schema_version: SCHEMA_VERSION,
+            id: id.into(),
+            input_tokens: 10,
+            output_tokens: 5,
+            required: required.iter().cloned().collect(),
+            max_cost_micros: None,
+            max_latency_ms: None,
+        }
+    }
+
+    fn event_outcome(
+        request_id: &str,
+        provider: &str,
+        model: &str,
+        cost_micros: u64,
+        latency_ms: u64,
+        capabilities: &[Capability],
+        success: bool,
+    ) -> OutcomeEvent {
+        OutcomeEvent {
+            schema_version: SCHEMA_VERSION,
+            request_id: request_id.into(),
+            provider: provider.into(),
+            model: model.into(),
+            input_tokens: 10,
+            output_tokens: 5,
+            latency_ms,
+            cost_micros,
+            capabilities: capabilities.iter().cloned().collect(),
+            success,
+        }
+    }
+
     #[test]
     fn replay_enforces_capabilities_fallback_budget_and_percentiles() {
         let (requests, outcomes) = synthetic_fixture(7, 20);
@@ -409,6 +452,154 @@ mod tests {
         assert!(budgeted.unrouteable > 0);
         assert_eq!(budgeted.p95_latency_ms, Some(130));
         assert!(budgeted.policy_violations > 0);
+    }
+
+    #[test]
+    fn fallback_respects_request_constraints_and_exact_aggregate_budget() {
+        let policy = Policy {
+            schema_version: SCHEMA_VERSION,
+            name: "bounded-fallback".into(),
+            fallback: vec![
+                Route {
+                    provider: "fast".into(),
+                    model: "text".into(),
+                },
+                Route {
+                    provider: "capable".into(),
+                    model: "tools".into(),
+                },
+            ],
+            budget_micros: Some(10),
+        };
+        let requests = vec![
+            event_request("one", &[Capability::Tools]),
+            event_request("two", &[Capability::Tools]),
+        ];
+        let outcomes = vec![
+            event_outcome("one", "fast", "text", 1, 5, &[Capability::Text], true),
+            event_outcome("one", "capable", "tools", 10, 8, &[Capability::Tools], true),
+            event_outcome("two", "fast", "text", 1, 5, &[Capability::Text], true),
+            event_outcome("two", "capable", "tools", 10, 8, &[Capability::Tools], true),
+        ];
+
+        let metrics = replay(&policy, &requests, &outcomes).unwrap();
+        assert_eq!(metrics.estimated_cost_micros, 10);
+        assert_eq!(metrics.routed, 1);
+        assert_eq!(metrics.unrouteable, 1);
+        assert_eq!(metrics.policy_violations, 1);
+        assert_eq!(
+            metrics.assignments[0].selected,
+            Some(policy.fallback[1].clone())
+        );
+        assert_eq!(
+            metrics.assignments[1].reason.as_deref(),
+            Some("policy_budget")
+        );
+    }
+
+    #[test]
+    fn per_request_ceilings_skip_candidates_and_keep_route_identity_structured() {
+        let policy = Policy {
+            schema_version: SCHEMA_VERSION,
+            name: "request-ceilings".into(),
+            fallback: vec![
+                Route {
+                    provider: "fast".into(),
+                    model: "too-costly".into(),
+                },
+                Route {
+                    provider: "slow".into(),
+                    model: "too-slow".into(),
+                },
+                Route {
+                    provider: "provider/with/slash".into(),
+                    model: "model/also/slashed".into(),
+                },
+            ],
+            budget_micros: None,
+        };
+        let mut request = event_request("limited", &[Capability::Text]);
+        request.max_cost_micros = Some(5);
+        request.max_latency_ms = Some(10);
+        let outcomes = vec![
+            event_outcome(
+                "limited",
+                "fast",
+                "too-costly",
+                6,
+                5,
+                &[Capability::Text],
+                true,
+            ),
+            event_outcome(
+                "limited",
+                "slow",
+                "too-slow",
+                4,
+                11,
+                &[Capability::Text],
+                true,
+            ),
+            event_outcome(
+                "limited",
+                "provider/with/slash",
+                "model/also/slashed",
+                5,
+                10,
+                &[Capability::Text],
+                true,
+            ),
+        ];
+
+        let metrics = replay(&policy, &[request], &outcomes).unwrap();
+        assert_eq!(metrics.routed, 1);
+        assert_eq!(metrics.estimated_cost_micros, 5);
+        assert_eq!(
+            metrics.assignments[0].selected,
+            Some(policy.fallback[2].clone())
+        );
+    }
+
+    #[test]
+    fn event_validation_and_empty_latency_metrics_are_explicit() {
+        let policy = Policy {
+            schema_version: SCHEMA_VERSION,
+            name: "failure-only".into(),
+            fallback: vec![Route {
+                provider: "provider/with/slash".into(),
+                model: "model".into(),
+            }],
+            budget_micros: None,
+        };
+        let mut request = event_request("zero-output-is-valid", &[Capability::Text]);
+        request.output_tokens = 0;
+        let requests = vec![request];
+        let mut failed = event_outcome(
+            "zero-output-is-valid",
+            "provider/with/slash",
+            "model",
+            0,
+            0,
+            &[Capability::Text],
+            false,
+        );
+        failed.output_tokens = 0;
+
+        let metrics = replay(&policy, &requests, &[failed.clone()]).unwrap();
+        assert_eq!(metrics.routed, 0);
+        assert_eq!(metrics.p50_latency_ms, None);
+        assert_eq!(
+            metrics.assignments[0].reason.as_deref(),
+            Some("no_eligible_outcome")
+        );
+
+        let mut orphan = failed;
+        orphan.request_id = "unknown".into();
+        assert!(replay(&policy, &requests, &[orphan]).is_err());
+        let malformed: Result<RequestEvent, _> = serde_json::from_str(
+            r#"{"schema_version":1,"id":"x","input_tokens":1,"output_tokens":0,"required":[],"max_cost_micros":null,"max_latency_ms":null,"extra":true}"#,
+        );
+        assert!(malformed.is_err());
     }
 
     #[test]

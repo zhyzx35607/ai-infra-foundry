@@ -39,8 +39,17 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let output = match args.first().map(String::as_str) {
         Some("sweep") => {
+            if !(args.len() == 2 || args.len() == 3) {
+                return Err("usage: llm-routing-calibrator sweep SEED [COUNT]".into());
+            }
             let seed = args.get(1).ok_or("usage: llm-routing-calibrator sweep SEED [COUNT]")?.parse::<u64>().map_err(|_| "seed must be an unsigned integer")?;
             let count = args.get(2).map(|s| s.parse::<usize>().map_err(|_| "count must be an unsigned integer")).transpose()?.unwrap_or(100);
+            if count > llm_routing_calibrator::MAX_SYNTHETIC_REQUESTS {
+                return Err(format!(
+                    "count exceeds synthetic request limit ({})",
+                    llm_routing_calibrator::MAX_SYNTHETIC_REQUESTS
+                ));
+            }
             let (requests, outcomes) = synthetic_fixture(seed, count);
             serde_json::to_string_pretty(&sweep(seed, &requests, &outcomes).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?
         }
