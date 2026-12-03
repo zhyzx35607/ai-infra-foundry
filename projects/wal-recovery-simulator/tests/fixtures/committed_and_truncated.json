@@ -1,0 +1,30 @@
+[
+  {
+    "transaction_id": 7,
+    "sequence": 1,
+    "kind": {
+      "kind": "put",
+      "key": "account",
+      "value": "open"
+    },
+    "checksum": 777975470
+  },
+  {
+    "transaction_id": 7,
+    "sequence": 2,
+    "kind": {
+      "kind": "commit"
+    },
+    "checksum": 3569426527
+  },
+  {
+    "transaction_id": 8,
+    "sequence": 3,
+    "kind": {
+      "kind": "put",
+      "key": "ghost",
+      "value": "partial"
+    },
+    "checksum": 1740575
+  }
+]
