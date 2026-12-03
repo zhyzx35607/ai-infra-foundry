@@ -1,0 +1,14 @@
+[package]
+name = "filesystem-journal-simulator"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic filesystem journal crash and recovery simulator"
+license = "MIT"
+
+[lib]
+name = "filesystem_journal_simulator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "journal-sim"
+path = "src/main.rs"
