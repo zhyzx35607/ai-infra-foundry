@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "fixture-app",
+  "environment_allowlist": ["LANG"],
+  "environment": {"LANG": "C.UTF-8"},
+  "toolchain": {"compiler": "fixture-cc 1.0"},
+  "dependencies": [
+    {
+      "id": "lib-a",
+      "name": "lib-a",
+      "version": "1.0.0",
+      "source": "registry:fixture",
+      "checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "dependencies": []
+    }
+  ],
+  "build_inputs": {"profile": "release", "build_timestamp": "2025-01-02T00:00:00Z"},
+  "volatile_fields": ["/build_inputs/build_timestamp"]
+}
