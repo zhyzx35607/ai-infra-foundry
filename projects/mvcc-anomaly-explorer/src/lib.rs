@@ -67,28 +67,10 @@ pub struct Analysis {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictKind {
-    AntiDependency,
-    WriteRead,
-    WriteWrite,
-}
-
-impl ConflictKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::AntiDependency => "anti_dependency",
-            Self::WriteRead => "write_read",
-            Self::WriteWrite => "write_write",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ConflictEdge {
     pub from: String,
     pub to: String,
-    pub kind: ConflictKind,
+    pub kind: String,
     pub key: String,
 }
 
@@ -335,7 +317,7 @@ fn find_write_conflicts(
                     history.conflict_edges.insert(ConflictEdge {
                         from: prior.writer.clone(),
                         to: transaction.id.clone(),
-                        kind: ConflictKind::WriteWrite,
+                        kind: "write_write".into(),
                         key: (*key).to_owned(),
                     });
                 }
@@ -371,7 +353,7 @@ fn observe_operations(history: &mut History, transaction: &Transaction, is_abort
                             let edge = ConflictEdge {
                                 from: version.writer,
                                 to: transaction.id.clone(),
-                                kind: ConflictKind::WriteRead,
+                                kind: "write_read".into(),
                                 key: key.clone(),
                             };
                             history.graph_edges.insert(edge.clone());
@@ -399,7 +381,7 @@ fn record_committed_writes(
                 let edge = ConflictEdge {
                     from: prior.writer.clone(),
                     to: transaction.id.clone(),
-                    kind: ConflictKind::WriteWrite,
+                    kind: "write_write".into(),
                     key: (*key).to_owned(),
                 };
                 history.graph_edges.insert(edge.clone());
@@ -437,7 +419,7 @@ fn add_anti_dependencies(history: &mut History) -> Result<(), String> {
                     edges.push(ConflictEdge {
                         from: observation.transaction.clone(),
                         to: version.writer.clone(),
-                        kind: ConflictKind::AntiDependency,
+                        kind: "anti_dependency".into(),
                         key: observation.key.clone(),
                     });
                 }
@@ -526,19 +508,20 @@ fn cycle_witness_schedule(schedule: &Schedule, history: &History, cycle: &[Strin
         else {
             continue;
         };
-        match &edge.kind {
-            ConflictKind::AntiDependency => {
+        match edge.kind.as_str() {
+            "anti_dependency" => {
                 require_read(&mut required, &edge.from, &edge.key);
                 require_write(&mut required, &edge.to, &edge.key);
             }
-            ConflictKind::WriteRead => {
+            "write_read" => {
                 require_write(&mut required, &edge.from, &edge.key);
                 require_read(&mut required, &edge.to, &edge.key);
             }
-            ConflictKind::WriteWrite => {
+            "write_write" => {
                 require_write(&mut required, &edge.from, &edge.key);
                 require_write(&mut required, &edge.to, &edge.key);
             }
+            _ => {}
         }
     }
 
@@ -737,9 +720,9 @@ fn is_two_transaction_write_skew(
     let first = &cycle[0];
     let second = &cycle[1];
     let has_anti_edge = |from: &str, to: &str| {
-        edges.iter().any(|edge| {
-            edge.from == from && edge.to == to && edge.kind == ConflictKind::AntiDependency
-        })
+        edges
+            .iter()
+            .any(|edge| edge.from == from && edge.to == to && edge.kind == "anti_dependency")
     };
     if !has_anti_edge(first, second) || !has_anti_edge(second, first) {
         return false;
@@ -776,10 +759,7 @@ fn explain_cycle(cycle: &[String], edges: &BTreeSet<ConflictEdge>) -> String {
         {
             explanation.push(format!(
                 "{} -> {} ({} on {})",
-                edge.from,
-                edge.to,
-                edge.kind.as_str(),
-                edge.key
+                edge.from, edge.to, edge.kind, edge.key
             ));
         }
     }
