@@ -1,0 +1,16 @@
+[package]
+name = "mvcc-lsm-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Crash-recoverable single-process MVCC LSM storage kernel"
+license = "MIT"
+
+[lib]
+name = "mvcc_lsm_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mvcc-lsm-kernel"
+path = "src/main.rs"
+
+[dependencies]
