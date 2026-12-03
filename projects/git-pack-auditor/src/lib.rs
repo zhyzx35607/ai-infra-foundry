@@ -37,6 +37,7 @@ pub struct Audit {
     pub reachable_objects: usize,
     pub missing_objects: Vec<String>,
     pub unreachable_objects: Vec<String>,
+    pub duplicate_objects: Vec<String>,
     pub objects: Vec<ObjectSummary>,
 }
 
@@ -347,7 +348,16 @@ pub fn audit<R: Read>(
         verify_index_objects(data, idx.version, &summaries)?;
     }
     let graph = reachability(roots, &objects_by_id)?;
-    let all_ids: BTreeSet<String> = summaries.iter().map(|o| o.id.clone()).collect();
+    let mut id_counts = std::collections::BTreeMap::<String, usize>::new();
+    for object in &summaries {
+        *id_counts.entry(object.id.clone()).or_default() += 1;
+    }
+    let all_ids: BTreeSet<String> = id_counts.keys().cloned().collect();
+    let duplicate_objects = id_counts
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(id, _)| id.clone())
+        .collect();
     let reachable_ids: HashSet<String> = graph.reachable.iter().map(|id| hex(id)).collect();
     let unreachable = all_ids
         .into_iter()
@@ -363,6 +373,7 @@ pub fn audit<R: Read>(
         reachable_objects: graph.reachable.len(),
         missing_objects: graph.missing.into_iter().map(|id| hex(&id)).collect(),
         unreachable_objects: unreachable,
+        duplicate_objects,
         objects: summaries,
     })
 }
@@ -462,12 +473,9 @@ fn inspect_index(
     if data.len() as u64 > max_bytes {
         return fail("index exceeds max_index_bytes");
     }
-    if data.len() < 1024 + HASH_LEN * 2 {
-        return fail("truncated index at byte 0");
-    }
     let (version, fanout_start) = if data.starts_with(&[0xff, b't', b'O', b'c']) {
-        if data.len() < 8 + 1024 {
-            return fail("truncated v2 index fanout at byte 0");
+        if data.len() < 8 {
+            return fail("truncated v2 index header at byte 0");
         }
         let v = u32::from_be_bytes(data[4..8].try_into().unwrap());
         if v != 2 {
@@ -477,65 +485,114 @@ fn inspect_index(
     } else {
         (1, 0)
     };
+    let minimum = fanout_start + 1024 + HASH_LEN * 2;
+    if data.len() < minimum {
+        return fail("truncated index fanout or checksums at byte 0");
+    }
     let mut fanout = [0u32; 256];
     for (i, x) in fanout.iter_mut().enumerate() {
-        let s = fanout_start + i * 4;
-        *x = u32::from_be_bytes(data[s..s + 4].try_into().unwrap());
+        *x = u32::from_be_bytes(
+            data[fanout_start + i * 4..fanout_start + i * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
     }
     if fanout.windows(2).any(|w| w[0] > w[1]) || fanout[255] as usize != entries.len() {
         return fail("index fanout inconsistent at byte 0");
     }
     let n = entries.len();
     let names_start = fanout_start + 1024;
-    let crc_start = names_start
-        .checked_add(if version == 2 { n * HASH_LEN } else { 0 })
-        .ok_or_else(|| Error("index table size overflow".into()))?;
-    let offsets_start = crc_start
-        .checked_add(if version == 2 { n * 4 } else { 0 })
-        .ok_or_else(|| Error("index table size overflow".into()))?;
-    let min_end = offsets_start
-        .checked_add(n * 4)
-        .and_then(|x| x.checked_add(2 * HASH_LEN))
-        .ok_or_else(|| Error("index table size overflow".into()))?;
-    if data.len() < min_end {
-        return fail(format!("truncated index tables at byte {offsets_start}"));
+    let base_end = if version == 1 {
+        names_start.checked_add(
+            n.checked_mul(HASH_LEN + 4)
+                .ok_or_else(|| Error("index table size overflow".into()))?,
+        )
+    } else {
+        names_start.checked_add(
+            n.checked_mul(HASH_LEN + 8)
+                .ok_or_else(|| Error("index table size overflow".into()))?,
+        )
     }
-    let offset_slots = data[offsets_start..offsets_start + n * 4]
-        .as_chunks::<4>()
-        .0;
-    let large_count = offset_slots
-        .iter()
-        .filter(|v| u32::from_be_bytes(**v) & 0x8000_0000 != 0)
-        .count();
-    let expected = min_end
-        .checked_add(large_count * 8)
+    .ok_or_else(|| Error("index table size overflow".into()))?;
+    if data.len() < base_end + HASH_LEN * 2 {
+        return fail(format!("truncated index tables at byte {names_start}"));
+    }
+    let mut indexed = Vec::<([u8; HASH_LEN], u64)>::with_capacity(n);
+    let (offsets_start, large_start, large_count) = if version == 1 {
+        for row in data[names_start..base_end]
+            .as_chunks::<{ HASH_LEN + 4 }>()
+            .0
+        {
+            indexed.push((
+                row[..HASH_LEN].try_into().unwrap(),
+                u64::from(u32::from_be_bytes(row[HASH_LEN..].try_into().unwrap())),
+            ));
+        }
+        (base_end, base_end, 0)
+    } else {
+        let crc_start = names_start + n * HASH_LEN;
+        let offsets_start = crc_start + n * 4;
+        for id in data[names_start..names_start + n * HASH_LEN]
+            .as_chunks::<HASH_LEN>()
+            .0
+        {
+            indexed.push((*id, 0));
+        }
+        let slots = data[offsets_start..offsets_start + n * 4]
+            .as_chunks::<4>()
+            .0;
+        let count = slots
+            .iter()
+            .filter(|slot| u32::from_be_bytes(**slot) & 0x8000_0000 != 0)
+            .count();
+        (offsets_start, offsets_start + n * 4, count)
+    };
+    if indexed.windows(2).any(|w| w[0].0 > w[1].0) {
+        return fail(format!(
+            "index object IDs are not sorted at byte {names_start}"
+        ));
+    }
+    let expected = large_start
+        .checked_add(
+            large_count
+                .checked_mul(8)
+                .ok_or_else(|| Error("index size overflow".into()))?,
+        )
+        .and_then(|x| x.checked_add(HASH_LEN * 2))
         .ok_or_else(|| Error("index size overflow".into()))?;
     if data.len() != expected {
         return fail(format!("index length inconsistent at byte {expected}"));
     }
-    let sums_at = expected - 2 * HASH_LEN;
+    if version == 2 {
+        let slots = data[offsets_start..offsets_start + n * 4]
+            .as_chunks::<4>()
+            .0;
+        for (i, slot) in slots.iter().enumerate() {
+            let raw = u32::from_be_bytes(*slot);
+            let off = if raw & 0x8000_0000 == 0 {
+                u64::from(raw)
+            } else {
+                let large_index = (raw & 0x7fff_ffff) as usize;
+                if large_index >= large_count {
+                    return fail(format!(
+                        "large offset reference out of range at byte {}",
+                        offsets_start + i * 4
+                    ));
+                }
+                u64::from_be_bytes(
+                    data[large_start + large_index * 8..large_start + large_index * 8 + 8]
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            indexed[i].1 = off;
+        }
+    }
+    let sums_at = expected - HASH_LEN * 2;
     let pack_matches = data[sums_at..sums_at + HASH_LEN] == *pack_sum;
     let index_valid =
         Sha1::digest(&data[..expected - HASH_LEN]).as_slice() == &data[expected - HASH_LEN..];
-    let mut idx_offsets = Vec::with_capacity(n);
-    for (i, slot) in offset_slots.iter().enumerate() {
-        let raw = u32::from_be_bytes(*slot);
-        if version == 1 || raw & 0x8000_0000 == 0 {
-            idx_offsets.push(u64::from(raw));
-        } else {
-            let large_index = (raw & 0x7fff_ffff) as usize;
-            if large_index >= large_count {
-                return fail(format!(
-                    "large offset reference out of range at byte {}",
-                    offsets_start + i * 4
-                ));
-            }
-            let start = offsets_start + n * 4 + large_index * 8;
-            idx_offsets.push(u64::from_be_bytes(
-                data[start..start + 8].try_into().unwrap(),
-            ));
-        }
-    }
+    let mut idx_offsets: Vec<u64> = indexed.iter().map(|row| row.1).collect();
     let mut pack_offsets: Vec<u64> = entries.iter().map(|e| e.offset).collect();
     idx_offsets.sort_unstable();
     pack_offsets.sort_unstable();
@@ -569,6 +626,27 @@ fn verify_index_objects(data: &[u8], version: u32, entries: &[ObjectSummary]) ->
             return fail(format!(
                 "index object IDs do not match pack at byte {names_start}"
             ));
+        }
+    } else {
+        let mut by_offset: HashMap<u64, [u8; HASH_LEN]> = HashMap::new();
+        for entry in entries {
+            let mut id = [0; HASH_LEN];
+            for (i, byte) in id.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&entry.id[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            by_offset.insert(entry.offset, id);
+        }
+        for (i, row) in data[names_start..names_start + entries.len() * (HASH_LEN + 4)]
+            .as_chunks::<{ HASH_LEN + 4 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let id: [u8; HASH_LEN] = row[..HASH_LEN].try_into().unwrap();
+            let offset = u64::from(u32::from_be_bytes(row[HASH_LEN..].try_into().unwrap()));
+            if by_offset.get(&offset) != Some(&id) {
+                return fail(format!("index object ID or offset mismatch at row {i}"));
+            }
         }
     }
     let mut counts = [0u32; 256];

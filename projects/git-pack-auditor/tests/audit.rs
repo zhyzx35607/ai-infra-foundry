@@ -13,6 +13,71 @@ fn hex(id: [u8; 20]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn index_v2(pack: &[u8], objects: &[(&[u8], u32)]) -> Vec<u8> {
+    let mut rows: Vec<_> = objects
+        .iter()
+        .map(|(data, offset)| (oid("blob", data), *offset))
+        .collect();
+    rows.sort_by_key(|row| row.0);
+    let mut index = vec![0xff, b't', b'O', b'c'];
+    index.extend_from_slice(&2u32.to_be_bytes());
+    for bucket in 0..256 {
+        index.extend_from_slice(
+            &(rows.iter().filter(|(id, _)| id[0] <= bucket as u8).count() as u32).to_be_bytes(),
+        );
+    }
+    for (id, _) in &rows {
+        index.extend_from_slice(id);
+    }
+    for _ in &rows {
+        index.extend_from_slice(&0u32.to_be_bytes());
+    }
+    for (_, offset) in &rows {
+        index.extend_from_slice(&offset.to_be_bytes());
+    }
+    index.extend_from_slice(&pack[pack.len() - 20..]);
+    let sum = Sha1::digest(&index);
+    index.extend_from_slice(&sum);
+    index
+}
+
+fn packed_offsets(pack: &[u8], count: usize) -> Vec<u32> {
+    let mut offsets = Vec::new();
+    let mut cursor = 12;
+    for _ in 0..count {
+        offsets.push(cursor as u32);
+        let mut b = pack[cursor];
+        cursor += 1;
+        while b & 0x80 != 0 {
+            b = pack[cursor];
+            cursor += 1;
+        }
+        let mut decoder = flate2::Decompress::new(true);
+        let mut output = vec![0; 1024];
+        decoder
+            .decompress(
+                &pack[cursor..],
+                &mut output,
+                flate2::FlushDecompress::Finish,
+            )
+            .unwrap();
+        cursor += decoder.total_in() as usize;
+    }
+    offsets
+}
+
+fn cli(pack: &std::path::Path, index: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_git-pack-auditor"))
+        .args([
+            "audit",
+            pack.to_str().unwrap(),
+            "--index",
+            index.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn resolves_graph_and_reports_unreachable_objects() {
     let blob = b"payload";
@@ -140,4 +205,104 @@ fn resolves_reference_delta_by_base_object_id() {
     let result = audit(pack.as_slice(), None, &[hex(result_id)], Limits::default()).unwrap();
     assert_eq!(result.reachable_objects, 1);
     assert_eq!(result.objects[1].id, hex(result_id));
+}
+
+#[test]
+fn cli_accepts_valid_index_and_rejects_checksum_order_offset_and_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = build_pack_fixture(&[(3, b"zeta"), (3, b"alpha")]);
+    let offsets = packed_offsets(&pack, 2);
+    let pack_path = dir.path().join("objects.pack");
+    std::fs::write(&pack_path, &pack).unwrap();
+    let valid = index_v2(&pack, &[(b"zeta", offsets[0]), (b"alpha", offsets[1])]);
+    let index_path = dir.path().join("objects.idx");
+    std::fs::write(&index_path, &valid).unwrap();
+    let output = cli(&pack_path, &index_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("\"index_checksum_valid\":true"));
+
+    let mut bad_checksum = valid.clone();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 1;
+    std::fs::write(&index_path, bad_checksum).unwrap();
+    assert!(!cli(&pack_path, &index_path).status.success());
+
+    let mut bad_order = valid.clone();
+    let names = 8 + 1024;
+    for i in 0..20 {
+        bad_order.swap(names + i, names + 20 + i);
+    }
+    let sum_at = bad_order.len() - 20;
+    let sum = Sha1::digest(&bad_order[..sum_at]);
+    bad_order[sum_at..].copy_from_slice(&sum);
+    std::fs::write(&index_path, bad_order).unwrap();
+    assert!(String::from_utf8_lossy(&cli(&pack_path, &index_path).stderr).contains("not sorted"));
+
+    let mut bad_offset = valid.clone();
+    let offset_table = 8 + 1024 + 2 * 20 + 2 * 4;
+    bad_offset[offset_table..offset_table + 4].copy_from_slice(&999u32.to_be_bytes());
+    let sum_at = bad_offset.len() - 20;
+    let sum = Sha1::digest(&bad_offset[..sum_at]);
+    bad_offset[sum_at..].copy_from_slice(&sum);
+    std::fs::write(&index_path, bad_offset).unwrap();
+    assert!(
+        String::from_utf8_lossy(&cli(&pack_path, &index_path).stderr).contains("index consistency")
+    );
+
+    std::fs::write(&index_path, &valid[..valid.len() - 3]).unwrap();
+    assert!(!cli(&pack_path, &index_path).status.success());
+}
+
+#[test]
+fn reports_duplicate_ids_in_inventory() {
+    let pack = build_pack_fixture(&[(3, b"same"), (3, b"same")]);
+    let result = audit(pack.as_slice(), None, &[], Limits::default()).unwrap();
+    assert_eq!(result.duplicate_objects, vec![hex(oid("blob", b"same"))]);
+}
+
+#[test]
+fn accepts_v1_index_and_reads_bounded_root_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = build_pack_fixture(&[(3, b"manifest root")]);
+    let id = oid("blob", b"manifest root");
+    let mut index = Vec::new();
+    for bucket in 0..256 {
+        index.extend_from_slice(&u32::from(id[0] <= bucket as u8).to_be_bytes());
+    }
+    index.extend_from_slice(&id);
+    index.extend_from_slice(&12u32.to_be_bytes());
+    index.extend_from_slice(&pack[pack.len() - 20..]);
+    let sum = Sha1::digest(&index);
+    index.extend_from_slice(&sum);
+    let pack_path = dir.path().join("objects.pack");
+    let index_path = dir.path().join("objects.idx");
+    let roots_path = dir.path().join("roots.txt");
+    std::fs::write(&pack_path, &pack).unwrap();
+    std::fs::write(&index_path, index).unwrap();
+    std::fs::write(&roots_path, format!("{}\n", hex(id))).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_git-pack-auditor"))
+        .args([
+            "audit",
+            pack_path.to_str().unwrap(),
+            "--index",
+            index_path.to_str().unwrap(),
+            "--roots-file",
+            roots_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["index"]["version"], 1);
+    assert_eq!(report["reachable_objects"], 1);
 }
