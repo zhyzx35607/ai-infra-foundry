@@ -1,0 +1,14 @@
+{
+  "seed": 7,
+  "requests": 1,
+  "output_tokens": 4,
+  "draft_length": 2,
+  "batch_size": 1,
+  "acceptance_probability": 1.0,
+  "draft_compute_us": 1.0,
+  "draft_memory_us": 0.0,
+  "verifier_compute_us": 2.0,
+  "verifier_memory_us": 0.0,
+  "recovery_compute_us": 1.0,
+  "recovery_memory_us": 0.0
+}

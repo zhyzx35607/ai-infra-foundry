@@ -1,8 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+const MAX_REQUESTS: usize = 100_000;
+const MAX_OUTPUT_TOKENS: usize = 100_000;
+const MAX_DRAFT_LENGTH: usize = 10_000;
+const MAX_BATCH_SIZE: usize = 1_000_000;
+const MAX_TOTAL_OUTPUT_TOKENS: usize = 10_000_000;
+const MAX_PROPOSED_POSITIONS: usize = 100_000_000;
+const MIN_OPERATION_COST_US: f64 = 0.000000001;
+const MAX_PER_TOKEN_COST_US: f64 = 1_000_000_000.0;
+
 /// Per-request workload and hardware parameters. All costs are microseconds per token.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub seed: u64,
     pub requests: usize,
@@ -10,7 +19,7 @@ pub struct Config {
     pub draft_length: usize,
     pub batch_size: usize,
     pub acceptance_probability: f64,
-    /// Optional probability for each draft position (independent Bernoulli draws).
+    /// Optional independent Bernoulli acceptance probability for each draft position.
     pub acceptance_distribution: Vec<f64>,
     pub draft_compute_us: f64,
     pub draft_memory_us: f64,
@@ -50,7 +59,7 @@ pub struct Metrics {
     pub tokens_per_second: f64,
     /// Number of verifier invocations, each scoring one draft batch.
     pub target_calls: usize,
-    /// Number of draft positions actually scored by the target.
+    /// Number of target positions scored, including one next-token position per verification.
     pub verifier_tokens: usize,
     pub draft_tokens: usize,
     pub accepted_draft_tokens: usize,
@@ -88,7 +97,7 @@ impl Rng {
 fn percentile(values: &[f64], p: f64) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    sorted[((sorted.len() - 1) as f64 * p).ceil() as usize]
+    sorted[(sorted.len() as f64 * p).ceil() as usize - 1]
 }
 
 fn checked(c: &Config) -> Result<(), String> {
@@ -97,10 +106,10 @@ fn checked(c: &Config) -> Result<(), String> {
             "requests, output_tokens, draft_length, and batch_size must be positive".into(),
         );
     }
-    if c.requests > 100_000
-        || c.output_tokens > 100_000
-        || c.draft_length > 10_000
-        || c.batch_size > 1_000_000
+    if c.requests > MAX_REQUESTS
+        || c.output_tokens > MAX_OUTPUT_TOKENS
+        || c.draft_length > MAX_DRAFT_LENGTH
+        || c.batch_size > MAX_BATCH_SIZE
     {
         return Err(
             "requests, output_tokens, draft_length, or batch_size exceeds the supported bound"
@@ -111,22 +120,34 @@ fn checked(c: &Config) -> Result<(), String> {
         .requests
         .checked_mul(c.output_tokens)
         .ok_or("request token count overflows")?;
-    if total > 10_000_000 {
+    if total > MAX_TOTAL_OUTPUT_TOKENS {
         return Err("total generated token count exceeds the supported bound of 10000000".into());
+    }
+    let proposal_bound = total
+        .checked_mul(c.draft_length.min(c.output_tokens))
+        .ok_or("maximum proposed-position count overflows")?;
+    if proposal_bound > MAX_PROPOSED_POSITIONS {
+        return Err(
+            "maximum proposed-position count exceeds the supported bound of 100000000".into(),
+        );
     }
     if !c.acceptance_probability.is_finite() || !(0.0..=1.0).contains(&c.acceptance_probability) {
         return Err("acceptance_probability must be between zero and one".into());
     }
-    if !c.acceptance_distribution.is_empty()
-        && (c.acceptance_distribution.len() != c.draft_length
-            || c.acceptance_distribution
-                .iter()
-                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p)))
-    {
-        return Err(
-            "acceptance_distribution must contain one probability in [0,1] per draft position"
-                .into(),
-        );
+    if !c.acceptance_distribution.is_empty() {
+        if c.acceptance_distribution.len() != c.draft_length {
+            return Err(
+                "acceptance_distribution must contain one probability per draft position".into(),
+            );
+        }
+        if c.acceptance_distribution
+            .iter()
+            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+        {
+            return Err(
+                "acceptance_distribution probabilities must be between zero and one".into(),
+            );
+        }
     }
     let costs = [
         c.draft_compute_us,
@@ -136,17 +157,26 @@ fn checked(c: &Config) -> Result<(), String> {
         c.recovery_compute_us,
         c.recovery_memory_us,
     ];
-    if costs.iter().any(|x| !x.is_finite() || *x < 0.0) {
-        return Err("cost parameters must be finite and nonnegative".into());
+    if costs
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.0 || *x > MAX_PER_TOKEN_COST_US)
+    {
+        return Err(
+            "cost parameters must be finite and between zero and 1000000000 microseconds per token"
+                .into(),
+        );
     }
     let combined = [
         c.draft_compute_us + c.draft_memory_us,
         c.verifier_compute_us + c.verifier_memory_us,
         c.recovery_compute_us + c.recovery_memory_us,
     ];
-    if combined.iter().any(|x| !x.is_finite()) || combined.contains(&0.0) {
+    if combined
+        .iter()
+        .any(|x| !x.is_finite() || *x < MIN_OPERATION_COST_US)
+    {
         return Err(
-            "each operation must have a finite positive combined compute and memory cost".into(),
+            "each operation's combined compute and memory cost must be at least 0.000000001 microseconds".into(),
         );
     }
     Ok(())
@@ -187,8 +217,8 @@ struct Counters {
 }
 
 /// Simulates independent Bernoulli acceptance draws in draft order. Verification
-/// stops on the first rejection. Each verification scores the proposed positions;
-/// all-accepted batches emit one bonus token, while rejection emits one recovery token.
+/// scores the proposed positions and one next-token position. Draws stop on the
+/// first rejection, which emits one recovery token instead of the next-token bonus.
 pub fn simulate(c: &Config) -> Result<ResultSet, String> {
     checked(c)?;
     let mut rng = Rng(if c.seed == 0 {
@@ -201,8 +231,8 @@ pub fn simulate(c: &Config) -> Result<ResultSet, String> {
     let verify = c.verifier_compute_us + c.verifier_memory_us;
     let recovery = c.recovery_compute_us + c.recovery_memory_us;
     let total = c.requests * c.output_tokens;
-    let base_latency = c.output_tokens as f64 * verify;
-    let base_elapsed = total as f64 * verify / root_batch;
+    let base_latency = c.output_tokens as f64 * verify / root_batch;
+    let base_elapsed = base_latency;
     let base_latencies = vec![base_latency; c.requests];
     let baseline = metrics(
         c.requests,
@@ -223,7 +253,7 @@ pub fn simulate(c: &Config) -> Result<ResultSet, String> {
         while made < c.output_tokens {
             let n = c.draft_length.min(c.output_tokens - made);
             counters.draft_tokens += n;
-            time += n as f64 * draft / root_batch;
+            time += n as f64 * draft;
             let mut accepted = 0;
             for i in 0..n {
                 let p = c
@@ -238,7 +268,7 @@ pub fn simulate(c: &Config) -> Result<ResultSet, String> {
                 }
             }
             counters.target_calls += 1;
-            counters.verifier_tokens += n;
+            counters.verifier_tokens += n + 1;
             counters.accepted_draft_tokens += accepted;
             time += (n + 1) as f64 * verify / root_batch;
             if accepted < n {
@@ -303,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             (a.speculative.target_calls, a.speculative.verifier_tokens),
-            (2, 3)
+            (2, 5)
         );
         assert_eq!(a.speculative.latency_p50_us, 13.0); // (2 draft + 3 verifier) + (1 draft + 2 verifier)
         assert_eq!(a.speculative.elapsed_us, 13.0);
@@ -324,9 +354,96 @@ mod tests {
         })
         .is_err());
         assert!(simulate(&Config {
+            acceptance_distribution: vec![0.5, 1.01, 0.5, 0.5, 0.5],
+            ..Config::default()
+        })
+        .is_err());
+        assert!(simulate(&Config {
             requests: usize::MAX,
             ..Config::default()
         })
         .is_err());
+        assert!(simulate(&Config {
+            draft_compute_us: MAX_PER_TOKEN_COST_US * 2.0,
+            ..Config::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn rejection_case_counts_discarded_proposals_and_recovery_cost() {
+        let c = Config {
+            requests: 1,
+            output_tokens: 4,
+            draft_length: 2,
+            batch_size: 1,
+            acceptance_probability: 0.0,
+            draft_compute_us: 1.0,
+            draft_memory_us: 0.0,
+            verifier_compute_us: 2.0,
+            verifier_memory_us: 0.0,
+            recovery_compute_us: 1.0,
+            recovery_memory_us: 0.0,
+            ..Config::default()
+        };
+        let result = simulate(&c).unwrap();
+        assert_eq!(result.speculative.generated_tokens, 4);
+        assert_eq!(result.speculative.target_calls, 4);
+        assert_eq!(result.speculative.verifier_tokens, 11);
+        assert_eq!(result.speculative.draft_tokens, 7);
+        assert_eq!(result.speculative.accepted_draft_tokens, 0);
+        assert_eq!(result.speculative.draft_waste_tokens, 7);
+        assert_eq!(result.speculative.recovered_tokens, 4);
+        assert_eq!(result.speculative.latency_p50_us, 33.0);
+    }
+
+    #[test]
+    fn per_position_distribution_accepts_prefix_then_recovers() {
+        let c = Config {
+            requests: 1,
+            output_tokens: 4,
+            draft_length: 2,
+            batch_size: 1,
+            acceptance_distribution: vec![1.0, 0.0],
+            draft_compute_us: 1.0,
+            draft_memory_us: 0.0,
+            verifier_compute_us: 2.0,
+            verifier_memory_us: 0.0,
+            recovery_compute_us: 1.0,
+            recovery_memory_us: 0.0,
+            ..Config::default()
+        };
+        let result = simulate(&c).unwrap();
+        assert_eq!(result.speculative.target_calls, 2);
+        assert_eq!(result.speculative.accepted_draft_tokens, 2);
+        assert_eq!(result.speculative.draft_waste_tokens, 2);
+        assert_eq!(result.speculative.recovered_tokens, 2);
+        assert_eq!(result.speculative.latency_p50_us, 18.0);
+    }
+
+    #[test]
+    fn stochastic_seeded_run_repeats_exactly() {
+        let c = Config {
+            seed: 91,
+            requests: 4,
+            output_tokens: 16,
+            draft_length: 3,
+            acceptance_probability: 0.6,
+            ..Config::default()
+        };
+        let first = simulate(&c).unwrap();
+        let second = simulate(&c).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
+        );
+        assert!(first.speculative.accepted_draft_tokens > 0);
+        assert!(first.speculative.draft_waste_tokens > 0);
+    }
+
+    #[test]
+    fn percentile_uses_nearest_rank() {
+        assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0], 0.5), 2.0);
+        assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0], 0.95), 4.0);
     }
 }

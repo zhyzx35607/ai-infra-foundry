@@ -12,14 +12,20 @@ struct Cli {
     #[arg(short, long)]
     input: Option<String>,
     /// Comma-separated uniform acceptance probabilities to compare.
-    #[arg(long, conflicts_with = "sweep_draft_lengths")]
+    #[arg(long, conflicts_with_all = ["sweep_draft_lengths", "sweep_acceptance_distributions"])]
     sweep_acceptance: Option<String>,
     /// Comma-separated draft lengths to compare.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "sweep_acceptance_distributions")]
     sweep_draft_lengths: Option<String>,
+    /// JSON array of per-position acceptance distributions to compare.
+    #[arg(long)]
+    sweep_acceptance_distributions: Option<String>,
 }
 
 fn parse_points<T: std::str::FromStr>(source: &str, name: &str) -> Result<Vec<T>, String> {
+    if source.trim().is_empty() {
+        return Err(format!("{name} sweep cannot be empty"));
+    }
     let values = source
         .split(',')
         .map(|v| {
@@ -28,9 +34,6 @@ fn parse_points<T: std::str::FromStr>(source: &str, name: &str) -> Result<Vec<T>
                 .map_err(|_| format!("invalid {name} value: {v}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if values.is_empty() {
-        return Err(format!("{name} sweep cannot be empty"));
-    }
     Ok(values)
 }
 
@@ -64,6 +67,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut c = config.clone();
                 c.draft_length = n;
                 c.acceptance_distribution.clear();
+                simulate(&c)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(source) = cli.sweep_acceptance_distributions {
+        let distributions: Vec<Vec<f64>> = serde_json::from_str(&source)?;
+        if distributions.is_empty() {
+            return Err("acceptance distribution sweep cannot be empty".into());
+        }
+        distributions
+            .into_iter()
+            .map(|distribution| {
+                let mut c = config.clone();
+                c.acceptance_distribution = distribution;
                 simulate(&c)
             })
             .collect::<Result<Vec<_>, _>>()?
