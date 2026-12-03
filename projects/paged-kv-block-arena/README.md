@@ -7,6 +7,8 @@ The library exposes generation-tagged block handles, stale-handle validation, ex
 Run the deterministic oracle verifier and workload benchmark from this directory:
 
 ```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 cargo run --release -- verify --seed 41 --operations 100000 --blocks 256
 cargo run --release -- benchmark --seed 41 --operations 100000 --blocks 256
 ```
