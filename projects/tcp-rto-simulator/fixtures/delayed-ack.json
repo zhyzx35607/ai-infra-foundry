@@ -1,0 +1,1 @@
+{"config":{"min_rto_ms":20,"max_rto_ms":1000,"granularity_ms":5,"end_ms":200},"flows":[{"id":"delayed","segments":[{"send_ms":0,"ack_ms":5,"delayed_ack_ms":30}]}]}
