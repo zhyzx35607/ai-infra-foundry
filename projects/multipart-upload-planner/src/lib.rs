@@ -34,6 +34,19 @@ impl ProviderProfile {
         if self.max_object_size_bytes == 0 {
             errors.push("max_object_size_bytes must be positive".into());
         }
+        if self.max_object_size_bytes < self.min_final_part_size_bytes {
+            errors.push("max_object_size_bytes must allow at least one legal final part".into());
+        }
+        if let Some(capacity) = self
+            .max_part_size_bytes
+            .checked_mul(u64::from(self.max_parts))
+        {
+            if self.max_object_size_bytes > capacity {
+                errors.push(
+                    "max_object_size_bytes exceeds the capacity implied by max_parts and max_part_size_bytes".into(),
+                );
+            }
+        }
         if self.min_final_part_size_bytes == 0
             || self.min_final_part_size_bytes > self.max_part_size_bytes
         {
@@ -70,12 +83,13 @@ pub struct UploadPlan {
     pub parts: Vec<Part>,
     /// Part uploads plus one completion request.
     pub request_count: u64,
-    /// Bytes that can be retained if the upload is interrupted after any part.
+    /// Bytes in the non-final parts, reusable if interrupted before completion.
     pub recoverable_work_bytes: u64,
 }
 
-/// Selects the largest legal uniform part size, which minimizes part count.
-/// The final part may be shorter than the provider's non-final minimum.
+/// Uses the fewest parts possible, filling earlier parts while reserving the
+/// provider's minimum sizes for all remaining parts. The final part may be
+/// shorter than the provider's non-final minimum.
 pub fn plan_upload(
     profile: &ProviderProfile,
     object_size: u64,
@@ -194,6 +208,28 @@ mod tests {
         assert!(p.validate().is_err());
         p = profile();
         p.max_parts = 1;
-        assert!(plan_upload(&p, 11, 1).is_err());
+        p.max_object_size_bytes = 11;
+        assert!(p
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("capacity implied by max_parts")));
+    }
+
+    #[test]
+    fn honors_final_part_minimum_at_a_two_part_boundary() {
+        let mut p = profile();
+        p.min_part_size_bytes = 8;
+        p.min_final_part_size_bytes = 8;
+
+        let exact_minimum = plan_upload(&p, 16, 4).unwrap();
+        assert_eq!(
+            exact_minimum
+                .parts
+                .iter()
+                .map(|part| part.size_bytes)
+                .collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+        assert!(plan_upload(&p, 15, 4).is_err());
     }
 }

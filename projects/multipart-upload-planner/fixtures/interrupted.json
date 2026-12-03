@@ -1,1 +1,1 @@
-{"mode":"trace","profile":{"min_part_size_bytes":5,"max_part_size_bytes":10,"max_parts":4,"max_object_size_bytes":100},"object_size_bytes":24,"concurrency":3,"events":[{"kind":"initiated"},{"kind":"uploaded","part":1},{"kind":"retried","part":2}]}
+{"mode":"trace","profile":{"min_part_size_bytes":5,"max_part_size_bytes":10,"max_parts":4,"max_object_size_bytes":40},"object_size_bytes":24,"concurrency":3,"events":[{"kind":"initiated"},{"kind":"uploaded","part":1},{"kind":"retried","part":2}]}
