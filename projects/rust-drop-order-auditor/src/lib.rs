@@ -335,7 +335,7 @@ impl Analyzer {
                     index = statement_end.saturating_add(1).min(close);
                     continue;
                 }
-                let mut binding = self.make_binding(
+                let binding = self.make_binding(
                     &pattern,
                     type_tokens.as_deref(),
                     init_tokens.as_deref(),
@@ -351,12 +351,7 @@ impl Analyzer {
                 }
                 if let Some(binding) = binding {
                     let binding = if let Some(start) = init_start {
-                        self.inherit_tracked_initializer(
-                            binding,
-                            start,
-                            statement_end,
-                            active,
-                        )
+                        self.inherit_tracked_initializer(binding, start, statement_end, active)
                     } else {
                         binding
                     };
