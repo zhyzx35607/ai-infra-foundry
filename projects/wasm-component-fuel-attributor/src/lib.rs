@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use wasmparser::{
+    CanonicalFunction, ComponentAlias, ComponentExternalKind, Encoding, Instance, Parser, Payload,
+    Validator,
+};
 
 /// Resource limits applied while reading a module and analyzing its call graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,6 +15,7 @@ pub struct Limits {
     pub max_instructions: usize,
     pub max_section_bytes: usize,
     pub max_graph_steps: usize,
+    pub max_component_items: usize,
 }
 
 impl Default for Limits {
@@ -22,6 +27,7 @@ impl Default for Limits {
             max_instructions: 1_000_000,
             max_section_bytes: 16 * 1024 * 1024,
             max_graph_steps: 2_000_000,
+            max_component_items: 100_000,
         }
     }
 }
@@ -37,6 +43,8 @@ pub struct CostModel {
     pub constant: u64,
     pub numeric: u64,
     pub conversion: u64,
+    /// Cost charged for each modeled canonical ABI lift or lower adapter.
+    pub canonical_abi: u64,
     /// Host costs keyed by the exact module.field import name.
     pub host_calls: BTreeMap<String, u64>,
     pub default_host_call: u64,
@@ -52,6 +60,7 @@ impl Default for CostModel {
             constant: 1,
             numeric: 1,
             conversion: 1,
+            canonical_abi: 8,
             host_calls: BTreeMap::new(),
             default_host_call: 100,
         }
@@ -101,7 +110,36 @@ struct Function {
     local_fuel: u64,
     calls: Vec<u32>,
     indirect_call: bool,
+    unknown_cost: bool,
     diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+struct CoreImport {
+    module: String,
+    field: String,
+    function: u32,
+}
+
+struct CoreImportState<'a> {
+    functions: &'a mut Vec<Function>,
+    function_types: &'a mut Vec<u32>,
+    imports: &'a mut Vec<CoreImport>,
+    table_count: &'a mut u32,
+    memory_count: &'a mut u32,
+    global_count: &'a mut u32,
+}
+
+struct CoreModule {
+    functions: Vec<Function>,
+    imports: Vec<CoreImport>,
+    exports: BTreeMap<String, u32>,
+    start_function: Option<u32>,
+}
+
+#[derive(Default)]
+struct CoreInstance {
+    exports: BTreeMap<String, usize>,
 }
 
 struct Reader<'a> {
@@ -709,60 +747,98 @@ fn parse_type_section(reader: &mut Reader<'_>) -> Result<usize, String> {
 
 fn parse_import_section(
     reader: &mut Reader<'_>,
-    functions: &mut Vec<Function>,
-    function_types: &mut Vec<u32>,
     model: &CostModel,
     max_functions: usize,
+    state: &mut CoreImportState<'_>,
 ) -> Result<(), String> {
     let import_count = reader.u32()?;
     for _ in 0..import_count {
         let module = reader.name()?;
         let field = reader.name()?;
         let kind = reader.byte()?;
-        if kind != 0 {
-            return Err(format!(
-                "unsupported non-function import kind {kind} for {module}.{field}"
-            ));
+        match kind {
+            0 => {
+                if state.functions.len() >= max_functions {
+                    return Err("function limit exceeded".into());
+                }
+                let type_index = reader.u32()?;
+                let name = format!("{module}.{field}");
+                let local_fuel = model
+                    .host_calls
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(model.default_host_call);
+                state.functions.push(Function {
+                    name,
+                    imported: true,
+                    local_fuel,
+                    calls: Vec::new(),
+                    indirect_call: false,
+                    unknown_cost: false,
+                    diagnostics: Vec::new(),
+                });
+                state.imports.push(CoreImport {
+                    module,
+                    field,
+                    function: (state.functions.len() - 1) as u32,
+                });
+                state.function_types.push(type_index);
+            }
+            1 => {
+                let table_type = value_type(reader)?;
+                if !matches!(table_type, 0x70 | 0x6f) {
+                    return Err("unsupported table reference type".into());
+                }
+                parse_limits(reader, false)?;
+                *state.table_count = state
+                    .table_count
+                    .checked_add(1)
+                    .ok_or("table count overflow")?;
+            }
+            2 => {
+                if *state.memory_count != 0 {
+                    return Err("unsupported multiple memories".into());
+                }
+                parse_limits(reader, true)?;
+                *state.memory_count = 1;
+            }
+            3 => {
+                value_type(reader)?;
+                if reader.byte()? > 1 {
+                    return Err("invalid global mutability".into());
+                }
+                *state.global_count = state
+                    .global_count
+                    .checked_add(1)
+                    .ok_or("global count overflow")?;
+            }
+            other => {
+                return Err(format!(
+                    "unsupported non-function import kind {other} for {module}.{field}"
+                ));
+            }
         }
-        if functions.len() >= max_functions {
-            return Err("function limit exceeded".into());
-        }
-        let type_index = reader.u32()?;
-        let name = format!("{module}.{field}");
-        let local_fuel = model
-            .host_calls
-            .get(&name)
-            .copied()
-            .unwrap_or(model.default_host_call);
-        functions.push(Function {
-            name,
-            imported: true,
-            local_fuel,
-            calls: Vec::new(),
-            indirect_call: false,
-            diagnostics: Vec::new(),
-        });
-        function_types.push(type_index);
     }
     Ok(())
 }
 
-/// Analyze a WebAssembly core module. Component binaries and unsupported proposals are rejected
-/// with explicit diagnostics. Loop iterations and input-dependent repetition are not multiplied.
-pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Report, String> {
+fn parse_core_module(
+    bytes: &[u8],
+    model: &CostModel,
+    limits: &Limits,
+    instruction_budget: &mut usize,
+) -> Result<CoreModule, String> {
     if bytes.len() > limits.max_bytes {
         return Err("module byte limit exceeded".into());
     }
     if bytes.get(..8) != Some(b"\0asm\x01\0\0\0") {
-        return Err(
-            "unsupported input: expected WebAssembly core module version 1; component binaries are not decoded"
-                .into(),
-        );
+        return Err("expected WebAssembly core module version 1".into());
     }
 
     let mut reader = Reader { bytes, pos: 8 };
     let mut functions = Vec::new();
     let mut function_types = Vec::new();
+    let mut imports = Vec::new();
     let mut defined_types = Vec::new();
     let mut bodies = Vec::new();
     let mut exports = Vec::new();
@@ -772,6 +848,7 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
     let mut element_count = 0u32;
     let mut table_count = 0u32;
     let mut memory_count = 0u32;
+    let mut global_count = 0u32;
     let mut type_count = 0usize;
     let mut declared_data_count = None;
     let mut actual_data_count = None;
@@ -830,10 +907,16 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
             1 => type_count = parse_type_section(&mut section)?,
             2 => parse_import_section(
                 &mut section,
-                &mut functions,
-                &mut function_types,
                 model,
                 limits.max_functions,
+                &mut CoreImportState {
+                    functions: &mut functions,
+                    function_types: &mut function_types,
+                    imports: &mut imports,
+                    table_count: &mut table_count,
+                    memory_count: &mut memory_count,
+                    global_count: &mut global_count,
+                },
             )?,
             3 => {
                 let count = section.u32()? as usize;
@@ -860,7 +943,7 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
             }
             5 => {
                 let count = section.u32()?;
-                if count > 1 {
+                if count > 1 || (count == 1 && memory_count != 0) {
                     return Err("unsupported multiple memories".into());
                 }
                 for _ in 0..count {
@@ -876,6 +959,7 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
                         return Err("invalid global mutability".into());
                     }
                     parse_const_expression(&mut section)?;
+                    global_count = global_count.checked_add(1).ok_or("global count overflow")?;
                 }
             }
             7 => {
@@ -887,15 +971,27 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
                     let name = section.name()?;
                     let kind = section.byte()?;
                     let index = section.u32()?;
-                    if kind != 0 {
-                        return Err(format!(
-                            "unsupported non-function export kind {kind} for {name}"
-                        ));
-                    }
                     if !export_names.insert(name.clone()) {
                         return Err(format!("duplicate export name {name}"));
                     }
-                    exports.push((name, index));
+                    match kind {
+                        0 => exports.push((name, index)),
+                        1 if index < table_count => {}
+                        2 if index < memory_count => {}
+                        3 if index < global_count => {}
+                        1 => {
+                            return Err(format!("export {name} table index {index} out of range"));
+                        }
+                        2 => {
+                            return Err(format!("export {name} memory index {index} out of range"));
+                        }
+                        3 => {
+                            return Err(format!("export {name} global index {index} out of range"));
+                        }
+                        other => {
+                            return Err(format!("unsupported export kind {other} for {name}"));
+                        }
+                    }
                 }
             }
             8 => start_function = Some(section.u32()?),
@@ -943,13 +1039,12 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
     }
 
     let import_count = functions.len();
-    let mut instruction_budget = limits.max_instructions;
     for (body_index, body) in bodies.iter().enumerate() {
         let function_index = import_count + body_index;
         let decoded = decode_body(
             body,
             model,
-            &mut instruction_budget,
+            instruction_budget,
             BodyContext {
                 type_count,
                 table_count,
@@ -968,6 +1063,7 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
             local_fuel: decoded.local_fuel,
             calls: decoded.calls,
             indirect_call: decoded.indirect_call,
+            unknown_cost: false,
             diagnostics: decoded.diagnostics,
         });
     }
@@ -1001,24 +1097,66 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
         }
     }
 
+    let exports = exports.into_iter().collect();
+    Ok(CoreModule {
+        functions,
+        imports,
+        exports,
+        start_function,
+    })
+}
+
+/// Analyze a WebAssembly core module or component. Canonical adapters use the configured fixed
+/// charge and unsupported component features produce unknown export estimates with diagnostics.
+pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Report, String> {
+    if bytes.len() > limits.max_bytes {
+        return Err("module byte limit exceeded".into());
+    }
+    let mut instruction_budget = limits.max_instructions;
+    match bytes.get(..8) {
+        Some(b"\0asm\x01\0\0\0") => {
+            let module = parse_core_module(bytes, model, limits, &mut instruction_budget)?;
+            let exports = module
+                .exports
+                .into_iter()
+                .map(|(name, function)| (name, function as usize))
+                .collect();
+            let mut diagnostics = Vec::new();
+            if module.start_function.is_some() {
+                diagnostics.push(diagnostic(
+                    "start_function_excluded",
+                    "The module start function executes during instantiation and is not attributed to exported operations.",
+                ));
+            }
+            build_report(module.functions, exports, diagnostics, limits)
+        }
+        Some(b"\0asm\x0d\0\x01\0") => {
+            analyze_component(bytes, model, limits, &mut instruction_budget)
+        }
+        _ => {
+            Err("unsupported input: expected WebAssembly core module or component version 1".into())
+        }
+    }
+}
+
+fn build_report(
+    functions: Vec<Function>,
+    mut exports: Vec<(String, usize)>,
+    mut report_diagnostics: Vec<Diagnostic>,
+    limits: &Limits,
+) -> Result<Report, String> {
     let mut reachable_exports = vec![BTreeSet::<String>::new(); functions.len()];
     let mut graph_steps = 0usize;
     let mut export_estimates = Vec::with_capacity(exports.len());
-    for (name, root) in exports {
-        let reachable = reachable_functions(root as usize, &functions, limits, &mut graph_steps)?;
+    for (name, root) in exports.drain(..) {
+        let reachable = reachable_functions(root, &functions, limits, &mut graph_steps)?;
         for &function_index in &reachable {
             reachable_exports[function_index].insert(name.clone());
         }
-        let estimate = estimate_export(
-            root as usize,
-            &reachable,
-            &functions,
-            limits,
-            &mut graph_steps,
-        )?;
+        let estimate = estimate_export(root, &reachable, &functions, limits, &mut graph_steps)?;
         export_estimates.push(ExportEstimate {
             name,
-            function: root,
+            function: root as u32,
             fuel: estimate.fuel,
             dominant_path: estimate
                 .dominant_path
@@ -1044,16 +1182,19 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
         })
         .collect();
 
-    let mut report_diagnostics = vec![diagnostic(
-        "static_estimate",
-        "Each decoded operator is charged once; loop iterations, branches, and input-dependent repetition are not multiplied.",
-    )];
-    if start_function.is_some() {
-        report_diagnostics.push(diagnostic(
-            "start_function_excluded",
-            "The module start function executes during instantiation and is not attributed to exported operations.",
-        ));
-    }
+    report_diagnostics.insert(
+        0,
+        diagnostic(
+            "static_estimate",
+            "Each decoded operator is charged once; loop iterations, branches, and input-dependent repetition are not multiplied.",
+        ),
+    );
+    report_diagnostics.sort_by(|left, right| {
+        left.code
+            .cmp(&right.code)
+            .then(left.message.cmp(&right.message))
+    });
+    report_diagnostics.dedup();
 
     Ok(Report {
         schema_version: 1,
@@ -1061,6 +1202,641 @@ pub fn analyze(bytes: &[u8], model: &CostModel, limits: &Limits) -> Result<Repor
         exports: export_estimates,
         diagnostics: report_diagnostics,
     })
+}
+
+fn component_item(count: &mut usize, limits: &Limits) -> Result<(), String> {
+    *count = count
+        .checked_add(1)
+        .ok_or("component item count overflow")?;
+    if *count > limits.max_component_items {
+        return Err("component item limit exceeded".into());
+    }
+    Ok(())
+}
+
+fn mark_unsupported(
+    report_diagnostics: &mut Vec<Diagnostic>,
+    component_unknown: &mut bool,
+    message: impl Into<String>,
+) {
+    *component_unknown = true;
+    report_diagnostics.push(diagnostic("unsupported_component_feature", message));
+}
+
+fn add_function(
+    functions: &mut Vec<Function>,
+    function: Function,
+    limits: &Limits,
+) -> Result<usize, String> {
+    if functions.len() >= limits.max_functions {
+        return Err("function limit exceeded".into());
+    }
+    let index = functions.len();
+    functions.push(function);
+    Ok(index)
+}
+
+fn analyze_component(
+    bytes: &[u8],
+    model: &CostModel,
+    limits: &Limits,
+    instruction_budget: &mut usize,
+) -> Result<Report, String> {
+    let mut parser = Parser::new(0);
+    let mut remaining = bytes;
+    let mut saw_component_header = false;
+    let mut item_count = 0usize;
+    let mut core_modules: Vec<Option<CoreModule>> = Vec::new();
+    let mut core_instances = Vec::<CoreInstance>::new();
+    let mut component_instances = Vec::<BTreeMap<String, usize>>::new();
+    let mut core_functions = Vec::<usize>::new();
+    let mut component_functions = Vec::<usize>::new();
+    let mut component_exports = Vec::<(String, u32, ComponentExternalKind)>::new();
+    let mut export_names = BTreeSet::new();
+    let mut functions = Vec::new();
+    let mut report_diagnostics = Vec::new();
+    let mut component_unknown = false;
+
+    loop {
+        let chunk = parser
+            .parse(remaining, true)
+            .map_err(|error| format!("malformed component: {error}"))?;
+        let (payload, consumed) = match chunk {
+            wasmparser::Chunk::Parsed { payload, consumed } => (payload, consumed),
+            wasmparser::Chunk::NeedMoreData(_) => {
+                return Err("truncated component binary".into());
+            }
+        };
+        let is_end = matches!(&payload, Payload::End(_));
+        if consumed == 0 && !is_end {
+            return Err("component parser made no progress".into());
+        }
+        remaining = &remaining[consumed..];
+
+        if let Some((_, range)) = payload.as_section() {
+            let length = usize::try_from(range.end - range.start)
+                .map_err(|_| "component section length overflow")?;
+            if length > limits.max_section_bytes {
+                return Err("component section byte limit exceeded".into());
+            }
+        }
+
+        match payload {
+            Payload::Version { encoding, .. } => {
+                if encoding != Encoding::Component || saw_component_header {
+                    return Err("expected one WebAssembly component header".into());
+                }
+                saw_component_header = true;
+            }
+            Payload::ModuleSection {
+                unchecked_range, ..
+            } => {
+                component_item(&mut item_count, limits)?;
+                let start = usize::try_from(unchecked_range.start)
+                    .map_err(|_| "component module offset overflow")?;
+                let end = usize::try_from(unchecked_range.end)
+                    .map_err(|_| "component module offset overflow")?;
+                let module_bytes = bytes
+                    .get(start..end)
+                    .ok_or("embedded core module exceeds component input")?;
+                let module_length = end
+                    .checked_sub(start)
+                    .ok_or("component module range overflow")?;
+                remaining = remaining
+                    .get(module_length..)
+                    .ok_or("embedded core module exceeds component input")?;
+                let module = parse_core_module(module_bytes, model, limits, instruction_budget)?;
+                let total_functions = core_modules
+                    .iter()
+                    .flatten()
+                    .try_fold(module.functions.len(), |total, current| {
+                        total.checked_add(current.functions.len())
+                    })
+                    .ok_or("function count overflow")?;
+                if total_functions > limits.max_functions {
+                    return Err("function limit exceeded".into());
+                }
+                core_modules.push(Some(module));
+            }
+            Payload::InstanceSection(section) => {
+                for instance in section {
+                    component_item(&mut item_count, limits)?;
+                    let instance = instance
+                        .map_err(|error| format!("malformed core instance section: {error}"))?;
+                    let instance_index = core_instances.len();
+                    match instance {
+                        Instance::Instantiate { module_index, args } => {
+                            let module = core_modules
+                                .get(module_index as usize)
+                                .ok_or_else(|| {
+                                    format!("core module index {module_index} out of range")
+                                })?
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    format!("unsupported imported core module index {module_index}")
+                                })?;
+                            if module.start_function.is_some() {
+                                report_diagnostics.push(diagnostic(
+                                    "start_function_excluded",
+                                    format!(
+                                        "Core module {module_index} start execution is excluded from exported operation costs."
+                                    ),
+                                ));
+                            }
+                            let base = functions.len();
+                            let total = base
+                                .checked_add(module.functions.len())
+                                .ok_or("function count overflow")?;
+                            if total > limits.max_functions {
+                                return Err("function limit exceeded".into());
+                            }
+                            let mut clones = module.functions.clone();
+                            for function in &mut clones {
+                                for callee in &mut function.calls {
+                                    *callee = u32::try_from(
+                                        base.checked_add(*callee as usize)
+                                            .ok_or("function index overflow")?,
+                                    )
+                                    .map_err(|_| "function index overflow")?;
+                                }
+                            }
+                            for import in &module.imports {
+                                let supplied: Vec<_> = args
+                                    .iter()
+                                    .filter(|argument| argument.name == import.module)
+                                    .collect();
+                                if supplied.len() > 1 {
+                                    return Err(format!(
+                                        "duplicate core instance argument {}",
+                                        import.module
+                                    ));
+                                }
+                                let Some(argument) = supplied.first() else {
+                                    continue;
+                                };
+                                let provider = core_instances
+                                    .get(argument.index as usize)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "core instance index {} out of range",
+                                            argument.index
+                                        )
+                                    })?;
+                                let imported = &mut clones[import.function as usize];
+                                imported.local_fuel = 0;
+                                if let Some(&target) = provider.exports.get(&import.field) {
+                                    imported.calls.push(target as u32);
+                                } else {
+                                    imported.unknown_cost = true;
+                                    imported.diagnostics.push(diagnostic(
+                                        "unsupported_component_feature",
+                                        format!(
+                                            "core import {}.{} is not exported by its wired instance",
+                                            import.module, import.field
+                                        ),
+                                    ));
+                                    mark_unsupported(
+                                        &mut report_diagnostics,
+                                        &mut component_unknown,
+                                        format!(
+                                            "core import {}.{} could not be resolved through component wiring",
+                                            import.module, import.field
+                                        ),
+                                    );
+                                }
+                            }
+                            let mut core_instance = CoreInstance::default();
+                            for (name, local_function) in &module.exports {
+                                core_instance.exports.insert(
+                                    name.clone(),
+                                    base.checked_add(*local_function as usize)
+                                        .ok_or("function index overflow")?,
+                                );
+                            }
+                            for function in &mut clones {
+                                function.name = format!(
+                                    "core[{module_index}].instance[{instance_index}].{}",
+                                    function.name
+                                );
+                            }
+                            functions.extend(clones);
+                            core_instances.push(core_instance);
+                        }
+                        Instance::FromExports(exports) => {
+                            let mut core_instance = CoreInstance::default();
+                            for export in exports.iter() {
+                                if export.kind == wasmparser::ExternalKind::Func {
+                                    let target = *core_functions
+                                        .get(export.index as usize)
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "core function index {} out of range",
+                                                export.index
+                                            )
+                                        })?;
+                                    core_instance.exports.insert(export.name.to_owned(), target);
+                                } else {
+                                    mark_unsupported(
+                                        &mut report_diagnostics,
+                                        &mut component_unknown,
+                                        format!(
+                                            "core instance export {} has unsupported kind {:?}",
+                                            export.name, export.kind
+                                        ),
+                                    );
+                                }
+                            }
+                            core_instances.push(core_instance);
+                        }
+                    }
+                }
+            }
+            Payload::CoreTypeSection(section) => {
+                for item in section {
+                    component_item(&mut item_count, limits)?;
+                    item.map_err(|error| format!("malformed core type section: {error}"))?;
+                }
+            }
+            Payload::ComponentSection {
+                unchecked_range, ..
+            } => {
+                component_item(&mut item_count, limits)?;
+                let start = usize::try_from(unchecked_range.start)
+                    .map_err(|_| "nested component offset overflow")?;
+                let end = usize::try_from(unchecked_range.end)
+                    .map_err(|_| "nested component offset overflow")?;
+                let nested_length = end
+                    .checked_sub(start)
+                    .ok_or("nested component range overflow")?;
+                remaining = remaining
+                    .get(nested_length..)
+                    .ok_or("nested component exceeds component input")?;
+                mark_unsupported(
+                    &mut report_diagnostics,
+                    &mut component_unknown,
+                    "nested component instantiation is not modeled",
+                );
+            }
+            Payload::ComponentInstanceSection(section) => {
+                for instance in section {
+                    component_item(&mut item_count, limits)?;
+                    let instance = instance.map_err(|error| {
+                        format!("malformed component instance section: {error}")
+                    })?;
+                    match instance {
+                        wasmparser::ComponentInstance::FromExports(exports) => {
+                            let mut instance_exports = BTreeMap::new();
+                            for export in exports.iter() {
+                                if export.kind == ComponentExternalKind::Func {
+                                    let target = *component_functions
+                                        .get(export.index as usize)
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "component function index {} out of range",
+                                                export.index
+                                            )
+                                        })?;
+                                    instance_exports
+                                        .insert(export.name.full_name().into_owned(), target);
+                                } else {
+                                    mark_unsupported(
+                                        &mut report_diagnostics,
+                                        &mut component_unknown,
+                                        format!(
+                                            "component instance export {} has unsupported kind {}",
+                                            export.name.name,
+                                            export.kind.desc()
+                                        ),
+                                    );
+                                }
+                            }
+                            component_instances.push(instance_exports);
+                        }
+                        wasmparser::ComponentInstance::Instantiate { .. } => {
+                            component_instances.push(BTreeMap::new());
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                "nested component instantiation is not modeled",
+                            );
+                        }
+                    }
+                }
+            }
+            Payload::ComponentAliasSection(section) => {
+                for alias in section {
+                    component_item(&mut item_count, limits)?;
+                    match alias.map_err(|error| format!("malformed component alias: {error}"))? {
+                        ComponentAlias::CoreInstanceExport {
+                            kind: wasmparser::ExternalKind::Func,
+                            instance_index,
+                            name,
+                        } => {
+                            let instance =
+                                core_instances.get(instance_index as usize).ok_or_else(|| {
+                                    format!("core instance index {instance_index} out of range")
+                                })?;
+                            let function = *instance.exports.get(name).ok_or_else(|| {
+                                format!("core instance has no function export {name}")
+                            })?;
+                            core_functions.push(function);
+                        }
+                        ComponentAlias::InstanceExport {
+                            kind: ComponentExternalKind::Func,
+                            instance_index,
+                            name,
+                        } => {
+                            let instance = component_instances
+                                .get(instance_index as usize)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "component instance index {instance_index} out of range"
+                                    )
+                                })?;
+                            let function = match instance.get(name) {
+                                Some(&function) => function,
+                                None => {
+                                    let message = format!(
+                                        "function export {name} from component instance {instance_index} cannot be resolved"
+                                    );
+                                    mark_unsupported(
+                                        &mut report_diagnostics,
+                                        &mut component_unknown,
+                                        message.clone(),
+                                    );
+                                    add_function(
+                                        &mut functions,
+                                        Function {
+                                            name: format!(
+                                                "component-instance[{instance_index}].{name}"
+                                            ),
+                                            imported: false,
+                                            local_fuel: 0,
+                                            calls: Vec::new(),
+                                            indirect_call: false,
+                                            unknown_cost: true,
+                                            diagnostics: vec![diagnostic(
+                                                "unsupported_component_feature",
+                                                message,
+                                            )],
+                                        },
+                                        limits,
+                                    )?
+                                }
+                            };
+                            component_functions.push(function);
+                        }
+                        ComponentAlias::CoreInstanceExport { kind, .. } => {
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                format!("core instance alias kind {kind:?} is not modeled"),
+                            );
+                        }
+                        ComponentAlias::InstanceExport { kind, .. } => {
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                format!(
+                                    "component instance alias kind {} is not modeled",
+                                    kind.desc()
+                                ),
+                            );
+                        }
+                        ComponentAlias::Outer { kind, .. } => {
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                format!("outer alias kind {kind:?} is not modeled"),
+                            );
+                        }
+                    }
+                }
+            }
+            Payload::ComponentTypeSection(section) => {
+                for item in section {
+                    component_item(&mut item_count, limits)?;
+                    item.map_err(|error| format!("malformed component type section: {error}"))?;
+                }
+            }
+            Payload::ComponentCanonicalSection(section) => {
+                for canonical in section {
+                    component_item(&mut item_count, limits)?;
+                    let canonical = canonical
+                        .map_err(|error| format!("malformed canonical section: {error}"))?;
+                    match canonical {
+                        CanonicalFunction::Lift {
+                            core_func_index,
+                            options,
+                            ..
+                        } => {
+                            let target =
+                                *core_functions
+                                    .get(core_func_index as usize)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "core function index {core_func_index} out of range"
+                                        )
+                                    })?;
+                            let unsupported_options = !options.is_empty();
+                            let adapter_index = component_functions.len();
+                            let adapter = add_function(
+                                &mut functions,
+                                Function {
+                                    name: format!("canon.lift[{adapter_index}]"),
+                                    imported: false,
+                                    local_fuel: model.canonical_abi,
+                                    calls: vec![target as u32],
+                                    indirect_call: false,
+                                    unknown_cost: unsupported_options,
+                                    diagnostics: if unsupported_options {
+                                        vec![diagnostic(
+                                            "unsupported_component_feature",
+                                            "canonical lift options are parsed but their ABI work is not modeled",
+                                        )]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                },
+                                limits,
+                            )?;
+                            component_functions.push(adapter);
+                        }
+                        CanonicalFunction::Lower {
+                            func_index,
+                            options,
+                        } => {
+                            let target =
+                                *component_functions
+                                    .get(func_index as usize)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "component function index {func_index} out of range"
+                                        )
+                                    })?;
+                            let unsupported_options = !options.is_empty();
+                            let adapter_index = core_functions.len();
+                            let adapter = add_function(
+                                &mut functions,
+                                Function {
+                                    name: format!("canon.lower[{adapter_index}]"),
+                                    imported: false,
+                                    local_fuel: model.canonical_abi,
+                                    calls: vec![target as u32],
+                                    indirect_call: false,
+                                    unknown_cost: unsupported_options,
+                                    diagnostics: if unsupported_options {
+                                        vec![diagnostic(
+                                            "unsupported_component_feature",
+                                            "canonical lower options are parsed but their ABI work is not modeled",
+                                        )]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                },
+                                limits,
+                            )?;
+                            core_functions.push(adapter);
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported component feature: canonical operation {other:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Payload::ComponentStartSection { .. } => {
+                report_diagnostics.push(diagnostic(
+                    "component_start_excluded",
+                    "The component start function executes during instantiation and is not attributed to exported operations.",
+                ));
+            }
+            Payload::ComponentImportSection(section) => {
+                for import in section {
+                    component_item(&mut item_count, limits)?;
+                    let import = import
+                        .map_err(|error| format!("malformed component import section: {error}"))?;
+                    let name = import.name.full_name().into_owned();
+                    match import.ty.kind() {
+                        ComponentExternalKind::Func => {
+                            let cost = model
+                                .host_calls
+                                .get(&name)
+                                .copied()
+                                .unwrap_or(model.default_host_call);
+                            let node = add_function(
+                                &mut functions,
+                                Function {
+                                    name: format!("component-import[{name}]"),
+                                    imported: true,
+                                    local_fuel: cost,
+                                    calls: Vec::new(),
+                                    indirect_call: false,
+                                    unknown_cost: false,
+                                    diagnostics: Vec::new(),
+                                },
+                                limits,
+                            )?;
+                            component_functions.push(node);
+                        }
+                        ComponentExternalKind::Module => {
+                            core_modules.push(None);
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                format!("imported core module {name} is not modeled"),
+                            );
+                        }
+                        ComponentExternalKind::Instance => {
+                            component_instances.push(BTreeMap::new());
+                            mark_unsupported(
+                                &mut report_diagnostics,
+                                &mut component_unknown,
+                                format!("imported component instance {name} is not modeled"),
+                            );
+                        }
+                        kind => mark_unsupported(
+                            &mut report_diagnostics,
+                            &mut component_unknown,
+                            format!(
+                                "component import {name} of kind {} is not modeled",
+                                kind.desc()
+                            ),
+                        ),
+                    }
+                }
+            }
+            Payload::ComponentExportSection(section) => {
+                for export in section {
+                    component_item(&mut item_count, limits)?;
+                    let export = export
+                        .map_err(|error| format!("malformed component export section: {error}"))?;
+                    let name = export.name.full_name().into_owned();
+                    if !export_names.insert(name.clone()) {
+                        return Err(format!("duplicate component export name {name}"));
+                    }
+                    component_exports.push((name, export.index, export.kind));
+                }
+            }
+            Payload::UnknownSection { id, .. } => {
+                return Err(format!(
+                    "unsupported component feature: unknown section {id}"
+                ));
+            }
+            Payload::CustomSection(_) | Payload::End(_) => {}
+            _ => {}
+        }
+
+        if is_end {
+            break;
+        }
+    }
+
+    if !saw_component_header {
+        return Err("expected WebAssembly component header".into());
+    }
+
+    let mut exports = Vec::new();
+    for (name, index, kind) in component_exports {
+        if kind != ComponentExternalKind::Func {
+            report_diagnostics.push(diagnostic(
+                "unsupported_component_feature",
+                format!(
+                    "component export {name} of kind {} is not attributed",
+                    kind.desc()
+                ),
+            ));
+            continue;
+        }
+        let target = *component_functions
+            .get(index as usize)
+            .ok_or_else(|| format!("component function index {index} out of range"))?;
+        let root = add_function(
+            &mut functions,
+            Function {
+                name: format!("export[{name}]"),
+                imported: false,
+                local_fuel: 0,
+                calls: vec![target as u32],
+                indirect_call: false,
+                unknown_cost: component_unknown,
+                diagnostics: if component_unknown {
+                    report_diagnostics.clone()
+                } else {
+                    Vec::new()
+                },
+            },
+            limits,
+        )?;
+        exports.push((name, root));
+    }
+
+    Validator::new()
+        .validate_all(bytes)
+        .map_err(|error| format!("malformed component: {error}"))?;
+
+    build_report(functions, exports, report_diagnostics, limits)
 }
 
 fn charge_graph_step(steps: &mut usize, limits: &Limits) -> Result<(), String> {
@@ -1115,10 +1891,12 @@ fn estimate_export(
         .collect();
     let mut indegree = vec![0usize; nodes.len()];
     let mut has_indirect = false;
+    let mut has_unknown_cost = false;
     let mut diagnostics = Vec::new();
 
     for &function_index in reachable {
         has_indirect |= functions[function_index].indirect_call;
+        has_unknown_cost |= functions[function_index].unknown_cost;
         diagnostics.extend(functions[function_index].diagnostics.iter().cloned());
         for &callee in &functions[function_index].calls {
             charge_graph_step(graph_steps, limits)?;
@@ -1212,6 +1990,16 @@ fn estimate_export(
             "A reachable indirect call has unknown targets and may add unbounded callee cost.",
         ));
     }
+    if has_unknown_cost
+        && !diagnostics
+            .iter()
+            .any(|entry| entry.code == "unsupported_component_feature")
+    {
+        diagnostics.push(diagnostic(
+            "unsupported_component_feature",
+            "A reachable component adapter or wiring feature has an unknown fuel cost.",
+        ));
+    }
 
     diagnostics.sort_by(|left, right| {
         left.code
@@ -1229,7 +2017,7 @@ fn estimate_export(
         }
     }
 
-    let fuel = if has_recursion || has_indirect || overflow {
+    let fuel = if has_recursion || has_indirect || has_unknown_cost || overflow {
         None
     } else {
         totals[positions[&root]]

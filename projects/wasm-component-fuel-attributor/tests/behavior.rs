@@ -81,6 +81,53 @@ fn one_function_module(body: &[u8], additional_sections: &[(u8, &[u8])]) -> Vec<
     module
 }
 
+fn component_exporting_core_run(canonical_options: bool) -> Vec<u8> {
+    let core = module(false, false, &[vec![0, 0x0b]], &[("run", 0)]);
+    let mut component = b"\0asm\x0d\0\x01\0".to_vec();
+    section(1, &core, &mut component);
+    section(2, &[1, 0, 0, 0], &mut component);
+    section(6, &[1, 0, 0, 1, 0, 3, b'r', b'u', b'n'], &mut component);
+    section(7, &[1, 0x40, 0, 1, 0], &mut component);
+    let canonical = if canonical_options {
+        vec![1, 0, 0, 0, 1, 0, 0]
+    } else {
+        vec![1, 0, 0, 0, 0, 0]
+    };
+    section(8, &canonical, &mut component);
+    section(11, &[1, 0, 3, b'r', b'u', b'n', 1, 0, 0], &mut component);
+    component
+}
+
+fn component_wiring_core_import_to_component_host() -> Vec<u8> {
+    let mut core = b"\0asm\x01\0\0\0".to_vec();
+    section(1, &[1, 0x60, 0, 0], &mut core);
+    section(
+        2,
+        &[1, 3, b'e', b'n', b'v', 4, b'h', b'o', b's', b't', 0, 0],
+        &mut core,
+    );
+    section(3, &[1, 0], &mut core);
+    section(7, &[1, 3, b'r', b'u', b'n', 0, 1], &mut core);
+    section(10, &[1, 4, 0, 0x10, 0, 0x0b], &mut core);
+
+    let mut component = b"\0asm\x0d\0\x01\0".to_vec();
+    section(7, &[1, 0x40, 0, 1, 0], &mut component);
+    section(10, &[1, 0, 4, b'h', b'o', b's', b't', 1, 0], &mut component);
+    section(8, &[1, 1, 0, 0, 0], &mut component);
+    section(1, &core, &mut component);
+    section(
+        2,
+        &[
+            2, 1, 1, 4, b'h', b'o', b's', b't', 0, 0, 0, 0, 1, 3, b'e', b'n', b'v', 0x12, 0,
+        ],
+        &mut component,
+    );
+    section(6, &[1, 0, 0, 1, 1, 3, b'r', b'u', b'n'], &mut component);
+    section(8, &[1, 0, 0, 1, 0, 0], &mut component);
+    section(11, &[1, 0, 3, b'r', b'u', b'n', 1, 1, 0], &mut component);
+    component
+}
+
 #[test]
 fn shared_helper_and_host_costs_are_attributed_per_export_deterministically() {
     let module = module(
@@ -253,11 +300,101 @@ fn configured_limits_accept_the_boundary_and_reject_work_past_it() {
 }
 
 #[test]
-fn component_binaries_receive_an_explicit_unsupported_diagnostic() {
-    let component_header = b"\0asm\x0d\0\x01\0";
-    assert!(
-        analyze(component_header, &CostModel::default(), &Limits::default())
-            .unwrap_err()
-            .contains("component binaries are not decoded")
+fn component_export_is_lifted_through_instance_alias_and_charged_adapter() {
+    let model = CostModel {
+        canonical_abi: 12,
+        ..CostModel::default()
+    };
+    let report = analyze(
+        &component_exporting_core_run(false),
+        &model,
+        &Limits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report.exports[0].name, "run");
+    assert_eq!(report.exports[0].fuel, Some(13));
+    assert_eq!(
+        report.exports[0].dominant_path,
+        vec![
+            "export[run]",
+            "canon.lift[0]",
+            "core[0].instance[0].func[0]"
+        ]
     );
+    assert!(report.functions[0]
+        .reachable_exports
+        .contains(&"run".into()));
+}
+
+#[test]
+fn component_wiring_traces_lowered_host_cost_through_core_imports() {
+    let mut model = CostModel::default();
+    model.host_calls.insert("host".into(), 50);
+    let report = analyze(
+        &component_wiring_core_import_to_component_host(),
+        &model,
+        &Limits::default(),
+    )
+    .unwrap();
+
+    let run = &report.exports[0];
+    assert_eq!(run.name, "run");
+    assert_eq!(run.fuel, Some(70));
+    assert_eq!(
+        run.dominant_path,
+        vec![
+            "export[run]",
+            "canon.lift[1]",
+            "core[0].instance[1].func[1]",
+            "core[0].instance[1].env.host",
+            "canon.lower[0]",
+            "component-import[host]"
+        ]
+    );
+    let host = report
+        .functions
+        .iter()
+        .find(|function| function.name == "component-import[host]")
+        .unwrap();
+    assert_eq!(host.local_fuel, 50);
+    assert_eq!(host.reachable_exports, vec!["run"]);
+}
+
+#[test]
+fn unsupported_canonical_options_make_the_export_unknown_with_a_diagnostic() {
+    let report = analyze(
+        &component_exporting_core_run(true),
+        &CostModel::default(),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report.exports[0].fuel, None);
+    assert!(report.exports[0]
+        .diagnostics
+        .iter()
+        .any(|entry| entry.code == "unsupported_component_feature"));
+}
+
+#[test]
+fn component_sections_and_item_counts_are_bounded() {
+    let component = component_exporting_core_run(false);
+    let tiny_section_limit = Limits {
+        max_section_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(
+        analyze(&component, &CostModel::default(), &tiny_section_limit)
+            .unwrap_err()
+            .contains("component section byte limit")
+    );
+
+    let no_items = Limits {
+        max_component_items: 0,
+        ..Limits::default()
+    };
+    assert!(analyze(&component, &CostModel::default(), &no_items)
+        .unwrap_err()
+        .contains("component item limit"));
 }
