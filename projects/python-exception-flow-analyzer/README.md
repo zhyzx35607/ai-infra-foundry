@@ -1,5 +1,20 @@
 # Python Exception-Flow Analyzer
 
-`exception-flow` performs bounded, syntax-only exception analysis. It parses files with `ast`; analyzed project code is never imported or executed. Its JSON output contains per-function raise summaries, call edges, uncertainty flags, and handler diagnostics.
+`exception-flow` performs bounded, syntax-only exception analysis. It parses source with Python's standard `ast` module and never imports or executes analyzed project code. The analyzer reports per-function exception summaries, project-local call edges, handler matching, and uncertainty for unresolved calls.
 
-Run from this directory with `python -m exception_flow fixtures/flow.py`. Limits are configurable with `--max-files`, `--max-nodes`, and `--max-call-depth`. The analysis recognizes explicit raises, calls to known built-in exception constructors, and project-local function calls. An unresolved call marks its containing function's summary uncertain. Handler matching uses known built-in and local exception inheritance where available; dynamic and incomplete cases are conservative.
+Run the CLI from this directory:
+
+```sh
+python -m exception_flow fixtures/flow.py
+```
+
+The CLI writes deterministic JSON to standard output. The output includes a schema version, effective analysis limits, function flows, and diagnostics. Raise summaries preserve the raise location, origin function, and interprocedural call trace so propagated errors can be traced to their source. Handler diagnostics identify matching raises and report handlers that have no matching exception or are shadowed by an earlier handler.
+
+Configure resource bounds with `--max-files`, `--max-nodes`, and `--max-call-depth`. The package API exposes the same limits through `AnalysisConfig` and the analyzer through `Analyzer.analyze(paths)`. Explicit raises, known built-in exception constructors, and declared project-local exception inheritance participate in matching. Calls the analyzer cannot resolve are marked uncertain.
+
+Run the focused tests from the repository root with:
+
+```sh
+python -m pytest projects/python-exception-flow-analyzer/tests -q
+python -m compileall -q projects/python-exception-flow-analyzer
+```
