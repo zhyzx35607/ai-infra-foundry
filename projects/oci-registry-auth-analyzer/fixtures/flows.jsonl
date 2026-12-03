@@ -1,2 +1,4 @@
-{"headers":["Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:pull\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:push\",scope=\"repository:../bad:pull\""]}
-{"headers":["Basic realm=\"legacy login\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/base:pull,push\""]}
+{"headers":["Basic realm=\"legacy \\\"proxy\\\" login\", Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/base:pull\",scope=\"repository:team/base:push,pull\""]}
+{"headers":["Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:pull\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:push\",scope=\"repository:../bad:pull\"","Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/app:pull\""]}
+{"headers":["Bearer realm=\"https://auth.example/token\",service=\"registry.example\",service=\"other.example\",scope=\"repository:team/private:catalog\""]}
+{"headers":["Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"repository:team/shared:pull\",scope=\"repository:team/shared:push\""]}
