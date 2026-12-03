@@ -1,5 +1,6 @@
 use resource_admission_controller::{
-    replay, Config, Decision, Engine, Policy, Record, ResourceVector, Workload,
+    replay, Config, Decision, Engine, Policy, PreemptionVictimPolicy, QueueOrder, Record,
+    ResourceVector, Workload,
 };
 use std::collections::BTreeMap;
 
@@ -12,6 +13,8 @@ fn config(policy: Policy, accelerator_mb: u64, cpu_millis: u64, host_memory_mb: 
         },
         tenant_limits: BTreeMap::from([("limited".to_owned(), 1)]),
         policy,
+        queue_order: QueueOrder::PriorityFifo,
+        preemption_victim_policy: PreemptionVictimPolicy::LowestPriorityFirst,
     }
 }
 
@@ -74,7 +77,7 @@ fn multi_resource_reservation_is_atomic_and_release_drains_queue() {
         report.events[1].result,
         Decision::Queued {
             id: "second".to_owned(),
-            reason: "insufficient_resources_or_tenant_limit".to_owned(),
+            reason: "resource_capacity".to_owned(),
         }
     );
     assert_eq!(report.utilization, second_resources);
@@ -244,7 +247,7 @@ fn failed_preemption_rolls_back_every_victim_and_deadline_rejection_is_counted()
         event.result
             == Decision::Rejected {
                 id: "cannot-fit-atomically".to_owned(),
-                reason: "insufficient_resources_or_tenant_limit".to_owned(),
+                reason: "resource_capacity".to_owned(),
             }
     }));
     assert!(report.events.iter().any(|event| {
@@ -413,4 +416,161 @@ fn same_time_reservation_expiry_events_are_deterministic() {
         })
         .collect();
     assert_eq!(expired, ["alpha", "zeta"]);
+}
+
+#[test]
+fn report_exposes_normalized_utilization_and_tenant_admission_fairness() {
+    let report = replay(
+        config(Policy::Queue { max_wait_ms: 20 }, 100, 40, 50),
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: workload(
+                    "served",
+                    "tenant-a",
+                    ResourceVector {
+                        accelerator_mb: 60,
+                        cpu_millis: 20,
+                        host_memory_mb: 25,
+                    },
+                    1,
+                ),
+            },
+            Record::Admit {
+                at_ms: 1,
+                workload: request("waiting", "tenant-b", 50, 1),
+            },
+        ],
+    )
+    .expect("trace is valid");
+
+    assert_eq!(report.utilization_fraction.accelerator, 0.6);
+    assert_eq!(report.utilization_fraction.cpu, 0.5);
+    assert_eq!(report.utilization_fraction.host_memory, 0.5);
+    assert_eq!(report.tenant_metrics["tenant-a"].admission_share, 1.0);
+    assert_eq!(report.tenant_metrics["tenant-b"].admission_share, 0.0);
+    assert_eq!(report.jain_fairness, 0.5);
+}
+
+#[test]
+fn fifo_queue_order_can_be_selected_independently_of_priority() {
+    let mut config = config(Policy::Queue { max_wait_ms: 20 }, 100, 100, 100);
+    config.queue_order = QueueOrder::Fifo;
+    let report = replay(
+        config,
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: request("blocker", "blocker", 100, 0),
+            },
+            Record::Admit {
+                at_ms: 1,
+                workload: request("first", "first", 60, 1),
+            },
+            Record::Admit {
+                at_ms: 2,
+                workload: request("higher-priority", "higher", 60, 9),
+            },
+            Record::Release {
+                at_ms: 3,
+                id: "blocker".to_owned(),
+            },
+        ],
+    )
+    .expect("trace is valid");
+
+    let admitted_at_release: Vec<&str> = report
+        .events
+        .iter()
+        .filter_map(|event| match &event.result {
+            Decision::Admitted { id } if event.at_ms == 3 => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(admitted_at_release, ["first"]);
+}
+
+#[test]
+fn oldest_first_preemption_records_the_displacement_cause_and_requester() {
+    let mut config = config(Policy::Preempt { max_wait_ms: 0 }, 100, 100, 100);
+    config.preemption_victim_policy = PreemptionVictimPolicy::OldestFirst;
+    let report = replay(
+        config,
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: request("older", "a", 30, 5),
+            },
+            Record::Admit {
+                at_ms: 1,
+                workload: request("lower-priority", "b", 30, 1),
+            },
+            Record::Admit {
+                at_ms: 2,
+                workload: request("requester", "c", 70, 10),
+            },
+        ],
+    )
+    .expect("trace is valid");
+
+    assert!(report.events.iter().any(|event| {
+        event.at_ms == 2
+            && event.result
+                == Decision::Preempted {
+                    id: "older".into(),
+                    by: "requester".into(),
+                    reason: "higher_priority_workload".into(),
+                }
+    }));
+    assert!(!report.events.iter().any(|event| {
+        matches!(&event.result, Decision::Preempted { id, .. } if id == "lower-priority")
+    }));
+}
+
+#[test]
+fn rejection_reason_distinguishes_tenant_and_resource_failures() {
+    let report = replay(
+        config(Policy::Queue { max_wait_ms: 0 }, 100, 100, 100),
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: request("limited-holder", "limited", 10, 1),
+            },
+            Record::Admit {
+                at_ms: 1,
+                workload: request("over-tenant-limit", "limited", 10, 1),
+            },
+            Record::Admit {
+                at_ms: 2,
+                workload: request("over-both-limits", "limited", 95, 1),
+            },
+            Record::Admit {
+                at_ms: 3,
+                workload: request("over-capacity", "other", 100, 1),
+            },
+        ],
+    )
+    .expect("trace is valid");
+
+    assert!(report.events.iter().any(|event| {
+        event.result
+            == Decision::Rejected {
+                id: "over-both-limits".into(),
+                reason: "resource_capacity_and_tenant_concurrency_limit".into(),
+            }
+    }));
+    assert!(report.events.iter().any(|event| {
+        event.result
+            == Decision::Rejected {
+                id: "over-tenant-limit".into(),
+                reason: "tenant_concurrency_limit".into(),
+            }
+    }));
+    assert!(report.events.iter().any(|event| {
+        event.result
+            == Decision::Rejected {
+                id: "over-capacity".into(),
+                reason: "resource_capacity".into(),
+            }
+    }));
 }

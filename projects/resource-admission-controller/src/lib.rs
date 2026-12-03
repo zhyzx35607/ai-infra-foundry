@@ -33,6 +33,29 @@ impl ResourceVector {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueOrder {
+    Fifo,
+    #[default]
+    PriorityFifo,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreemptionVictimPolicy {
+    #[default]
+    LowestPriorityFirst,
+    OldestFirst,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+pub struct UtilizationFraction {
+    pub accelerator: f64,
+    pub cpu: f64,
+    pub host_memory: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
@@ -97,6 +120,10 @@ pub struct Config {
     pub tenant_limits: BTreeMap<String, usize>,
     #[serde(default)]
     pub policy: Policy,
+    #[serde(default)]
+    pub queue_order: QueueOrder,
+    #[serde(default)]
+    pub preemption_victim_policy: PreemptionVictimPolicy,
 }
 
 impl Config {
@@ -160,6 +187,8 @@ pub enum Decision {
     },
     Preempted {
         id: String,
+        by: String,
+        reason: String,
     },
 }
 
@@ -175,21 +204,25 @@ pub struct TenantMetrics {
     pub rejected: u64,
     pub wait_ms: u128,
     pub mean_wait_ms: f64,
+    pub admission_share: f64,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Report {
     pub events: Vec<TraceEvent>,
     pub utilization: ResourceVector,
+    pub utilization_fraction: UtilizationFraction,
     pub capacity: ResourceVector,
     pub tenant_metrics: BTreeMap<String, TenantMetrics>,
     pub average_wait_ms: f64,
+    pub jain_fairness: f64,
 }
 
 #[derive(Clone, Debug)]
 struct Reservation {
     workload: Workload,
     expires_at_ms: u64,
+    admitted_order: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +244,7 @@ pub struct Engine {
     tenant_metrics: BTreeMap<String, TenantMetrics>,
     total_wait_ms: u128,
     admitted_total: u64,
+    next_admitted_order: u64,
 }
 
 impl Engine {
@@ -228,6 +262,7 @@ impl Engine {
             tenant_metrics: BTreeMap::new(),
             total_wait_ms: 0,
             admitted_total: 0,
+            next_admitted_order: 0,
         })
     }
 
@@ -258,11 +293,13 @@ impl Engine {
             .checked_add(workload.duration_ms)
             .expect("duration end time is validated before admission");
         self.used = next_used;
+        self.next_admitted_order = self.next_admitted_order.saturating_add(1);
         self.active.insert(
             workload.id.clone(),
             Reservation {
                 workload: workload.clone(),
                 expires_at_ms,
+                admitted_order: self.next_admitted_order,
             },
         );
         let metrics = self
@@ -354,7 +391,14 @@ impl Engine {
         self.expire_pending(at_ms);
 
         loop {
-            self.pending.sort_by(Self::queue_order);
+            let queue_order = self.config.queue_order;
+            self.pending.sort_by(|left, right| match queue_order {
+                QueueOrder::Fifo => left
+                    .enqueued_at_ms
+                    .cmp(&right.enqueued_at_ms)
+                    .then_with(|| left.sequence.cmp(&right.sequence)),
+                QueueOrder::PriorityFifo => Self::queue_order(left, right),
+            });
             let Some(pending) = self.pending.first() else {
                 break;
             };
@@ -378,37 +422,58 @@ impl Engine {
     }
 
     fn try_preempt_and_admit(&mut self, workload: Workload, waited_ms: u64, at_ms: u64) -> bool {
-        let mut victims: Vec<(i32, String, ResourceVector, String)> = self
+        let mut victims: Vec<(i32, u64, String, ResourceVector, String)> = self
             .active
             .iter()
             .filter(|(_, reservation)| reservation.workload.priority < workload.priority)
             .map(|(id, reservation)| {
                 (
                     reservation.workload.priority,
+                    reservation.admitted_order,
                     id.clone(),
                     reservation.workload.resources,
                     reservation.workload.tenant.clone(),
                 )
             })
             .collect();
-        victims.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        match self.config.preemption_victim_policy {
+            PreemptionVictimPolicy::LowestPriorityFirst => victims.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.cmp(&right.2))
+            }),
+            PreemptionVictimPolicy::OldestFirst => victims.sort_by(|left, right| {
+                left.1
+                    .cmp(&right.1)
+                    .then_with(|| left.0.cmp(&right.0))
+                    .then_with(|| left.2.cmp(&right.2))
+            }),
+        }
 
         let mut projected_used = self.used;
         let mut projected_tenant_active = self.tenant_active_count(&workload.tenant);
         let mut selected = Vec::new();
 
-        for (priority, id, resources, tenant) in victims {
+        for (_, _, id, resources, tenant) in victims {
             projected_used = projected_used
                 .checked_sub(resources)
                 .expect("candidate reservations are included in used resources");
             if tenant == workload.tenant {
                 projected_tenant_active = projected_tenant_active.saturating_sub(1);
             }
-            selected.push((priority, id));
+            selected.push(id);
             if self.can_reserve(&workload, projected_used, projected_tenant_active) {
-                for (_, victim_id) in selected {
+                for victim_id in selected {
                     self.release_active(&victim_id);
-                    self.emit(at_ms, Decision::Preempted { id: victim_id });
+                    self.emit(
+                        at_ms,
+                        Decision::Preempted {
+                            id: victim_id,
+                            by: workload.id.clone(),
+                            reason: "higher_priority_workload".into(),
+                        },
+                    );
                 }
                 self.admit(workload, waited_ms, at_ms);
                 return true;
@@ -447,6 +512,21 @@ impl Engine {
                     reason: reason.to_owned(),
                 },
             );
+        }
+    }
+
+    fn admission_block_reason(&self, workload: &Workload) -> &'static str {
+        let tenant_limit_hit = self.tenant_active_count(&workload.tenant)
+            >= self.config.tenant_limit(&workload.tenant);
+        let resource_capacity_hit = match self.used.checked_add(workload.resources) {
+            Some(total) => !total.fits_within(self.config.capacity),
+            None => true,
+        };
+        match (resource_capacity_hit, tenant_limit_hit) {
+            (true, true) => "resource_capacity_and_tenant_concurrency_limit",
+            (true, false) => "resource_capacity",
+            (false, true) => "tenant_concurrency_limit",
+            (false, false) => "temporarily_unavailable",
         }
     }
 
@@ -495,6 +575,9 @@ impl Engine {
             }
             Record::Admit { workload, .. } => {
                 self.seen_ids.insert(workload.id.clone());
+                self.tenant_metrics
+                    .entry(workload.tenant.clone())
+                    .or_default();
                 if workload
                     .deadline_ms
                     .is_some_and(|deadline| at_ms > deadline)
@@ -516,15 +599,21 @@ impl Engine {
                         let admitted_by_preemption = self.config.policy.permits_preemption()
                             && self.try_preempt_and_admit(workload.clone(), 0, at_ms);
                         if !admitted_by_preemption {
-                            self.reject_or_queue(
-                                workload,
-                                at_ms,
-                                "insufficient_resources_or_tenant_limit",
-                            );
+                            let reason = self.admission_block_reason(&workload);
+                            self.reject_or_queue(workload, at_ms, reason);
                         }
                     }
                 } else {
-                    self.reject_or_queue(workload, at_ms, "insufficient_resources_or_tenant_limit");
+                    let reason = if self.can_reserve(
+                        &workload,
+                        self.used,
+                        self.tenant_active_count(&workload.tenant),
+                    ) {
+                        "earlier_work_pending"
+                    } else {
+                        self.admission_block_reason(&workload)
+                    };
+                    self.reject_or_queue(workload, at_ms, reason);
                 }
             }
         }
@@ -539,6 +628,21 @@ impl Engine {
         } else {
             self.total_wait_ms as f64 / self.admitted_total as f64
         };
+        let admitted_counts: Vec<f64> = self
+            .tenant_metrics
+            .values()
+            .map(|metrics| metrics.admitted as f64)
+            .collect();
+        let count_sum = admitted_counts.iter().sum::<f64>();
+        let count_squares = admitted_counts
+            .iter()
+            .map(|count| count * count)
+            .sum::<f64>();
+        let jain_fairness = if count_squares == 0.0 {
+            1.0
+        } else {
+            count_sum * count_sum / (admitted_counts.len() as f64 * count_squares)
+        };
         let tenant_metrics = self
             .tenant_metrics
             .into_iter()
@@ -548,16 +652,37 @@ impl Engine {
                 } else {
                     metrics.wait_ms as f64 / metrics.admitted as f64
                 };
+                metrics.admission_share = if self.admitted_total == 0 {
+                    0.0
+                } else {
+                    metrics.admitted as f64 / self.admitted_total as f64
+                };
                 (tenant, metrics)
             })
             .collect();
+        let capacity = self.config.capacity;
+        let utilization_fraction = UtilizationFraction {
+            accelerator: utilization_fraction(self.used.accelerator_mb, capacity.accelerator_mb),
+            cpu: utilization_fraction(self.used.cpu_millis, capacity.cpu_millis),
+            host_memory: utilization_fraction(self.used.host_memory_mb, capacity.host_memory_mb),
+        };
         Report {
             events: self.events,
             utilization: self.used,
-            capacity: self.config.capacity,
+            utilization_fraction,
+            capacity,
             tenant_metrics,
             average_wait_ms,
+            jain_fairness,
         }
+    }
+}
+
+fn utilization_fraction(used: u64, capacity: u64) -> f64 {
+    if capacity == 0 {
+        0.0
+    } else {
+        used as f64 / capacity as f64
     }
 }
 
