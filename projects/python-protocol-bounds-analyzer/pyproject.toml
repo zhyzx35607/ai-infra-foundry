@@ -1,0 +1,19 @@
+[project]
+name = "python-protocol-bounds-analyzer"
+version = "0.1.0"
+description = "Static analyzer for attacker-controlled Python parser lengths and offsets"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+protocol-bounds = "protocol_bounds.cli:main"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
