@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmap-tensor-slice-engine"
+version = "0.1.0"
+description = "Bounded-memory slice execution for local safetensors checkpoints"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+tensor-slice = "tensor_slice.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tensor_slice*"]
