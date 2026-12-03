@@ -1,0 +1,13 @@
+{
+  "snapshot_id": "target-v2",
+  "tensors": [
+    {
+      "name": "weights",
+      "dtype": "u8",
+      "shape": [10],
+      "byte_length": 10,
+      "sha256": "67629fef12d481e7004d5a807f66bfd7994be9c883f62e9eddce6c166e66fd98",
+      "file": "weights.bin"
+    }
+  ]
+}

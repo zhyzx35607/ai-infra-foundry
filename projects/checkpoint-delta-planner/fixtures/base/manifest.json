@@ -1,0 +1,13 @@
+{
+  "snapshot_id": "base-v1",
+  "tensors": [
+    {
+      "name": "weights",
+      "dtype": "u8",
+      "shape": [10],
+      "byte_length": 10,
+      "sha256": "72399361da6a7754fec986dca5b7cbaf1c810a28ded4abaf56b2106d06cb78b0",
+      "file": "weights.bin"
+    }
+  ]
+}
