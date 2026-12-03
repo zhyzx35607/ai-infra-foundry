@@ -1,0 +1,17 @@
+[package]
+name = "polyphase-fir-resampler"
+version = "0.1.0"
+edition = "2021"
+description = "Stateful rational-rate polyphase FIR audio resampler"
+license = "MIT"
+
+[dependencies]
+hound = "3.5"
+
+[lib]
+name = "polyphase_fir_resampler"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polyphase-fir-resampler"
+path = "src/main.rs"
