@@ -44,9 +44,10 @@ def test_disjoint_and_same_line_edits(repo: Path, tmp_path: Path) -> None:
     branches(repo, ["ONE", "two", "three", "four", "five"],
              ["one", "two", "three", "four", "FIVE"])
     report = analyze(repo, "branch", "upstream")
-    assert report["branch_commits"][0]["paths"][0]["hunks"]
-    assert report["upstream_commits"][0]["paths"][0]["hunks"]
+    assert report["branch_commits"][0]["paths"][0]["path"] == "file.txt"
+    assert report["upstream_commits"][0]["paths"][0]["path"] == "file.txt"
     assert report["risks"] == []
+    assert report["file_overlaps"][0]["assessment"] == "disjoint"
     same_line_repo = tmp_path / "same-line"
     make_repo(same_line_repo)
     branches(same_line_repo, ["one", "two", "THREE", "four", "five"],
@@ -64,6 +65,89 @@ def test_insertions_at_same_boundary_overlap(repo: Path) -> None:
     assert report["risks"][0]["matches"][0]["hunk_interactions"][0]["relation"] == "overlap"
 
 
+def test_touching_changed_line_spans_are_adjacent(repo: Path) -> None:
+    branches(repo, ["one", "TWO", "three", "four", "five"],
+             ["one", "two", "THREE", "four", "five"])
+
+    report = analyze(repo, "branch", "upstream")
+    interaction = report["risks"][0]["matches"][0]["hunk_interactions"][0]
+
+    assert interaction["relation"] == "adjacent"
+    assert interaction["line_distance"] == 1
+
+
+def test_shared_output_name_with_different_base_identity_is_file_overlap(repo: Path) -> None:
+    (repo / "file.txt").rename(repo / "shared.txt")
+    commit(repo, "rename file")
+    git(repo, "checkout", "-q", "upstream")
+    (repo / "shared.txt").write_text("unrelated content\n")
+    commit(repo, "add shared name")
+    git(repo, "checkout", "-q", "branch")
+
+    report = analyze(repo, "branch", "upstream")
+    risk = report["risks"][0]
+    match = risk["matches"][0]
+
+    assert risk["risk"] == "file-overlap"
+    assert match["file_overlap"] is True
+    assert match["hunk_interactions"] == []
+    assert any("file-level collision" in reason for reason in match["reasons"])
+
+
+def test_risk_evidence_lists_every_commit_that_changed_the_path(repo: Path) -> None:
+    (repo / "file.txt").write_text("one\nTWO\nthree\nfour\nfive\n")
+    commit(repo, "branch first edit")
+    (repo / "file.txt").write_text("one\nTWO\nthree\nFOUR\nfive\n")
+    commit(repo, "branch second edit")
+    git(repo, "checkout", "-q", "upstream")
+    (repo / "file.txt").write_text("one\nUPSTREAM\nthree\nfour\nfive\n")
+    commit(repo, "upstream edit")
+    git(repo, "checkout", "-q", "branch")
+
+    report = analyze(repo, "branch", "upstream")
+    risk = report["risks"][0]
+
+    assert [item["subject"] for item in risk["branch_commits"]] == [
+        "branch first edit",
+        "branch second edit",
+    ]
+    assert [item["hash"] for item in risk["branch_commits"]] == [
+        item["hash"] for item in report["branch_commits"]
+    ]
+
+
+def test_shallow_history_is_incomplete_and_read_only(repo: Path, tmp_path: Path) -> None:
+    (repo / "file.txt").write_text("ONE\ntwo\nthree\nfour\nfive\n")
+    commit(repo, "branch edit")
+    git(repo, "checkout", "-q", "upstream")
+    (repo / "file.txt").write_text("one\ntwo\nthree\nfour\nFIVE\n")
+    commit(repo, "upstream edit")
+
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth=1", "--branch", "branch",
+         repo.as_uri(), str(shallow)],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(shallow), "fetch", "--quiet", "--depth=1", "origin",
+         "upstream:refs/remotes/origin/upstream"],
+        check=True,
+    )
+    index_before = (shallow / ".git" / "index").read_bytes()
+    shallow_boundary_before = (shallow / ".git" / "shallow").read_bytes()
+    status_before = git(shallow, "status", "--porcelain=v1", "-z")
+
+    report = analyze(shallow, "branch", "origin/upstream")
+
+    assert report["shallow"] is True
+    assert report["complete"] is False
+    assert report["summary"]["uncertainty"]["shallow_history"] is True
+    assert (shallow / ".git" / "index").read_bytes() == index_before
+    assert (shallow / ".git" / "shallow").read_bytes() == shallow_boundary_before
+    assert git(shallow, "status", "--porcelain=v1", "-z") == status_before
+
+
 def test_insertion_inside_changed_span_and_grouped_summary(repo: Path) -> None:
     assert _spans_interact(2, 2, 1, 4)
     branches(repo, ["one", "TWO", "three", "four", "five"],
@@ -72,6 +156,7 @@ def test_insertion_inside_changed_span_and_grouped_summary(repo: Path) -> None:
     assert report["risks"][0]["risk"] == "possible"
     assert report["summary"] == {
         "risk_groups": 1, "high": 0, "possible": 1, "interactions": 1,
+        "file_overlap": 0, "file_overlaps": 1,
         "uncertainty": {"heuristic": True, "shallow_history": False,
                         "binary_files_analyzed": False,
                         "semantic_interactions_analyzed": False},
@@ -85,6 +170,14 @@ def test_commit_limit_is_enforced(repo: Path) -> None:
     commit(repo, "second branch edit")
     with pytest.raises(RuntimeError, match="commit limit exceeded"):
         analyze(repo, "branch", "upstream", Limits(commits=1))
+
+
+def test_aggregate_diff_output_limit_is_enforced(repo: Path) -> None:
+    branches(repo, ["ONE", "two", "three", "four", "five"],
+             ["one", "two", "three", "four", "FIVE"])
+
+    with pytest.raises(RuntimeError, match="output limit exceeded"):
+        analyze(repo, "branch", "upstream", Limits(diff_bytes=1))
 
 
 def test_rename_identity(repo: Path) -> None:
