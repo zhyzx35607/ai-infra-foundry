@@ -1,0 +1,4 @@
+[
+  {"name": "symmetric_int8", "bits": 8, "symmetric": true},
+  {"name": "asymmetric_int8", "bits": 8, "symmetric": false}
+]

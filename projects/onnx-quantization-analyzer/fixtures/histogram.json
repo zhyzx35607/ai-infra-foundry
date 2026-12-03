@@ -1,0 +1,17 @@
+{
+  "graph": {
+    "tensors": [
+      {"name": "input", "shape": [4], "dtype": "FLOAT"},
+      {"name": "output", "shape": [4], "dtype": "FLOAT"}
+    ],
+    "nodes": [
+      {"name": "identity", "op": "Identity", "inputs": ["input"], "outputs": ["output"]}
+    ]
+  },
+  "calibration": {
+    "output": {"edges": [0.0, 1.0], "counts": [100.0]}
+  },
+  "candidates": [
+    {"name": "asymmetric_int2", "bits": 2, "symmetric": false}
+  ]
+}

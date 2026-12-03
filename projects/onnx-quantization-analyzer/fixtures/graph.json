@@ -1,0 +1,11 @@
+{
+  "tensors": [
+    {"name": "input", "shape": [4], "dtype": "FLOAT"},
+    {"name": "hidden", "shape": [4], "dtype": "FLOAT"},
+    {"name": "output", "shape": [4], "dtype": "FLOAT"}
+  ],
+  "nodes": [
+    {"name": "relu", "op": "Relu", "inputs": ["input"], "outputs": ["hidden"]},
+    {"name": "identity", "op": "Identity", "inputs": ["hidden"], "outputs": ["output"]}
+  ]
+}

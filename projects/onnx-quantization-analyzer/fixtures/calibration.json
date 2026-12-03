@@ -1,0 +1,5 @@
+{
+  "input": {"min": -1.0, "max": 1.0},
+  "hidden": {"min": 0.0, "max": 1.0},
+  "output": {"min": 0.0, "max": 1.0}
+}
