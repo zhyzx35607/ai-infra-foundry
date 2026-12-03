@@ -1,0 +1,14 @@
+[package]
+name = "linker-map-attributor"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded linker map symbol and section size attribution"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "linker-map-attributor"
+path = "src/main.rs"

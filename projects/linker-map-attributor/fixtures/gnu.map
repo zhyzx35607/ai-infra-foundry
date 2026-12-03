@@ -1,0 +1,11 @@
+Discarded input sections
+
+ .text.unused 0x00000000 0x8 old.o
+Linker script and memory map
+.text           0x0000000000401000       0x20
+                0x0000000000401000       0x10 start
+ .text.start    0x0000000000401000       0x10 start.o
+                0x0000000000401010       0x10 helper
+ .text.helper   0x0000000000401010       0x10 lib.a(helper.o)
+.rodata         0x0000000000402000       0x8
+ .rodata.str    0x0000000000402000       0x8 message.o

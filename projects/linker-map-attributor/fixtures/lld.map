@@ -1,0 +1,7 @@
+# lld 18.1.0
+             VMA              LMA     Size Align Out     In      Symbol
+             0x401000         0x401000 0x20  0x10 .text
+             0x401000         0x401000 0x10   0x1         main.o:(.text.main)
+             0x401000         0x401000 0x10   0x1                 main
+             0x402000         0x402000 0x8    0x1 .rodata
+             0x402000         0x402000 0x8    0x1         data.o:(.rodata)
