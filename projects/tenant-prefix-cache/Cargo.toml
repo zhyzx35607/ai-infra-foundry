@@ -1,0 +1,19 @@
+[package]
+name = "tenant-prefix-cache"
+version = "0.1.0"
+edition = "2021"
+description = "Tenant-isolated token prefix cache kernel"
+license = "MIT"
+
+[lib]
+name = "tenant_prefix_cache"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tenant-prefix-cache"
+path = "src/main.rs"
+
+[[bench]]
+name = "workload"
+path = "benches/workload.rs"
+harness = false
