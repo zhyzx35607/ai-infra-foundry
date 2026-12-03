@@ -1,0 +1,14 @@
+{
+  "ranks": [
+    { "id": 0, "placement": "node-a/gpu-0" },
+    { "id": 1, "placement": "node-a/gpu-1" },
+    { "id": 2, "placement": "node-b/gpu-0" },
+    { "id": 3, "placement": "node-b/gpu-1" }
+  ],
+  "links": [
+    { "from": 0, "to": 1, "latency_us": 2.0, "bandwidth_bytes_per_us": 100.0, "contention_group": "link-0" },
+    { "from": 1, "to": 2, "latency_us": 2.0, "bandwidth_bytes_per_us": 100.0, "contention_group": "link-1" },
+    { "from": 2, "to": 3, "latency_us": 2.0, "bandwidth_bytes_per_us": 100.0, "contention_group": "link-2" },
+    { "from": 3, "to": 0, "latency_us": 2.0, "bandwidth_bytes_per_us": 100.0, "contention_group": "link-3" }
+  ]
+}
