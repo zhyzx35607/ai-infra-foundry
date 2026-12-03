@@ -1,0 +1,20 @@
+[package]
+name = "grouped-lora-executor"
+version = "0.1.0"
+edition = "2021"
+description = "CPU reference executor for mixed-adapter LoRA batches"
+license = "MIT"
+
+[lib]
+name = "grouped_lora_executor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grouped-lora-executor"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
