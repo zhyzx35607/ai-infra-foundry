@@ -1,0 +1,3 @@
+{"type":"config","version":1,"capacity_blocks":3}
+{"type":"sequence","sequence":{"id":"a","arrival":0,"prompt_tokens":12,"decode_tokens":0,"tokens_per_tick":1,"lifetime":5,"shared_prefix":"system","shared_prefix_tokens":8}}
+{"type":"sequence","sequence":{"id":"b","arrival":0,"prompt_tokens":12,"decode_tokens":0,"tokens_per_tick":1,"lifetime":5,"shared_prefix":"system","shared_prefix_tokens":8}}
