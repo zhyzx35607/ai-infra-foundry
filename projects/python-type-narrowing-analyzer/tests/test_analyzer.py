@@ -35,3 +35,17 @@ def test_source_size_limit_is_explicit():
     result = analyze_source("x = 1\n" * 200_000)
     assert result["findings"] == []
     assert result["diagnostics"][0]["kind"] == "unknown-flow"
+
+
+def test_builtin_subtyping_and_object_do_not_create_false_contradictions():
+    source = '''\ndef f(x):
+    if isinstance(x, int):
+        if isinstance(x, bool):
+            pass
+    if isinstance(x, object):
+        if isinstance(x, str):
+            pass
+'''
+    findings = analyze_source(source)["findings"]
+    assert not any(item["rule_id"] == "TN101" for item in findings)
+    assert not any(item["rule_id"] == "TN102" and item["line"] == 4 for item in findings)
