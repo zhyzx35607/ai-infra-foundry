@@ -1,29 +1,34 @@
 # Python GIL contention trace analyzer
 
-A bounded streaming JSONL analyzer that reconstructs runnable, blocked, GIL-wait, and GIL-hold intervals. It reports per-thread wait and hold totals and percentiles, GIL-hold overlap with other runnable threads, per-code-region attribution, and malformed-event diagnostics. Explicit `blocked` events remain distinct from time spent waiting for the GIL.
+This tool reads bounded JSONL traces of Python thread and GIL events. It reconstructs CPU-running, runnable, blocked, GIL-wait, and GIL-hold intervals, then reports wait, hold, blocking, overlap, and code-region metrics per thread. This separates time spent waiting for the GIL from ordinary blocking so a trace can help identify whether CPU work is serialized or threads are waiting on I/O or another external condition.
 
 ## Trace schema
 
-Each line is one UTF-8 JSON object. Schema version 1 accepts these fields:
+Each line is a UTF-8 JSON object. Schema version 1 accepts only the following fields:
 
 - `schema_version`: integer `1`.
-- `timestamp_ns`: unsigned 64-bit nanosecond timestamp. Input may arrive out of timestamp order. The analyzer diagnoses regressions and uses a stable timestamp sort for reconstruction.
+- `timestamp_ns`: unsigned 64-bit nanosecond timestamp. Timestamps should be monotonic; regressions are diagnosed. Reconstruction uses a stable timestamp sort, retaining input order for equal timestamps.
 - `thread_id`: unsigned 64-bit thread identifier.
-- `event`: one of `thread_start`, `thread_end`, `acquire`, `release`, `runnable`, `scheduled`, or `blocked`.
-- `code_region`: optional string of up to 512 characters. On `acquire`, it attributes the subsequent wait and GIL hold to a code region such as a function or operation name.
+- `event`: one of `thread_start`, `thread_end`, `run`, `runnable`, `scheduled`, `acquire`, `release`, or `blocked`.
+- `code_region`: optional string up to 512 characters. An `acquire` event labels its GIL wait and the hold that follows it, for example with a function or operation name.
 
-`acquire` denotes a GIL acquisition attempt, and `release` ends ownership. `runnable` and `scheduled` indicate that the thread can run. `blocked` indicates ordinary blocking, such as an I/O wait, and ends a current runnable or ownership interval. `thread_end` closes open thread intervals. Missing final events are closed at the last observed timestamp and reported as incomplete.
+`thread_start` introduces a thread as runnable. `run` and `scheduled` begin an interval in which it is executing on a CPU; `runnable` ends that interval while leaving it eligible to run. `blocked` ends running or runnable activity, releases any held GIL, and marks ordinary blocking such as I/O. A later `run`, `scheduled`, `runnable`, or `acquire` event ends the blocked interval. `acquire` records a GIL acquisition attempt and starts a run interval if no scheduler state is active; `release` ends GIL ownership. If the GIL is available, acquisition is immediate; otherwise the thread waits until it can take ownership or its wait is interrupted by blocking or thread exit. `thread_end` closes the thread's remaining intervals.
+
+Open intervals at end of input are closed at the last observed timestamp and marked incomplete in diagnostics. Malformed rows are skipped. The parser diagnoses invalid timestamps, unsupported schema versions, duplicate JSON keys, unknown fields, malformed JSON, and oversized records while limiting bytes, event count, record size, and diagnostic count.
 
 Example trace:
 
 ```jsonl
 {"schema_version":1,"timestamp_ns":100,"thread_id":7,"event":"thread_start"}
+{"schema_version":1,"timestamp_ns":105,"thread_id":7,"event":"run"}
 {"schema_version":1,"timestamp_ns":110,"thread_id":7,"event":"acquire","code_region":"worker.parse"}
 {"schema_version":1,"timestamp_ns":180,"thread_id":7,"event":"release"}
 {"schema_version":1,"timestamp_ns":200,"thread_id":7,"event":"blocked"}
 ```
 
-## Run
+## Output and usage
+
+The summary JSON includes observed trace duration and process totals, followed by sorted per-thread totals, wait/hold percentiles, code-region attribution, reconstructed intervals, and diagnostics. Owner `overlap_ns` is the union of its GIL hold time with one or more queued acquisition attempts; each waiter receives its own overlapping wait duration. The process overlap total counts both owner and waiter thread-nanoseconds. `gil_acquisitions_per_second` counts granted GIL ownership intervals per observed second; it is a lock-throughput proxy, not application work throughput because the schema carries no completed-work counter. The optional timeline export writes one JSON object per reconstructed interval.
 
 From the repository root:
 
@@ -31,7 +36,7 @@ From the repository root:
 PYTHONPATH=projects/python-gil-contention-analyzer python3 -m python_gil_contention_analyzer.cli projects/python-gil-contention-analyzer/trace.jsonl --timeline timeline.jsonl
 ```
 
-For module imports and direct CLI execution from the project directory, install the package with `python3 -m pip install -e projects/python-gil-contention-analyzer`, then run `gil-trace TRACE.jsonl --timeline timeline.jsonl`. Use `-` or omit the trace path to read standard input. The summary is deterministic JSON on standard output. The optional timeline is JSONL with one reconstructed interval per row. Ingestion defaults to 16 MiB, 1,000,000 events, and a 64 KiB record size. Adjust input bounds with `--max-bytes` and `--max-events`.
+Omit the trace path or pass `-` to read standard input. The CLI writes the summary to standard output and diagnostics to its JSON `diagnostics` field. Ingestion defaults to 16 MiB and 1,000,000 events, with a 64 KiB maximum record size and 100 diagnostics. Use `--max-bytes`, `--max-events`, `--max-record-bytes`, and `--max-diagnostics` to configure these bounds. Reaching a byte or event limit marks the input as truncated and emits a diagnostic. For a standalone install, run `python3 -m pip install -e projects/python-gil-contention-analyzer` and then `gil-trace TRACE.jsonl --timeline timeline.jsonl`.
 
 Run verification from the repository root:
 

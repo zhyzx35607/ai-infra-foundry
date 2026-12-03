@@ -9,7 +9,16 @@ from typing import BinaryIO
 
 SCHEMA_VERSION = 1
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024
-VALID_EVENTS = {"thread_start", "thread_end", "acquire", "release", "runnable", "scheduled", "blocked"}
+VALID_EVENTS = {
+    "thread_start",
+    "thread_end",
+    "run",
+    "acquire",
+    "release",
+    "runnable",
+    "scheduled",
+    "blocked",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,10 +35,25 @@ class ParseResult:
     diagnostics: list[dict[str, object]]
     bytes_read: int
     truncated: bool = False
+    diagnostics_dropped: int = 0
 
 
 def _diag(code: str, line: int, detail: str) -> dict[str, object]:
     return {"code": code, "line": line, "detail": detail}
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate keys instead of silently taking the final value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate field: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
 
 
 def _bounded_lines(stream: BinaryIO, max_bytes: int, record_limit: int) -> Iterator[tuple[int, bytes | None, bool, int]]:
@@ -75,21 +99,27 @@ def parse_jsonl(
     bytes_read = 0
     previous_timestamp: int | None = None
     truncated = False
+    diagnostics_dropped = 0
 
     def add_diagnostic(item: dict[str, object]) -> None:
+        nonlocal diagnostics_dropped
         if len(diagnostics) < max_diagnostics:
             diagnostics.append(item)
+        else:
+            diagnostics_dropped += 1
 
-    for line_number, raw, complete, consumed in _bounded_lines(stream, max_bytes, max_record_bytes):
+    for line_number, raw, _, consumed in _bounded_lines(stream, max_bytes, max_record_bytes):
         bytes_read += consumed
         if raw is None:
             add_diagnostic(_diag("record_too_large", line_number, f"record exceeds {max_record_bytes} bytes"))
             continue
-        if not complete:
-            add_diagnostic(_diag("truncated_record", line_number, "final record has no newline"))
-            truncated = True
         try:
-            value = json.loads(raw)
+            text = raw.decode("utf-8")
+            value = json.loads(
+                text,
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
             if not isinstance(value, dict):
                 raise TypeError("record must be a JSON object")
             allowed = {"schema_version", "timestamp_ns", "thread_id", "event", "code_region"}
@@ -117,11 +147,12 @@ def parse_jsonl(
             previous_timestamp = timestamp
             if len(events) >= max_events:
                 add_diagnostic(_diag("event_limit", line_number, f"max_events {max_events} reached"))
+                truncated = True
                 break
             events.append(Event(timestamp, thread_id, kind, region))
-        except (json.JSONDecodeError, ValueError, TypeError) as error:
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as error:
             add_diagnostic(_diag("malformed_record", line_number, str(error)[:300]))
-    if bytes_read >= max_bytes and not truncated:
+    if bytes_read >= max_bytes > 0:
         truncated = True
         add_diagnostic(_diag("input_truncated", 0, f"max_bytes {max_bytes} reached"))
-    return ParseResult(events, diagnostics, bytes_read, truncated)
+    return ParseResult(events, diagnostics, bytes_read, truncated, diagnostics_dropped)
