@@ -1,0 +1,2 @@
+{"kind":"histogram","version":1,"shape":[3,4],"axis":1,"signedness":"signed","sample_budget":12,"min":-4.0,"max":5.0,"bins":4,"counts":[0,2,0,0,0,1,0,0,1,0,0,0,0,0,0,1]}
+{"kind":"histogram","version":1,"shape":[3,4],"axis":1,"signedness":"signed","sample_budget":12,"min":-4.0,"max":5.0,"bins":4,"counts":[0,1,0,0,1,1,0,0,1,1,0,0,0,0,1,1]}
