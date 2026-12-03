@@ -47,8 +47,20 @@ fn run() -> Result<(), String> {
         );
     } else {
         println!(
-            "Kernel {}: {} launch(es), {} program(s), {} thread(s)/block",
-            report.kernel, report.launches, report.total_programs, report.threads_per_block
+            "Kernel {}: {} launch(es), block [{}, {}, {}] ({} threads, {} warps × {} threads/warp), grid [{}, {}, {}] ({} program(s)/launch, {} total)",
+            report.kernel,
+            report.launches,
+            report.block_dims[0],
+            report.block_dims[1],
+            report.block_dims[2],
+            report.threads_per_block,
+            report.warps,
+            report.threads_per_warp,
+            report.grid_dims[0],
+            report.grid_dims[1],
+            report.grid_dims[2],
+            report.programs_per_launch,
+            report.total_programs
         );
         println!(
             "Estimated {} FLOPs, {} global bytes, intensity {:.4} FLOP/byte",
