@@ -298,6 +298,7 @@ impl Scenario {
         let mut rng = self.seed;
         let mut link_free_us = 0u64;
         let mut queue_depth = 0u32;
+        let mut tracked_packet_states = 0usize;
         let mut processed_events = 0u64;
 
         for flow in &self.flows {
@@ -368,8 +369,11 @@ impl Scenario {
                         .max_bytes
                         .is_none_or(|limit| flow.new_bytes_sent < limit);
 
-                    if packets.len() >= MAX_PACKET_STATES {
+                    if attempt == 0 && tracked_packet_states >= MAX_PACKET_STATES {
                         return Err(SimError::PacketLimit);
+                    }
+                    if attempt == 0 {
+                        tracked_packet_states += 1;
                     }
                     let current_packet_id = packet_id;
                     packet_id = packet_id.saturating_add(1);
@@ -498,6 +502,8 @@ impl Scenario {
                     if flow.delivered_data.insert(packet.data_id) {
                         flow.goodput_bytes = flow.goodput_bytes.saturating_add(packet.bytes);
                         grow_window(flow, at_us, packet.bytes);
+                    } else {
+                        tracked_packet_states = tracked_packet_states.saturating_sub(1);
                     }
                     schedule_send(&mut flows, &mut queue, at_us, &mut sequence, packet.flow_id)?;
                 }
@@ -521,6 +527,8 @@ impl Scenario {
                             &mut sequence,
                             packet.flow_id,
                         )?;
+                    } else {
+                        tracked_packet_states = tracked_packet_states.saturating_sub(1);
                     }
                 }
             }
