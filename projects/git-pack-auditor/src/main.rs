@@ -1,4 +1,4 @@
-use git_pack_auditor::{audit, Limits};
+use git_pack_auditor::{HashAlgorithm, Limits};
 use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
@@ -12,18 +12,27 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) != Some("audit") {
-        return Err(
-            "usage: git-pack-auditor audit PACK [--index INDEX] [--root OBJECT_ID ...] [--roots-file PATH]".into(),
-        );
+    if args.get(1).map(String::as_str) == Some("--help")
+        || args.get(1).map(String::as_str) == Some("help")
+    {
+        println!("usage: git-pack-auditor audit [PACK] --pack PACK --index INDEX [--hash sha1|sha256] [--root OBJECT_ID ...] [--roots-file PATH]");
+        return Ok(());
     }
-    let pack_path = args.get(2).ok_or("audit requires a pack path")?;
+    if args.get(1).map(String::as_str) != Some("audit") {
+        return Err("expected the audit subcommand. Use --help for usage".into());
+    }
+    let mut pack_path = None;
     let mut index_path = None;
     let mut roots = Vec::new();
     let mut roots_file = None;
-    let mut i = 3;
+    let mut hash_algorithm = None;
+    let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            "--pack" => {
+                i += 1;
+                pack_path = Some(args.get(i).ok_or("--pack requires a path")?.clone());
+            }
             "--index" => {
                 i += 1;
                 index_path = Some(args.get(i).ok_or("--index requires a path")?.clone());
@@ -32,14 +41,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
                 roots.push(args.get(i).ok_or("--root requires an object ID")?.clone());
             }
-            "--roots-file" => {
+            "--roots-file" | "--reachable" => {
                 i += 1;
                 roots_file = Some(args.get(i).ok_or("--roots-file requires a path")?.clone());
+            }
+            "--hash" => {
+                i += 1;
+                hash_algorithm = Some(HashAlgorithm::parse(
+                    args.get(i).ok_or("--hash requires sha1 or sha256")?,
+                )?);
+            }
+            value if !value.starts_with('-') && pack_path.is_none() => {
+                pack_path = Some(value.to_owned());
             }
             _ => return Err(format!("unknown argument {}", args[i]).into()),
         }
         i += 1;
     }
+    let pack_path = pack_path.ok_or("audit requires PACK or --pack PACK")?;
     if let Some(path) = roots_file {
         let mut manifest = String::new();
         BufReader::with_capacity(64 * 1024, File::open(path)?)
@@ -61,7 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let limits = Limits::default();
     let index = if let Some(path) = index_path {
         let mut bytes = Vec::new();
-        File::open(path)?
+        BufReader::with_capacity(64 * 1024, File::open(path)?)
             .take(limits.max_index_bytes.saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limits.max_index_bytes {
@@ -72,7 +91,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let pack = BufReader::with_capacity(64 * 1024, File::open(pack_path)?);
-    let result = audit(pack, index.as_deref(), &roots, limits)?;
+    let result = git_pack_auditor::audit_with_algorithm(
+        pack,
+        index.as_deref(),
+        &roots,
+        limits,
+        hash_algorithm,
+    );
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "findings": [error.to_string()]
+                })
+            );
+            return Err(error.into());
+        }
+    };
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
