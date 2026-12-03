@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"tcp-ring-allreduce/transport"
 )
 
 func TestTCPRingCollectiveWithEmptyAndFragmentedPartitions(t *testing.T) {
@@ -114,6 +116,7 @@ func TestPeerFailurePropagatesAbortAroundTCPRing(t *testing.T) {
 				Peers:         peers,
 				Length:        17,
 				Seed:          1706,
+				ChunkElements: 1,
 				Listener:      listener,
 				InjectFailure: rank == 2,
 			})
@@ -133,5 +136,36 @@ func TestPeerFailurePropagatesAbortAroundTCPRing(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed >= 3*time.Second {
 		t.Fatalf("abort took the full deadline: %v", elapsed)
+	}
+}
+
+func TestBroadcastAbortFitsFramePayloadBound(t *testing.T) {
+	const payloadLimit = uint32(4)
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	deadline := time.Now().Add(time.Second)
+	state := transferState{
+		sendConn:   writer,
+		cfg:        Config{Rank: 0, Ranks: 2},
+		maxPayload: payloadLimit,
+		deadline:   deadline,
+	}
+	done := make(chan struct{})
+	go func() {
+		state.broadcastAbort(7, transport.PhaseReduceScatter, fmt.Errorf("0123456789"))
+		close(done)
+	}()
+	frame, _, err := transport.ReadFrameDeadline(reader, payloadLimit, deadline)
+	if err != nil {
+		t.Fatalf("read bounded abort frame: %v", err)
+	}
+	if frame.Phase != transport.PhaseAbort || string(frame.Payload) != "0123" {
+		t.Fatalf("unexpected abort frame: %+v", frame)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("abort writer did not finish")
 	}
 }

@@ -6,7 +6,9 @@ This independent Go module implements a CPU FP32 sum all-reduce across rank proc
 
 Every frame carries the membership epoch, collective ID, ring round, phase, chunk index, source and destination ranks, and bounded payload length. A readiness phase confirms the full ring is connected before data movement. Reduce-scatter, all-gather, and abort propagation use distinct phase values. Receivers validate membership and collective identity, the expected peer and phase, the round and chunk sequence, and the exact payload size before accepting a frame. Malformed frames and protocol mismatches fail the collective.
 
-Chunks bound communication memory independently of tensor size. Each exchange has at most one outgoing and one incoming chunk, and network reads and writes use the collective deadline. When a peer disconnects or a transport/protocol error occurs, the detecting rank sends an abort frame around the ring. Ranks return an error rather than treating partial output as a completed collective.
+Chunks bound communication memory independently of tensor size. Each exchange has at most one outgoing and one incoming chunk, and network reads and writes use the collective deadline. When a peer disconnects or a transport/protocol error occurs, detecting ranks propagate abort frames over writable successors. Ranks return an error rather than treating partial output as a completed collective.
+
+Abort diagnostics are truncated to the smaller of 256 bytes and the active frame payload cap, so control frames obey the same allocation bound as data frames. A disconnected rank closes both adjacent links; all remaining ranks return errors as those link failures propagate, while ranks with a writable successor relay abort frames.
 
 ## Reduction order
 

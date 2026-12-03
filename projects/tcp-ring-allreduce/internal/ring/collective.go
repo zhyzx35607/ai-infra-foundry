@@ -499,8 +499,10 @@ func (s *transferState) broadcastAbort(round uint32, phase transport.Phase, caus
 	if cause != nil {
 		message = cause.Error()
 	}
-	if len(message) > maxAbortMessageBytes {
-		message = message[:maxAbortMessageBytes]
+	messageBytes := []byte(message)
+	messageLimit := min(int(s.maxPayload), maxAbortMessageBytes)
+	if len(messageBytes) > messageLimit {
+		messageBytes = messageBytes[:messageLimit]
 	}
 	frame := transport.Frame{
 		Epoch:        s.epoch,
@@ -509,7 +511,7 @@ func (s *transferState) broadcastAbort(round uint32, phase transport.Phase, caus
 		Phase:        transport.PhaseAbort,
 		From:         s.cfg.Rank,
 		To:           (s.cfg.Rank + 1) % s.cfg.Ranks,
-		Payload:      []byte(message),
+		Payload:      messageBytes,
 	}
 	_, _ = s.write(frame)
 }
