@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutboxRecord {
     pub id: String,
     pub payload: serde_json::Value,
@@ -23,13 +24,25 @@ impl OutboxRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseToken {
     pub generation: u64,
     pub owner: String,
 }
 
+impl LeaseToken {
+    fn validate(&self) -> Result<(), Error> {
+        if self.generation == 0 || self.owner.trim().is_empty() {
+            return Err(Error::Invalid(
+                "lease token requires a positive generation and owner".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeliveryState {
     Pending {
         attempts: u32,
@@ -39,11 +52,13 @@ pub enum DeliveryState {
         attempts: u32,
         available_at: u64,
         token: LeaseToken,
+        leased_at: u64,
         expires_at: u64,
     },
     Delivered {
         attempts: u32,
         delivered_at: u64,
+        token: LeaseToken,
     },
     DeadLettered {
         attempts: u32,
@@ -52,15 +67,16 @@ pub enum DeliveryState {
     },
 }
 
+/// A deterministic event log. Claim generations are assigned from log order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Enqueue {
         record: OutboxRecord,
     },
     Claim {
         id: String,
-        token: LeaseToken,
+        owner: String,
         now: u64,
         lease_until: u64,
     },
@@ -95,7 +111,7 @@ pub struct Entry {
     pub state: DeliveryState,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Engine {
     entries: BTreeMap<String, Entry>,
     next_generation: u64,
@@ -107,16 +123,21 @@ pub enum Error {
     Missing(String),
     Rejected(String),
 }
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(s) | Self::Missing(s) | Self::Rejected(s) => f.write_str(s),
+            Self::Invalid(message) | Self::Missing(message) | Self::Rejected(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
+
 impl std::error::Error for Error {}
 
 impl Engine {
+    /// Applies one event without changing engine state when it is rejected.
     pub fn apply(&mut self, event: Event) -> Result<(), Error> {
         match event {
             Event::Enqueue { record } => {
@@ -125,34 +146,34 @@ impl Engine {
                     return Err(Error::Rejected(format!("duplicate event id {}", record.id)));
                 }
                 let id = record.id.clone();
+                let available_at = record.created_at;
                 self.entries.insert(
                     id,
                     Entry {
                         record,
                         state: DeliveryState::Pending {
                             attempts: 0,
-                            available_at: 0,
+                            available_at,
                         },
                     },
                 );
             }
             Event::Claim {
                 id,
-                token,
+                owner,
                 now,
                 lease_until,
             } => {
-                if token.owner.trim().is_empty() || lease_until <= now {
+                if owner.trim().is_empty() || lease_until <= now {
                     return Err(Error::Invalid(
-                        "claim requires owner and future lease expiry".into(),
+                        "claim requires an owner and future lease expiry".into(),
                     ));
                 }
-                let attempts = match self
+                let entry = self
                     .entries
                     .get(&id)
-                    .ok_or_else(|| Error::Missing(format!("unknown event {id}")))?
-                    .state
-                {
+                    .ok_or_else(|| Error::Missing(format!("unknown event {id}")))?;
+                let attempts = match entry.state {
                     DeliveryState::Pending {
                         attempts,
                         available_at,
@@ -164,7 +185,7 @@ impl Engine {
                     } if now >= expires_at => attempts,
                     _ => return Err(Error::Rejected(format!("event {id} is not claimable"))),
                 };
-                if attempts >= self.entries[&id].record.max_attempts {
+                if attempts >= entry.record.max_attempts {
                     self.entry_mut(&id)?.state = DeliveryState::DeadLettered {
                         attempts,
                         at: now,
@@ -172,20 +193,24 @@ impl Engine {
                     };
                     return Ok(());
                 }
-                self.next_generation = self
+                let generation = self
                     .next_generation
                     .checked_add(1)
                     .ok_or_else(|| Error::Invalid("lease generation overflow".into()))?;
-                let generation = self.next_generation;
-                self.entry_mut(&id)?.state = DeliveryState::Leased {
+                let available_at = match entry.state {
+                    DeliveryState::Pending { available_at, .. }
+                    | DeliveryState::Leased { available_at, .. } => available_at,
+                    _ => unreachable!("claimable states were checked above"),
+                };
+                let entry = self.entry_mut(&id)?;
+                entry.state = DeliveryState::Leased {
                     attempts: attempts + 1,
-                    available_at: 0,
-                    token: LeaseToken {
-                        generation,
-                        owner: token.owner,
-                    },
+                    available_at,
+                    token: LeaseToken { generation, owner },
+                    leased_at: now,
                     expires_at: lease_until,
                 };
+                self.next_generation = generation;
             }
             Event::Renew {
                 id,
@@ -193,32 +218,45 @@ impl Engine {
                 now,
                 lease_until,
             } => {
+                token.validate()?;
                 let entry = self.entry_mut(&id)?;
                 match &mut entry.state {
                     DeliveryState::Leased {
                         token: active,
+                        leased_at,
                         expires_at,
                         ..
-                    } if *active == token && now < *expires_at && lease_until > now => {
-                        *expires_at = lease_until
+                    } if *active == token
+                        && now >= *leased_at
+                        && now < *expires_at
+                        && lease_until > *expires_at =>
+                    {
+                        *expires_at = lease_until;
                     }
                     _ => return Err(Error::Rejected(format!("stale or expired lease for {id}"))),
                 }
             }
             Event::Acknowledge { id, token, now } => {
+                token.validate()?;
                 let entry = self.entry_mut(&id)?;
                 match &entry.state {
-                    DeliveryState::Delivered { .. } => return Ok(()),
+                    DeliveryState::Delivered {
+                        delivered_at,
+                        token: acknowledged_token,
+                        ..
+                    } if *acknowledged_token == token && now >= *delivered_at => return Ok(()),
                     DeliveryState::Leased {
                         token: active,
                         attempts,
+                        leased_at,
                         expires_at,
                         ..
-                    } if *active == token && now < *expires_at => {
+                    } if *active == token && now >= *leased_at && now < *expires_at => {
                         entry.state = DeliveryState::Delivered {
                             attempts: *attempts,
                             delivered_at: now,
-                        }
+                            token,
+                        };
                     }
                     _ => {
                         return Err(Error::Rejected(format!(
@@ -233,16 +271,23 @@ impl Engine {
                 now,
                 available_at,
             } => {
+                token.validate()?;
                 let entry = self.entry_mut(&id)?;
                 let attempts = match &entry.state {
                     DeliveryState::Leased {
                         token: active,
                         attempts,
+                        leased_at,
                         expires_at,
                         ..
-                    } if *active == token && now < *expires_at => *attempts,
+                    } if *active == token && now >= *leased_at && now < *expires_at => *attempts,
                     _ => return Err(Error::Rejected(format!("stale or expired retry for {id}"))),
                 };
+                if available_at < now {
+                    return Err(Error::Invalid(
+                        "retry availability precedes retry time".into(),
+                    ));
+                }
                 if attempts >= entry.record.max_attempts {
                     entry.state = DeliveryState::DeadLettered {
                         attempts,
@@ -262,14 +307,21 @@ impl Engine {
                 now,
                 reason,
             } => {
+                token.validate()?;
+                if reason.trim().is_empty() {
+                    return Err(Error::Invalid(
+                        "dead-letter reason must not be empty".into(),
+                    ));
+                }
                 let entry = self.entry_mut(&id)?;
                 let attempts = match &entry.state {
                     DeliveryState::Leased {
                         token: active,
                         attempts,
+                        leased_at,
                         expires_at,
                         ..
-                    } if *active == token && now < *expires_at => *attempts,
+                    } if *active == token && now >= *leased_at && now < *expires_at => *attempts,
                     _ => {
                         return Err(Error::Rejected(format!(
                             "stale or expired dead-letter for {id}"
@@ -291,60 +343,67 @@ impl Engine {
             .get_mut(id)
             .ok_or_else(|| Error::Missing(format!("unknown event {id}")))
     }
+
     pub fn entry(&self, id: &str) -> Option<&Entry> {
         self.entries.get(id)
     }
+
     pub fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
         self.entries.iter()
     }
+
+    /// Replays JSONL atomically. A bad line leaves this engine unchanged.
     pub fn apply_jsonl(&mut self, input: &str) -> Result<(), Error> {
+        let mut staged = self.clone();
         for (line_no, line) in input.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             let event: Event = serde_json::from_str(line)
-                .map_err(|e| Error::Invalid(format!("line {}: {e}", line_no + 1)))?;
-            self.apply(event)
-                .map_err(|e| Error::Rejected(format!("line {}: {e}", line_no + 1)))?;
+                .map_err(|error| Error::Invalid(format!("line {}: {error}", line_no + 1)))?;
+            staged.apply(event).map_err(|error| match error {
+                Error::Invalid(message) => {
+                    Error::Invalid(format!("line {}: {message}", line_no + 1))
+                }
+                Error::Missing(message) => {
+                    Error::Missing(format!("line {}: {message}", line_no + 1))
+                }
+                Error::Rejected(message) => {
+                    Error::Rejected(format!("line {}: {message}", line_no + 1))
+                }
+            })?;
         }
+        *self = staged;
         Ok(())
     }
+
     pub fn recover(input: &str) -> Result<Self, Error> {
         let mut engine = Self::default();
         engine.apply_jsonl(input)?;
         Ok(engine)
     }
+
     pub fn summary(&self) -> Summary {
-        let mut s = Summary::default();
-        for e in self.entries.values() {
-            match e.state {
-                DeliveryState::Pending { attempts, .. } => {
-                    s.pending += 1;
-                    if attempts > 1 {
-                        s.retried += 1
-                    }
+        let mut summary = Summary::default();
+        for entry in self.entries.values() {
+            let attempts = match entry.state {
+                DeliveryState::Pending { attempts, .. }
+                | DeliveryState::Leased { attempts, .. }
+                | DeliveryState::Delivered { attempts, .. }
+                | DeliveryState::DeadLettered { attempts, .. } => attempts,
+            };
+            if attempts > 1 {
+                summary.retried += 1;
+            }
+            match entry.state {
+                DeliveryState::Pending { .. } | DeliveryState::Leased { .. } => {
+                    summary.pending += 1;
                 }
-                DeliveryState::Leased { attempts, .. } => {
-                    s.pending += 1;
-                    if attempts > 1 {
-                        s.retried += 1
-                    }
-                }
-                DeliveryState::Delivered { attempts, .. } => {
-                    s.delivered += 1;
-                    if attempts > 1 {
-                        s.retried += 1
-                    }
-                }
-                DeliveryState::DeadLettered { attempts, .. } => {
-                    s.dead_lettered += 1;
-                    if attempts > 1 {
-                        s.retried += 1
-                    }
-                }
+                DeliveryState::Delivered { .. } => summary.delivered += 1,
+                DeliveryState::DeadLettered { .. } => summary.dead_lettered += 1,
             }
         }
-        s
+        summary
     }
 }
 
@@ -359,96 +418,191 @@ pub struct Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn record(id: &str) -> OutboxRecord {
+
+    fn record(id: &str, max_attempts: u32) -> OutboxRecord {
         OutboxRecord {
             id: id.into(),
-            payload: serde_json::json!({"v":1}),
+            payload: serde_json::json!({"v": 1}),
             created_at: 1,
-            max_attempts: 2,
+            max_attempts,
         }
     }
+
     fn token(generation: u64) -> LeaseToken {
         LeaseToken {
             generation,
             owner: "worker".into(),
         }
     }
+
+    fn enqueue(engine: &mut Engine, id: &str, max_attempts: u32) {
+        engine
+            .apply(Event::Enqueue {
+                record: record(id, max_attempts),
+            })
+            .unwrap();
+    }
+
+    fn claim(engine: &mut Engine, id: &str, now: u64, lease_until: u64) {
+        engine
+            .apply(Event::Claim {
+                id: id.into(),
+                owner: "worker".into(),
+                now,
+                lease_until,
+            })
+            .unwrap();
+    }
+
     #[test]
-    fn lease_expiry_fences_old_worker_and_retry_is_monotonic() {
-        let mut e = Engine::default();
-        e.apply(Event::Enqueue {
-            record: record("a"),
-        })
-        .unwrap();
-        e.apply(Event::Claim {
-            id: "a".into(),
-            token: token(0),
-            now: 1,
-            lease_until: 5,
-        })
-        .unwrap();
-        assert!(e
+    fn expiry_reclaims_with_a_new_fence_and_attempts_are_monotonic() {
+        let mut engine = Engine::default();
+        enqueue(&mut engine, "a", 2);
+        claim(&mut engine, "a", 1, 5);
+        assert!(engine
             .apply(Event::Acknowledge {
                 id: "a".into(),
                 token: token(1),
-                now: 5
+                now: 5,
             })
             .is_err());
-        e.apply(Event::Claim {
-            id: "a".into(),
-            token: token(0),
-            now: 5,
-            lease_until: 9,
-        })
-        .unwrap();
-        assert!(e
+        claim(&mut engine, "a", 5, 9);
+        assert_eq!(
+            engine.entry("a").unwrap().state,
+            DeliveryState::Leased {
+                attempts: 2,
+                available_at: 1,
+                token: token(2),
+                leased_at: 5,
+                expires_at: 9,
+            }
+        );
+        assert!(engine
             .apply(Event::Acknowledge {
                 id: "a".into(),
                 token: token(1),
-                now: 6
+                now: 6,
             })
             .is_err());
-        e.apply(Event::Retry {
-            id: "a".into(),
-            token: token(2),
-            now: 6,
-            available_at: 10,
-        })
-        .unwrap();
+        engine
+            .apply(Event::Retry {
+                id: "a".into(),
+                token: token(2),
+                now: 6,
+                available_at: 10,
+            })
+            .unwrap();
         assert!(matches!(
-            e.entry("a").unwrap().state,
+            engine.entry("a").unwrap().state,
             DeliveryState::DeadLettered { attempts: 2, .. }
         ));
     }
+
     #[test]
-    fn duplicate_ack_is_idempotent_and_trace_recovery_is_strict() {
-        let mut e = Engine::default();
-        e.apply(Event::Enqueue {
-            record: record("a"),
-        })
-        .unwrap();
-        e.apply(Event::Claim {
-            id: "a".into(),
-            token: token(0),
-            now: 1,
-            lease_until: 4,
-        })
-        .unwrap();
-        e.apply(Event::Acknowledge {
-            id: "a".into(),
-            token: token(1),
-            now: 2,
-        })
-        .unwrap();
-        e.apply(Event::Acknowledge {
-            id: "a".into(),
-            token: token(999),
-            now: 3,
-        })
-        .unwrap();
-        assert_eq!(e.summary().delivered, 1);
-        let bad =
-            r#"{"kind":"acknowledge","id":"missing","token":{"generation":1,"owner":"x"},"now":0}"#;
-        assert!(Engine::recover(bad).is_err());
+    fn duplicate_ack_requires_the_original_fence_and_is_idempotent() {
+        let mut engine = Engine::default();
+        enqueue(&mut engine, "a", 2);
+        claim(&mut engine, "a", 1, 4);
+        engine
+            .apply(Event::Acknowledge {
+                id: "a".into(),
+                token: token(1),
+                now: 2,
+            })
+            .unwrap();
+        let delivered = engine.entry("a").unwrap().state.clone();
+        engine
+            .apply(Event::Acknowledge {
+                id: "a".into(),
+                token: token(1),
+                now: 3,
+            })
+            .unwrap();
+        assert_eq!(engine.entry("a").unwrap().state, delivered);
+        assert!(engine
+            .apply(Event::Acknowledge {
+                id: "a".into(),
+                token: token(999),
+                now: 3,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn retries_wait_until_available_and_recovery_rejects_invalid_sequences() {
+        let trace = concat!(
+            r#"{"kind":"enqueue","record":{"id":"a","payload":{"v":1},"created_at":2,"max_attempts":3}}"#,
+            "\n",
+            r#"{"kind":"claim","id":"a","owner":"worker","now":2,"lease_until":4}"#,
+            "\n",
+            r#"{"kind":"retry","id":"a","token":{"generation":1,"owner":"worker"},"now":3,"available_at":7}"#,
+            "\n",
+            r#"{"kind":"claim","id":"a","owner":"worker","now":7,"lease_until":10}"#,
+            "\n",
+            r#"{"kind":"acknowledge","id":"a","token":{"generation":2,"owner":"worker"},"now":8}"#,
+            "\n",
+            r#"{"kind":"acknowledge","id":"a","token":{"generation":2,"owner":"worker"},"now":9}"#,
+        );
+        let engine = Engine::recover(trace).unwrap();
+        assert_eq!(engine.summary().delivered, 1);
+        assert_eq!(engine.summary().retried, 1);
+
+        let invalid = concat!(
+            r#"{"kind":"enqueue","record":{"id":"b","payload":null,"created_at":0,"max_attempts":2}}"#,
+            "\n",
+            r#"{"kind":"acknowledge","id":"b","token":{"generation":1,"owner":"worker"},"now":0}"#,
+        );
+        assert!(Engine::recover(invalid).is_err());
+    }
+
+    #[test]
+    fn replay_failure_does_not_partially_change_an_existing_engine() {
+        let mut engine = Engine::default();
+        let invalid = concat!(
+            r#"{"kind":"enqueue","record":{"id":"b","payload":null,"created_at":0,"max_attempts":1}}"#,
+            "\n",
+            r#"{"kind":"claim","id":"missing","owner":"worker","now":0,"lease_until":1}"#,
+        );
+        assert!(engine.apply_jsonl(invalid).is_err());
+        assert_eq!(engine.summary(), Summary::default());
+    }
+
+    #[test]
+    fn event_time_cannot_precede_creation_or_lease_and_renewal_only_extends() {
+        let mut engine = Engine::default();
+        enqueue(&mut engine, "scheduled", 2);
+        assert!(engine
+            .apply(Event::Claim {
+                id: "scheduled".into(),
+                owner: "worker".into(),
+                now: 0,
+                lease_until: 1,
+            })
+            .is_err());
+        claim(&mut engine, "scheduled", 1, 5);
+        assert!(engine
+            .apply(Event::Renew {
+                id: "scheduled".into(),
+                token: token(1),
+                now: 0,
+                lease_until: 6,
+            })
+            .is_err());
+        assert!(engine
+            .apply(Event::Renew {
+                id: "scheduled".into(),
+                token: token(1),
+                now: 2,
+                lease_until: 5,
+            })
+            .is_err());
+        engine
+            .apply(Event::Renew {
+                id: "scheduled".into(),
+                token: token(1),
+                now: 2,
+                lease_until: 8,
+            })
+            .unwrap();
     }
 }
