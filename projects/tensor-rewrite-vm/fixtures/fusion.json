@@ -1,0 +1,15 @@
+{
+  "inputs": [
+    {"name": "x", "shape": [128, 128]},
+    {"name": "bias", "shape": [128]}
+  ],
+  "constants": [
+    {"name": "gain", "shape": [], "data": [0.75]}
+  ],
+  "nodes": [
+    {"id": "shifted", "op": "add", "lhs": "x", "rhs": "bias"},
+    {"id": "scaled", "op": "mul", "lhs": "shifted", "rhs": "gain"},
+    {"id": "out", "op": "add", "lhs": "scaled", "rhs": "bias"}
+  ],
+  "outputs": ["out"]
+}
