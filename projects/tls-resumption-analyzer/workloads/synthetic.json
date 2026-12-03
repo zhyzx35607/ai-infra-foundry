@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "events": [
+    {"timestamp_ms": 0, "protocol": "tls_1_3", "resumption_outcome": "full", "setup_latency_ms": 100, "cache_key": "key_0000000000000000000000000000000a"},
+    {"timestamp_ms": 1, "protocol": "tls_1_3", "resumption_outcome": "full", "setup_latency_ms": 120, "cache_key": "key_0000000000000000000000000000000b"},
+    {"timestamp_ms": 2, "protocol": "tls_1_3", "resumption_outcome": "resumed", "setup_latency_ms": 20, "cache_key": "key_0000000000000000000000000000000a"},
+    {"timestamp_ms": 3, "protocol": "tls_1_2", "resumption_outcome": "full", "setup_latency_ms": 110, "cache_key": "key_0000000000000000000000000000000c"},
+    {"timestamp_ms": 4, "protocol": "tls_1_2", "resumption_outcome": "full", "setup_latency_ms": 130, "cache_key": "key_0000000000000000000000000000000b"},
+    {"timestamp_ms": 8, "protocol": "tls_1_3", "resumption_outcome": "resumed", "setup_latency_ms": 25, "cache_key": "key_0000000000000000000000000000000b"},
+    {"timestamp_ms": 14, "protocol": "tls_1_3", "resumption_outcome": "full", "setup_latency_ms": 140, "cache_key": "key_0000000000000000000000000000000b"},
+    {"timestamp_ms": 16, "protocol": "tls_1_2", "resumption_outcome": "full", "setup_latency_ms": 115, "cache_key": "key_0000000000000000000000000000000c"}
+  ]
+}
