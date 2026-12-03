@@ -33,10 +33,42 @@ fn main() {
         }
         i += 1;
     }
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
-        eprintln!("failed to read stdin");
-        std::process::exit(1);
+    let mut buffer = [0; 8192];
+    let read_limit = limits.max_bytes.saturating_add(1);
+    while input.len() < read_limit {
+        let remaining = read_limit - input.len();
+        let buffer_len = remaining.min(buffer.len());
+        let count = match reader.read(&mut buffer[..buffer_len]) {
+            Ok(count) => count,
+            Err(_) => {
+                eprintln!("failed to read stdin");
+                std::process::exit(1);
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        input.extend_from_slice(&buffer[..count]);
+    }
+    if limits.max_bytes == usize::MAX {
+        let mut extra = [0];
+        match reader.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => {
+                eprintln!(
+                    "byte_limit at byte {}: input exceeds byte limit",
+                    limits.max_bytes
+                );
+                std::process::exit(1);
+            }
+            Err(_) => {
+                eprintln!("failed to read stdin");
+                std::process::exit(1);
+            }
+        }
     }
     match canonicalize(&input, limits) {
         Ok(result) => {

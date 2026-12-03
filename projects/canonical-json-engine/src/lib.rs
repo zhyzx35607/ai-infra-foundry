@@ -2,6 +2,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 
+const MAX_SAFE_DEPTH: usize = 256;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_bytes: usize,
@@ -92,17 +94,13 @@ struct Parser<'a> {
 }
 impl Parser<'_> {
     fn ws(&mut self) {
-        while self
-            .input
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
+        while matches!(self.input.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
         self.ws();
-        if depth > self.limits.max_depth {
+        if depth > self.limits.max_depth || depth > MAX_SAFE_DEPTH {
             return Err(limit("depth_limit", self.pos, "nesting depth exceeded"));
         }
         self.items += 1;
@@ -127,6 +125,11 @@ impl Parser<'_> {
             Some(b'[') => self.array(depth),
             Some(b'{') => self.object(depth),
             Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'+' | b'.') => Err(invalid(
+                "invalid_number",
+                start,
+                "JSON numbers cannot start with '+' or '.'",
+            )),
             Some(_) => Err(invalid("invalid_json", start, "unexpected token")),
             None => Err(invalid("invalid_json", start, "expected a value")),
         }
@@ -269,9 +272,7 @@ impl Parser<'_> {
                 ));
             }
         }
-        let n: serde_json::Number = serde_json::from_str(raw)
-            .map_err(|_| invalid("invalid_number", start, "number is outside supported range"))?;
-        let normalized = normalize_number(&n, start)?;
+        let normalized = normalize_number(raw, start)?;
         Ok(Value::Number(normalized))
     }
     fn digits(&mut self, required: bool) -> Result<(), Error> {
@@ -294,101 +295,72 @@ impl Parser<'_> {
         }
     }
 }
-fn normalize_number(n: &serde_json::Number, offset: usize) -> Result<String, Error> {
-    let s = n.to_string();
-    if !s.contains(['e', 'E']) {
-        let negative = s.starts_with('-');
-        let unsigned = s.trim_start_matches('-');
-        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let mut digits = format!("{whole}{fraction}");
-        let mut scale = fraction.len();
-        while scale > 0 && digits.ends_with('0') {
-            digits.pop();
-            scale -= 1;
+fn normalize_number(raw: &str, offset: usize) -> Result<String, Error> {
+    let negative = raw.starts_with('-');
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let exponent_index = unsigned.find(['e', 'E']);
+    let (mantissa, exponent) = match exponent_index {
+        Some(index) => {
+            let parsed = unsigned[index + 1..].parse::<i32>().map_err(|_| {
+                unsupported(
+                    "unsupported_number",
+                    offset,
+                    "exponent is outside profile range",
+                )
+            })?;
+            (&unsigned[..index], parsed)
         }
-        while digits.starts_with('0') && digits.len() > 1 {
-            digits.remove(0);
-        }
-        if digits.is_empty() {
-            digits.push('0');
-        }
-        let mut out = if scale == 0 {
-            digits
-        } else if digits.len() <= scale {
-            format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..digits.len() - scale],
-                &digits[digits.len() - scale..]
-            )
-        };
-        if negative && out != "0" {
-            out.insert(0, '-');
-        }
-        return Ok(out);
+        None => (unsigned, 0),
+    };
+    if !(-308..=308).contains(&exponent) {
+        return Err(unsupported(
+            "unsupported_number",
+            offset,
+            "exponent magnitude exceeds profile bound",
+        ));
     }
-    if let Some(i) = s.find(['e', 'E']) {
-        let mant = &s[..i];
-        let exp: i32 = s[i + 1..]
-            .parse()
-            .map_err(|_| invalid("invalid_number", offset, "exponent out of range"))?;
-        if !(-308..=308).contains(&exp) {
-            return Err(unsupported(
-                "unsupported_number",
-                offset,
-                "exponent magnitude exceeds profile bound",
-            ));
-        }
-        let neg = mant.starts_with('-');
-        let m = mant.trim_start_matches('-');
-        let point = m.find('.').unwrap_or(m.len()) as i32;
-        let digits: String = m.chars().filter(|c| *c != '.').collect();
-        let target = point + exp;
-        let mut out = if target <= 0 {
-            format!("0.{}{}", "0".repeat((-target) as usize), digits)
-        } else if target as usize >= digits.len() {
-            format!("{}{}", digits, "0".repeat(target as usize - digits.len()))
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..target as usize],
-                &digits[target as usize..]
-            )
-        };
-        if out.contains('.') {
-            while out.ends_with('0') {
-                out.pop();
-            }
-            if out.ends_with('.') {
-                out.pop();
-            }
-        }
-        while out.starts_with('0') && out.len() > 1 && out.as_bytes()[1] != b'.' {
-            out.remove(0);
-        }
-        if out.starts_with('.') {
-            out.insert(0, '0');
-        }
-        if out.is_empty() {
-            out.push('0');
-        }
-        if neg && out != "0" {
-            out.insert(0, '-');
-        }
-        Ok(out)
-    } else if s == "-0" {
-        Ok("0".into())
+
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let digit_bytes = digits.as_bytes();
+    let first_nonzero = digit_bytes
+        .iter()
+        .position(|digit| *digit != b'0')
+        .unwrap_or(digit_bytes.len());
+    if first_nonzero == digit_bytes.len() {
+        return Ok("0".into());
+    }
+    let after_last_nonzero = digit_bytes
+        .iter()
+        .rposition(|digit| *digit != b'0')
+        .expect("a nonzero digit was found")
+        + 1;
+    let significant = &digits[first_nonzero..after_last_nonzero];
+    let point = integer.len() as i128 + exponent as i128 - first_nonzero as i128;
+
+    let mut normalized = if point <= 0 {
+        let leading_fractional_zeroes = usize::try_from(-point)
+            .expect("negative decimal position is bounded by input length and exponent limit");
+        format!("0.{}{}", "0".repeat(leading_fractional_zeroes), significant)
+    } else if point >= significant.len() as i128 {
+        let trailing_integer_zeroes = usize::try_from(point - significant.len() as i128)
+            .expect("positive decimal position is bounded by input length and exponent limit");
+        format!("{}{}", significant, "0".repeat(trailing_integer_zeroes))
     } else {
-        Ok(s)
+        let split = usize::try_from(point).expect("positive decimal position fits in usize");
+        format!("{}.{}", &significant[..split], &significant[split..])
+    };
+    if negative {
+        normalized.insert(0, '-');
     }
+    Ok(normalized)
 }
 fn encode(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Number(n) => out.extend_from_slice(n.as_bytes()),
-        Value::String(s) => out.extend_from_slice(serde_json::to_string(s).unwrap().as_bytes()),
+        Value::String(s) => encode_string(s, out),
         Value::Array(xs) => {
             out.push(b'[');
             for (i, x) in xs.iter().enumerate() {
@@ -405,13 +377,39 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.push(b',');
                 }
-                encode(&Value::String(k.clone()), out);
+                encode_string(k, out);
                 out.push(b':');
                 encode(x, out);
             }
             out.push(b'}');
         }
     }
+}
+fn encode_string(value: &str, out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for character in value.chars() {
+        match character {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{08}' => out.extend_from_slice(b"\\b"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\u{0c}' => out.extend_from_slice(b"\\f"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            control if control <= '\u{1f}' => {
+                let byte = control as u8;
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[usize::from(byte >> 4)]);
+                out.push(HEX[usize::from(byte & 0x0f)]);
+            }
+            other => {
+                let mut encoded = [0; 4];
+                out.extend_from_slice(other.encode_utf8(&mut encoded).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
 }
 fn invalid(kind: &'static str, offset: usize, message: impl Into<String>) -> Error {
     Error::Invalid(Diagnostic {
