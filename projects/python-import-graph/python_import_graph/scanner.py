@@ -19,6 +19,7 @@ class ImportRef:
 
 
 def scan(path: Path, module_name: str) -> tuple[ImportRef, ...]:
+    """Extract static imports and direct literal dynamic-import calls from a file."""
     with tokenize.open(path) as stream:
         source = stream.read()
     tree = ast.parse(source, filename=str(path))
@@ -38,12 +39,24 @@ def scan(path: Path, module_name: str) -> tuple[ImportRef, ...]:
                 )
             )
         elif isinstance(node, ast.Call) and _dynamic_import(node):
-            literal = (
-                node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else ""
-            )
-            found.append(_ref(str(literal), 0, (), "dynamic", node))
+            target = _literal_target(node)
+            found.append(_ref(target, 0, (), "dynamic", node))
     # AST traversal order is not source order for nested scopes.
-    return tuple(sorted(set(found), key=lambda ref: (ref.line, ref.column, ref.kind, ref.module)))
+    return tuple(
+        sorted(
+            set(found),
+            key=lambda ref: (
+                ref.line,
+                ref.column,
+                ref.end_line,
+                ref.end_column,
+                ref.kind,
+                ref.module,
+                ref.level,
+                ref.names,
+            ),
+        )
+    )
 
 
 def _dynamic_import(node: ast.Call) -> bool:
@@ -53,6 +66,12 @@ def _dynamic_import(node: ast.Call) -> bool:
         and node.func.value.id == "importlib"
         and node.func.attr == "import_module"
     )
+
+
+def _literal_target(node: ast.Call) -> str:
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    return ""
 
 
 def _ref(module: str, level: int, names: tuple[str, ...], kind: str, node: ast.AST) -> ImportRef:
