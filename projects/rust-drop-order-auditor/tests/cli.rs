@@ -47,17 +47,41 @@ fn cli_reports_unsupported_syntax_diagnostics_in_text_and_json() {
         .arg(fixture)
         .output()
         .expect("run text CLI");
+    let text_again = Command::new(binary)
+        .arg(fixture)
+        .output()
+        .expect("repeat text CLI");
     let json = Command::new(binary)
         .arg("--json")
         .arg(fixture)
         .output()
         .expect("run JSON CLI");
+    let json_again = Command::new(binary)
+        .arg("--json")
+        .arg(fixture)
+        .output()
+        .expect("repeat JSON CLI");
 
     assert!(text.status.success());
+    assert!(text_again.status.success());
     assert!(json.status.success());
+    assert!(json_again.status.success());
+    assert_eq!(text.stdout, text_again.stdout);
+    assert_eq!(text.stderr, text_again.stderr);
+    assert_eq!(json.stdout, json_again.stdout);
     let stderr = String::from_utf8(text.stderr).expect("text diagnostics are UTF-8");
-    assert!(stderr.contains(":3:") && stderr.contains("diagnostic: macro invocation"));
+    let line_three = stderr.find(":3:").expect("first diagnostic location");
+    let line_four = stderr.find(":4:").expect("second diagnostic location");
+    assert!(line_three < line_four);
+    assert!(stderr.contains("diagnostic: macro invocation"));
     let json_output = String::from_utf8(json.stdout).expect("JSON output is UTF-8");
-    assert!(json_output.contains("\"line\": 3"));
+    let line_three = json_output
+        .find("\"line\": 3")
+        .expect("first JSON diagnostic location");
+    let line_four = json_output
+        .find("\"line\": 4")
+        .expect("second JSON diagnostic location");
+    assert!(line_three < line_four);
+    assert!(json_output.contains("\"column\": 5"));
     assert!(json_output.contains("macro invocation is not expanded or analyzed"));
 }

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TOKENS: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+const MAX_TRAVERSAL_DEPTH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
@@ -174,6 +175,7 @@ struct Analyzer {
     next_sequence: usize,
     next_scope_id: usize,
     next_exit_id: usize,
+    traversal_depth: usize,
     function_ranges: BTreeMap<usize, FunctionRange>,
 }
 
@@ -197,6 +199,7 @@ impl Analyzer {
             next_sequence: 0,
             next_scope_id: 0,
             next_exit_id: 0,
+            traversal_depth: 0,
             function_ranges,
         }
     }
@@ -563,6 +566,22 @@ impl Analyzer {
         depth: usize,
         function: &str,
     ) -> (usize, bool) {
+        if !self.enter_traversal(start) {
+            return (end, true);
+        }
+        let result = self.process_if_inner(start, end, active, depth, function);
+        self.leave_traversal();
+        result
+    }
+
+    fn process_if_inner(
+        &mut self,
+        start: usize,
+        end: usize,
+        active: &mut Vec<Binding>,
+        depth: usize,
+        function: &str,
+    ) -> (usize, bool) {
         let line = self.tokens[start].line;
         let column = self.tokens[start].column;
         let Some(open) = self.header_body(start + 1, end) else {
@@ -675,6 +694,22 @@ impl Analyzer {
     }
 
     fn process_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        active: &mut Vec<Binding>,
+        depth: usize,
+        function: &str,
+    ) -> bool {
+        if !self.enter_traversal(start) {
+            return true;
+        }
+        let falls_through = self.process_range_inner(start, end, active, depth, function);
+        self.leave_traversal();
+        falls_through
+    }
+
+    fn process_range_inner(
         &mut self,
         start: usize,
         end: usize,
@@ -1275,6 +1310,24 @@ impl Analyzer {
         let token = &self.tokens[index];
         self.diagnostic(token.line, token.column, message.to_owned());
     }
+
+    fn enter_traversal(&mut self, index: usize) -> bool {
+        if self.traversal_depth >= MAX_TRAVERSAL_DEPTH {
+            if index < self.tokens.len() {
+                self.token_diagnostic(
+                    index,
+                    "expression traversal nesting limit exceeded; region skipped",
+                );
+            }
+            return false;
+        }
+        self.traversal_depth += 1;
+        true
+    }
+
+    fn leave_traversal(&mut self) {
+        self.traversal_depth -= 1;
+    }
 }
 
 fn find_functions(tokens: &[Token], matching: &[Option<usize>]) -> BTreeMap<usize, FunctionRange> {
@@ -1453,6 +1506,9 @@ fn lex(source: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Token> {
     let mut line = 1;
     let mut column = 1;
     while index < bytes.len() {
+        if tokens.len() > MAX_TOKENS {
+            break;
+        }
         let start = index;
         let start_line = line;
         let start_column = column;

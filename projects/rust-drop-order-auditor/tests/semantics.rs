@@ -117,3 +117,99 @@ fn conditional_drops_and_let_else_returns_keep_path_information() {
         .iter()
         .any(|diagnostic| diagnostic.message.contains("let-else")));
 }
+
+#[test]
+fn comments_and_strings_do_not_create_syntax_or_drop_calls() {
+    let report = analyze(
+        "fn work() {\n    // let ignored_guard = acquire();\n    let lock_guard: LockGuard = acquire();\n    let message = \"drop(lock_guard); fn fake() {}\";\n}\n",
+    );
+    let exits = report
+        .findings
+        .iter()
+        .filter(|finding| finding.exit_kind == "scope_exit")
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        exits
+            .iter()
+            .map(|finding| finding.name.as_str())
+            .collect::<Vec<_>>(),
+        ["message", "lock_guard"]
+    );
+    let guard = exits[1];
+    assert_eq!((guard.declaration_line, guard.declaration_column), (3, 9));
+    assert_eq!((guard.release_line, guard.release_column), (5, 1));
+    assert!(guard.guard_like);
+    assert!(report
+        .findings
+        .iter()
+        .all(|finding| finding.function == "work"));
+    assert!(report.diagnostics.is_empty());
+}
+
+#[test]
+fn guard_heuristics_use_binding_names_types_and_initializers() {
+    let report = analyze(
+        "fn work() {\n    let lock_guard = acquire();\n    let typed: Permit = create();\n    let from_initializer = begin_transaction();\n    let plain_value = 1;\n}\n",
+    );
+    let guards = report
+        .findings
+        .iter()
+        .filter(|finding| finding.exit_kind == "scope_exit")
+        .map(|finding| (finding.name.as_str(), finding.guard_like))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        guards,
+        [
+            ("plain_value", false),
+            ("from_initializer", true),
+            ("typed", true),
+            ("lock_guard", true)
+        ]
+    );
+}
+
+#[test]
+fn token_and_expression_limits_bound_analysis() {
+    let oversized = analyze(&"token ".repeat(100_001));
+    assert!(oversized.findings.is_empty());
+    assert!(oversized.diagnostics.iter().any(|diagnostic| {
+        diagnostic.line == 1
+            && diagnostic.column == 1
+            && diagnostic.message.contains("token limit exceeded")
+    }));
+
+    let mut nested = String::from("fn work() {\n    let guard = acquire();\n    let value = ");
+    nested.push_str(&"(".repeat(300));
+    nested.push('1');
+    nested.push_str(&")".repeat(300));
+    nested.push_str(";\n}\n");
+    let report = analyze(&nested);
+
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.line == 3
+            && diagnostic
+                .message
+                .contains("expression traversal nesting limit exceeded")
+    }));
+    assert!(report
+        .findings
+        .iter()
+        .any(|finding| finding.name == "guard" && finding.exit_kind == "scope_exit"));
+}
+
+#[test]
+fn deeply_nested_blocks_report_the_scope_limit() {
+    let mut source = String::from("fn work() {");
+    source.push_str(&"{".repeat(140));
+    source.push_str("let guard = acquire();");
+    source.push_str(&"}".repeat(140));
+    source.push('}');
+    let report = analyze(&source);
+
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| { diagnostic.message.contains("scope nesting limit exceeded") }));
+}
