@@ -549,10 +549,14 @@ impl Encoder {
 }
 
 fn is_sensitive_name(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"authorization" | b"proxy-authorization" | b"cookie" | b"set-cookie"
-    )
+    [
+        b"authorization".as_slice(),
+        b"proxy-authorization".as_slice(),
+        b"cookie".as_slice(),
+        b"set-cookie".as_slice(),
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
 fn check_compressed_limit(size: usize, limit: usize) -> Result<(), Error> {
@@ -605,6 +609,15 @@ mod tests {
     #[test]
     fn streaming_truncation_and_size_limits_are_explicit() {
         let mut decoder = Decoder::new(Limits::default());
+        let block = [0x40, 0x01, b'x', 0x01, b'y'];
+        assert!(decoder.feed(&block[..2]).unwrap().is_empty());
+        assert!(decoder.feed(&block[2..]).unwrap().is_empty());
+        assert_eq!(
+            decoder.finish().unwrap(),
+            [Header::new(b"x".to_vec(), b"y".to_vec())]
+        );
+
+        let mut decoder = Decoder::new(Limits::default());
         decoder.feed(&[0x40, 0x03, b'f']).unwrap();
         assert_eq!(decoder.finish(), Err(Error::TruncatedInput));
 
@@ -612,11 +625,26 @@ mod tests {
             max_compressed_bytes: 1,
             ..Limits::default()
         };
-        let mut decoder = Decoder::new(tiny);
-        assert!(matches!(
+        let mut decoder = Decoder::new(tiny.clone());
+        assert_eq!(
             decoder.feed(&[0x40, 0x00]),
-            Err(Error::CompressedLimitExceeded { .. })
-        ));
+            Err(Error::CompressedLimitExceeded { limit: 1 })
+        );
+        let mut encoder = Encoder::new(tiny);
+        assert_eq!(
+            encoder.encode(&[Header::new(b"x".to_vec(), b"y".to_vec())]),
+            Err(Error::CompressedLimitExceeded { limit: 1 })
+        );
+        assert_eq!(encoder.dynamic_table_size(), 0);
+
+        let decoded_limit = Limits {
+            max_decoded_bytes: 33,
+            ..Limits::default()
+        };
+        assert_eq!(
+            Decoder::new(decoded_limit).decode(&[0x82]),
+            Err(Error::DecodedLimitExceeded { limit: 33 })
+        );
     }
 
     #[test]
@@ -637,6 +665,15 @@ mod tests {
         assert!(decoded[0].sensitive);
         assert_eq!(decoded[0].value, b"secret");
         assert_eq!(encoder.dynamic_table_size(), 0);
+        assert_eq!(decoder.dynamic_table_size(), 0);
+
+        let mixed_case_cookie = encoder
+            .encode(&[Header::new(b"Cookie".to_vec(), b"crumbs".to_vec())])
+            .unwrap();
+        assert_eq!(mixed_case_cookie[0] & 0xf0, 0x10);
+        assert!(decoder.decode(&mixed_case_cookie).unwrap()[0].sensitive);
+        assert_eq!(encoder.dynamic_table_size(), 0);
+        assert_eq!(decoder.dynamic_table_size(), 0);
     }
 
     #[test]
@@ -664,5 +701,43 @@ mod tests {
         let before = decoder.dynamic_table_size();
         assert!(decoder.decode(&[0x40, 0x01, b'z', 0x81]).is_err());
         assert_eq!(decoder.dynamic_table_size(), before);
+    }
+
+    #[test]
+    fn configured_table_limit_and_eviction_are_enforced() {
+        let mut limited = Decoder::new(Limits {
+            max_dynamic_table_size: 63,
+            ..Limits::default()
+        });
+        assert_eq!(
+            limited.decode(&[0x3f, 0x21]),
+            Err(Error::TableSizeExceeded {
+                requested: 64,
+                allowed: 63,
+            })
+        );
+
+        let mut decoder = Decoder::new(Limits {
+            max_dynamic_table_size: 64,
+            ..Limits::default()
+        });
+        let inserted = decoder
+            .decode(&[
+                0x3f, 0x21, 0x40, 0x01, b'x', 0x01, b'a', 0x40, 0x01, b'y', 0x01, b'b',
+            ])
+            .unwrap();
+        assert_eq!(
+            inserted,
+            [
+                Header::new(b"x".to_vec(), b"a".to_vec()),
+                Header::new(b"y".to_vec(), b"b".to_vec()),
+            ]
+        );
+        assert_eq!(decoder.dynamic_table_size(), 34);
+        assert_eq!(
+            decoder.decode(&[0xbe]).unwrap(),
+            [Header::new(b"y".to_vec(), b"b".to_vec())]
+        );
+        assert_eq!(decoder.decode(&[0xbf]), Err(Error::InvalidIndex(63)));
     }
 }

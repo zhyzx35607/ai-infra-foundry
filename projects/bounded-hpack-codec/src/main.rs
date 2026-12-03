@@ -342,6 +342,20 @@ fn check_table_resizing() -> Result<(), String> {
     if decoder.decode(&[0xbe]).is_ok() {
         return Err("dynamic table retained an entry after resizing to zero".into());
     }
+
+    let mut limited = Decoder::new(Limits {
+        max_dynamic_table_size: 39,
+        ..Limits::default()
+    });
+    if !matches!(
+        limited.decode(&[0x3f, 0x09]),
+        Err(bounded_hpack_codec::Error::TableSizeExceeded {
+            requested: 40,
+            allowed: 39,
+        })
+    ) {
+        return Err("configured dynamic-table size limit was not enforced".into());
+    }
     Ok(())
 }
 
@@ -352,6 +366,38 @@ fn check_invalid_huffman() -> Result<(), String> {
     let mut decoder = Decoder::new(Limits::default());
     if decoder.decode(&invalid).is_ok() {
         return Err("invalid all-ones Huffman padding was accepted".into());
+    }
+    Ok(())
+}
+
+fn check_never_indexed_sensitive() -> Result<(), String> {
+    let limits = Limits::default();
+    let mut encoder = Encoder::new(limits.clone());
+    let mut decoder = Decoder::new(limits);
+    let headers = [
+        Header::sensitive(b"x-private".to_vec(), b"fixture-value".to_vec()),
+        Header::new(b"Authorization".to_vec(), b"fixture-value".to_vec()),
+        Header::new(b"Cookie".to_vec(), b"fixture-value".to_vec()),
+    ];
+
+    for header in headers {
+        let block = encoder
+            .encode(std::slice::from_ref(&header))
+            .map_err(|error| error.to_string())?;
+        if block[0] & 0xf0 != 0x10 {
+            return Err("sensitive field was not encoded as never-indexed".into());
+        }
+        let decoded = decoder.decode(&block).map_err(|error| error.to_string())?;
+        if decoded.len() != 1
+            || decoded[0].name != header.name
+            || decoded[0].value != header.value
+            || !decoded[0].sensitive
+        {
+            return Err("never-indexed field changed or lost its sensitive marker".into());
+        }
+    }
+    if encoder.dynamic_table_size() != 0 || decoder.dynamic_table_size() != 0 {
+        return Err("sensitive field was retained in a dynamic table".into());
     }
     Ok(())
 }
@@ -440,6 +486,7 @@ fn verify(args: &[String]) -> Result<(), String> {
     let rfc_count = if rfc { check_rfc_vectors()? } else { 0 };
     check_generated_cases(seed, cases)?;
     check_incremental_and_limits()?;
+    check_never_indexed_sensitive()?;
     if table_resizing {
         check_table_resizing()?;
     }
@@ -455,6 +502,7 @@ fn verify(args: &[String]) -> Result<(), String> {
             "generated_cases": cases,
             "table_resizing": table_resizing,
             "invalid_huffman": invalid_huffman,
+            "never_indexed_sensitive": true,
         })
     );
     Ok(())
