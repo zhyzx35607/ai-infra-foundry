@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env,
     io::{self, Read},
     process,
 };
@@ -28,7 +28,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut input = String::new();
     if let Some(p) = path {
-        input = fs::read_to_string(p)?;
+        std::fs::File::open(p)?
+            .take((MAX_SCENARIO_BYTES + 1) as u64)
+            .read_to_string(&mut input)?;
     } else {
         io::stdin()
             .take((MAX_SCENARIO_BYTES + 1) as u64)
@@ -36,7 +38,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let scenario = parse(&input)?;
     let report = simulate(&scenario)?;
-    let output = serde_json::json!({"version":1,"flows":report.flows.iter().map(|f|serde_json::json!({"id":f.id,"transmissions":f.transmissions,"timeouts":f.timeouts,"spurious_timeouts":f.spurious_timeouts,"srtt_ms":f.srtt_ms,"rttvar_ms":f.rttvar_ms,"final_rto_ms":f.final_rto_ms})).collect::<Vec<_>>(),"timeline":if timeline{report.timeline}else{Vec::new()}});
+    let flows = report
+        .flows
+        .iter()
+        .map(|flow| {
+            serde_json::json!({
+                "id": flow.id,
+                "transmissions": flow.transmissions,
+                "timeouts": flow.timeouts,
+                "spurious_timeouts": flow.spurious_timeouts,
+                "srtt_ms": flow.srtt_ms,
+                "rttvar_ms": flow.rttvar_ms,
+                "final_rto_ms": flow.final_rto_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    let output = serde_json::json!({
+        "version": 1,
+        "flows": flows,
+        "timeline": if timeline { report.timeline } else { Vec::new() },
+    });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }

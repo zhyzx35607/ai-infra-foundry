@@ -85,6 +85,46 @@ impl std::fmt::Display for SimError {
 }
 impl std::error::Error for SimError {}
 
+#[derive(Clone, Debug)]
+struct RtoEstimator {
+    srtt_ms: Option<f64>,
+    rttvar_ms: Option<f64>,
+    rto_ms: u64,
+}
+
+impl RtoEstimator {
+    fn new(config: &Config) -> Self {
+        Self {
+            srtt_ms: None,
+            rttvar_ms: None,
+            rto_ms: config.min_rto_ms,
+        }
+    }
+
+    fn observe(&mut self, sample_ms: u64, config: &Config) {
+        let sample_ms = sample_ms as f64;
+        match (self.srtt_ms, self.rttvar_ms) {
+            (Some(srtt), Some(rttvar)) => {
+                self.rttvar_ms =
+                    Some((1.0 - config.beta) * rttvar + config.beta * (srtt - sample_ms).abs());
+                self.srtt_ms = Some((1.0 - config.alpha) * srtt + config.alpha * sample_ms);
+            }
+            _ => {
+                self.srtt_ms = Some(sample_ms);
+                self.rttvar_ms = Some(sample_ms / 2.0);
+            }
+        }
+
+        let raw_rto = self.srtt_ms.unwrap() + 4.0 * self.rttvar_ms.unwrap();
+        self.rto_ms = round_timer(raw_rto.ceil() as u64, config.granularity_ms)
+            .clamp(config.min_rto_ms, config.max_rto_ms);
+    }
+
+    fn backoff(&mut self, config: &Config) {
+        self.rto_ms = self.rto_ms.saturating_mul(2).min(config.max_rto_ms);
+    }
+}
+
 pub fn parse(input: &str) -> Result<Scenario, SimError> {
     if input.len() > MAX_SCENARIO_BYTES {
         return Err(SimError("scenario exceeds 1 MiB limit".into()));
@@ -205,8 +245,7 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
     if q.len() > MAX_EVENTS {
         return Err(SimError("event count exceeds 16384".into()));
     }
-    let mut estimators: Vec<(Option<f64>, Option<f64>, u64)> =
-        s.flows.iter().map(|_| (None, None, c.min_rto_ms)).collect();
+    let mut estimators: Vec<RtoEstimator> = s.flows.iter().map(|_| RtoEstimator::new(c)).collect();
     let mut timeline = Vec::new();
     let mut processed = 0usize;
     while let Some(Reverse(e)) = q.pop() {
@@ -220,32 +259,30 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
         let flow_index = match e.kind {
             Kind::Send(i) | Kind::Ack(i) | Kind::Timeout(i, _) => states[i].flow,
         };
-        let (srtt, var, rto) = &mut estimators[flow_index];
+        let estimator = &mut estimators[flow_index];
         match e.kind {
             Kind::Send(i) => {
                 let st = &mut states[i];
                 st.transmissions += 1;
                 st.pending_generation += 1;
                 let gen = st.pending_generation;
-                let deadline = round_timer(
-                    e.at.saturating_add(*rto)
-                        .max(e.at.saturating_add(c.granularity_ms)),
-                    c.granularity_ms,
-                );
-                q.push(Reverse(Event {
-                    at: deadline,
-                    order,
-                    kind: Kind::Timeout(i, gen),
-                }));
-                order += 1;
+                let deadline = deadline_after(e.at, estimator.rto_ms, c.granularity_ms);
+                if let Some(at) = deadline {
+                    q.push(Reverse(Event {
+                        at,
+                        order,
+                        kind: Kind::Timeout(i, gen),
+                    }));
+                    order += 1;
+                }
                 timeline.push(format!(
-                    "{}ms flow={} segment={} transmit attempt={} rto={}ms deadline={}ms",
+                    "{}ms flow={} segment={} transmit attempt={} rto={}ms deadline={}",
                     e.at,
                     s.flows[st.flow].id,
                     st.idx + 1,
                     st.transmissions,
-                    *rto,
-                    deadline
+                    estimator.rto_ms,
+                    deadline_text(deadline)
                 ));
             }
             Kind::Ack(i) => {
@@ -261,28 +298,16 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
                             st.timeouts
                         ));
                     } else {
-                        let sample = e.at.saturating_sub(st.sent) as f64;
-                        match (*srtt, *var) {
-                            (Some(old), Some(v)) => {
-                                *var = Some((1.0 - c.beta) * v + c.beta * (old - sample).abs());
-                                *srtt = Some((1.0 - c.alpha) * old + c.alpha * sample);
-                            }
-                            _ => {
-                                *srtt = Some(sample);
-                                *var = Some(sample / 2.0);
-                            }
-                        }
-                        let raw = srtt.unwrap() + 4.0 * var.unwrap();
-                        *rto = round_timer(raw.ceil() as u64, c.granularity_ms)
-                            .clamp(c.min_rto_ms, c.max_rto_ms);
+                        let sample_ms = e.at.saturating_sub(st.sent);
+                        estimator.observe(sample_ms, c);
                         timeline.push(format!(
                             "{}ms flow={} segment={} ACK sample={}ms srtt={:.1}ms rto={}ms",
                             e.at,
                             s.flows[st.flow].id,
                             st.idx + 1,
-                            sample,
-                            srtt.unwrap(),
-                            *rto
+                            sample_ms,
+                            estimator.srtt_ms.unwrap(),
+                            estimator.rto_ms
                         ));
                     }
                     st.done = true;
@@ -293,23 +318,30 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
                 let st = &mut states[i];
                 if !st.done && st.pending_generation == g {
                     st.timeouts += 1;
-                    *rto = rto.saturating_mul(2).min(c.max_rto_ms);
+                    estimator.backoff(c);
                     st.pending_generation += 1;
-                    let next = round_timer(
-                        e.at.saturating_add(*rto)
-                            .max(e.at.saturating_add(c.granularity_ms)),
-                        c.granularity_ms,
-                    );
+                    let next = deadline_after(e.at, estimator.rto_ms, c.granularity_ms);
                     st.transmissions += 1;
                     st.pending_generation += 1;
                     let ng = st.pending_generation;
-                    q.push(Reverse(Event {
-                        at: next,
-                        order,
-                        kind: Kind::Timeout(i, ng),
-                    }));
-                    order += 1;
-                    timeline.push(format!("{}ms flow={} segment={} timeout={} backoff_rto={}ms retransmit attempt={} next_deadline={}ms",e.at,s.flows[st.flow].id,st.idx+1,st.timeouts,*rto,st.transmissions,next));
+                    if let Some(at) = next {
+                        q.push(Reverse(Event {
+                            at,
+                            order,
+                            kind: Kind::Timeout(i, ng),
+                        }));
+                        order += 1;
+                    }
+                    timeline.push(format!(
+                        "{}ms flow={} segment={} timeout={} backoff_rto={}ms retransmit attempt={} next_deadline={}",
+                        e.at,
+                        s.flows[st.flow].id,
+                        st.idx + 1,
+                        st.timeouts,
+                        estimator.rto_ms,
+                        st.transmissions,
+                        deadline_text(next)
+                    ));
                 }
             }
         }
@@ -324,9 +356,9 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
                 transmissions: 0,
                 timeouts: 0,
                 spurious_timeouts: 0,
-                srtt_ms: estimators[fi].0,
-                rttvar_ms: estimators[fi].1,
-                final_rto_ms: estimators[fi].2,
+                srtt_ms: estimators[fi].srtt_ms,
+                rttvar_ms: estimators[fi].rttvar_ms,
+                final_rto_ms: estimators[fi].rto_ms,
             };
             for st in states.iter().filter(|x| x.flow == fi) {
                 m.transmissions += st.transmissions;
@@ -339,7 +371,27 @@ pub fn simulate(s: &Scenario) -> Result<Report, SimError> {
     Ok(Report { flows, timeline })
 }
 fn round_timer(v: u64, g: u64) -> u64 {
-    v.saturating_add(g - 1) / g * g
+    let remainder = v % g;
+    if remainder == 0 {
+        v
+    } else {
+        v.saturating_add(g - remainder)
+    }
+}
+
+fn deadline_after(now: u64, delay: u64, granularity: u64) -> Option<u64> {
+    let at = now.checked_add(delay.max(granularity))?;
+    let remainder = at % granularity;
+    let rounded = if remainder == 0 {
+        at
+    } else {
+        at.checked_add(granularity - remainder)?
+    };
+    (rounded > now).then_some(rounded)
+}
+
+fn deadline_text(deadline: Option<u64>) -> String {
+    deadline.map_or_else(|| "unrepresentable".to_owned(), |at| format!("{at}ms"))
 }
 
 #[cfg(test)]
@@ -364,5 +416,49 @@ mod tests {
     fn parser_rejects_unknown_or_oversized_scenarios() {
         assert!(parse(&" ".repeat(MAX_SCENARIO_BYTES + 1)).is_err());
         assert!(parse(r#"{"config":{},"flows":[],"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn estimator_applies_smoothing_granularity_and_rto_bounds() {
+        let s = parse(
+            r#"{"config":{"alpha":0.5,"beta":0.5,"min_rto_ms":5,"max_rto_ms":45,"granularity_ms":10,"end_ms":100},"flows":[{"id":"f","segments":[{"send_ms":0,"ack_ms":2},{"send_ms":20,"ack_ms":30},{"send_ms":40,"ack_ms":60}]}]}"#,
+        )
+        .unwrap();
+        let r = simulate(&s).unwrap();
+        assert_eq!(r.flows[0].srtt_ms, Some(13.0));
+        assert_eq!(r.flows[0].rttvar_ms, Some(9.25));
+        assert_eq!(r.flows[0].final_rto_ms, 45);
+        assert_eq!(r.flows[0].timeouts, 0);
+    }
+
+    #[test]
+    fn parser_rejects_segment_count_over_limit() {
+        let segment = r#"{"send_ms":0,"ack_ms":0}"#;
+        let segments = vec![segment; MAX_SEGMENTS + 1].join(",");
+        let input = format!(r#"{{"config":{{}},"flows":[{{"id":"f","segments":[{segments}]}}]}}"#);
+        assert!(parse(&input).is_err());
+    }
+
+    #[test]
+    fn timer_rounding_saturates_without_moving_deadline_earlier() {
+        let value = u64::MAX - 1;
+        assert!(round_timer(value, 10) >= value);
+        assert_eq!(round_timer(31, 10), 40);
+        assert_eq!(deadline_after(u64::MAX - 1, 10, 1), None);
+    }
+
+    #[test]
+    fn retry_scheduling_stops_when_time_exceeds_u64_range() {
+        let s = parse(
+            r#"{"config":{"min_rto_ms":5,"max_rto_ms":10,"granularity_ms":1,"end_ms":18446744073709551615},"flows":[{"id":"edge","segments":[{"send_ms":18446744073709551610,"ack_ms":null}]}]}"#,
+        )
+        .unwrap();
+        let r = simulate(&s).unwrap();
+        assert_eq!((r.flows[0].timeouts, r.flows[0].transmissions), (1, 2));
+        assert!(r
+            .timeline
+            .last()
+            .unwrap()
+            .contains("next_deadline=unrepresentable"));
     }
 }
