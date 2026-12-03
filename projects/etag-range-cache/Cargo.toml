@@ -1,0 +1,20 @@
+[package]
+name = "etag-range-cache"
+version = "0.1.0"
+edition = "2021"
+description = "An ETag-safe asynchronous HTTP byte-range cache"
+license = "MIT"
+
+[dependencies]
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }
+axum = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+
+[[bin]]
+name = "etag-range-cache"
+path = "src/main.rs"
