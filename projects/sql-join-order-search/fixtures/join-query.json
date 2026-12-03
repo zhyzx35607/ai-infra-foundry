@@ -5,5 +5,12 @@
     "o": { "rows": 100000, "default_filter_selectivity": 0.1 },
     "i": { "rows": 1000000, "default_filter_selectivity": 0.1 }
   },
-  "search": { "max_states": 1000, "algorithm": "hash", "cost": {} }
+  "search": {
+    "max_states": 1000,
+    "algorithm": "hash",
+    "join_selectivities": {
+      "c.id=o.customer_id": 0.01,
+      "o.id=i.order_id": 0.001
+    }
+  }
 }
