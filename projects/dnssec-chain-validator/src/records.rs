@@ -50,39 +50,96 @@ impl fmt::Display for RecordError {
 
 impl std::error::Error for RecordError {}
 
-fn fields<'a>(input: &'a str, expected: usize, kind: &str) -> Result<Vec<&'a str>, RecordError> {
+fn fields(input: &str, expected: usize, kind: &str) -> Result<Vec<String>, RecordError> {
     if input.len() > MAX_RECORD_BYTES {
         return Err(RecordError(format!(
             "{kind} record exceeds {MAX_RECORD_BYTES} bytes"
         )));
     }
-    // Parentheses are used only for folding multiline base64 in zone files.
-    let parts: Vec<_> = input
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-        .filter(|part| !part.is_empty())
-        .collect();
+    let parts: Vec<_> = input.split_whitespace().collect();
     if parts.len() != expected {
         return Err(RecordError(format!(
             "{kind} record requires {expected} fields, got {}",
             parts.len()
         )));
     }
-    Ok(parts)
+    Ok(parts.into_iter().map(str::to_owned).collect())
+}
+
+fn fields_with_base64_tail(
+    input: &str,
+    expected: usize,
+    kind: &str,
+) -> Result<Vec<String>, RecordError> {
+    if input.len() > MAX_RECORD_BYTES {
+        return Err(RecordError(format!(
+            "{kind} record exceeds {MAX_RECORD_BYTES} bytes"
+        )));
+    }
+    let parts: Vec<_> = input
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut depth = 0u8;
+    for character in input.chars() {
+        match character {
+            '(' => {
+                depth = depth
+                    .checked_add(1)
+                    .filter(|level| *level <= 1)
+                    .ok_or_else(|| RecordError("nested parentheses are not supported".into()))?;
+            }
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| RecordError("unmatched closing parenthesis".into()))?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(RecordError("unclosed parenthesized record".into()));
+    }
+    if parts.len() < expected {
+        return Err(RecordError(format!(
+            "{kind} record requires at least {expected} fields, got {}",
+            parts.len()
+        )));
+    }
+    if parts.len() > expected && !input.contains('(') {
+        return Err(RecordError(format!(
+            "{kind} record has extra fields outside a parenthesized base64 value"
+        )));
+    }
+    let mut fields: Vec<String> = parts[..expected - 1]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+    fields.push(parts[expected - 1..].concat());
+    Ok(fields)
 }
 
 fn name(value: &str) -> Result<String, RecordError> {
     if value.len() > 255 || value.is_empty() {
         return Err(RecordError("DNS name is empty or exceeds 255 bytes".into()));
     }
-    let value = value.trim_end_matches('.');
-    if value.is_empty() {
+    if value == "." {
         return Ok(".".into());
     }
-    if value
-        .split('.')
-        .any(|label| label.is_empty() || label.len() > 63)
+    let value = value.strip_suffix('.').unwrap_or(value);
+    let labels: Vec<_> = value.split('.').collect();
+    if !value.is_ascii()
+        || labels
+            .iter()
+            .any(|label| label.is_empty() || label.len() > 63)
     {
         return Err(RecordError(format!("invalid DNS name: {value}")));
+    }
+    let wire_len = labels.iter().map(|label| label.len() + 1).sum::<usize>() + 1;
+    if wire_len > 255 {
+        return Err(RecordError(format!(
+            "DNS name exceeds 255 wire bytes: {value}"
+        )));
     }
     Ok(format!("{}.", value.to_ascii_lowercase()))
 }
@@ -90,6 +147,43 @@ fn name(value: &str) -> Result<String, RecordError> {
 fn number<T: std::str::FromStr>(s: &str, field: &str) -> Result<T, RecordError> {
     s.parse()
         .map_err(|_| RecordError(format!("invalid {field}: {s}")))
+}
+
+fn dnssec_time(value: &str, field: &str) -> Result<u32, RecordError> {
+    if let Ok(timestamp) = value.parse::<u32>() {
+        return Ok(timestamp);
+    }
+    if value.len() != 14 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(RecordError(format!("invalid {field}: {value}")));
+    }
+    let year = value[0..4].parse::<i64>().unwrap();
+    let month = value[4..6].parse::<i64>().unwrap();
+    let day = value[6..8].parse::<i64>().unwrap();
+    let hour = value[8..10].parse::<i64>().unwrap();
+    let minute = value[10..12].parse::<i64>().unwrap();
+    let second = value[12..14].parse::<i64>().unwrap();
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return Err(RecordError(format!("invalid {field}: {value}")));
+    }
+    // Days since 1970-01-01, using Gregorian 400-year eras.
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let timestamp = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u32::try_from(timestamp)
+        .map_err(|_| RecordError(format!("{field} outside DNSSEC time range: {value}")))
 }
 
 fn decode_hex(s: &str, field: &str) -> Result<Vec<u8>, RecordError> {
@@ -122,20 +216,20 @@ fn decode_base64(s: &str, field: &str, max: usize) -> Result<Vec<u8>, RecordErro
 impl DnsKey {
     /// Parse `owner flags protocol algorithm base64-public-key`.
     pub fn parse(input: &str) -> Result<Self, RecordError> {
-        let f = fields(input, 5, "DNSKEY")?;
-        let flags: u16 = number(f[1], "DNSKEY flags")?;
-        let protocol: u8 = number(f[2], "DNSKEY protocol")?;
+        let f = fields_with_base64_tail(input, 5, "DNSKEY")?;
+        let flags: u16 = number(&f[1], "DNSKEY flags")?;
+        let protocol: u8 = number(&f[2], "DNSKEY protocol")?;
         if protocol != 3 {
             return Err(RecordError(format!(
                 "unsupported DNSKEY protocol {protocol}; expected 3"
             )));
         }
         Ok(Self {
-            owner: name(f[0])?,
+            owner: name(&f[0])?,
             flags,
             protocol,
-            algorithm: number(f[3], "DNSKEY algorithm")?,
-            public_key: decode_base64(f[4], "DNSKEY public key", MAX_KEY_BYTES)?,
+            algorithm: number(&f[3], "DNSKEY algorithm")?,
+            public_key: decode_base64(&f[4], "DNSKEY public key", MAX_KEY_BYTES)?,
         })
     }
 }
@@ -144,15 +238,15 @@ impl Ds {
     /// Parse `owner key-tag algorithm digest-type hexadecimal-digest`.
     pub fn parse(input: &str) -> Result<Self, RecordError> {
         let f = fields(input, 5, "DS")?;
-        let digest = decode_hex(f[4], "DS digest")?;
+        let digest = decode_hex(&f[4], "DS digest")?;
         if digest.is_empty() || digest.len() > 64 {
             return Err(RecordError("DS digest must contain 1..=64 bytes".into()));
         }
         Ok(Self {
-            owner: name(f[0])?,
-            key_tag: number(f[1], "DS key tag")?,
-            algorithm: number(f[2], "DS algorithm")?,
-            digest_type: number(f[3], "DS digest type")?,
+            owner: name(&f[0])?,
+            key_tag: number(&f[1], "DS key tag")?,
+            algorithm: number(&f[2], "DS algorithm")?,
+            digest_type: number(&f[3], "DS digest type")?,
             digest,
         })
     }
@@ -162,18 +256,18 @@ impl Rrsig {
     /// Parse `owner type algorithm labels original-ttl expiration inception key-tag signer base64-signature`.
     /// A parenthesized/folded signature in a zone-file record is accepted.
     pub fn parse(input: &str) -> Result<Self, RecordError> {
-        let f = fields(input, 10, "RRSIG")?;
+        let f = fields_with_base64_tail(input, 10, "RRSIG")?;
         Ok(Self {
-            owner: name(f[0])?,
+            owner: name(&f[0])?,
             type_covered: f[1].to_ascii_uppercase(),
-            algorithm: number(f[2], "RRSIG algorithm")?,
-            labels: number(f[3], "RRSIG labels")?,
-            original_ttl: number(f[4], "RRSIG original TTL")?,
-            expiration: number(f[5], "RRSIG expiration")?,
-            inception: number(f[6], "RRSIG inception")?,
-            key_tag: number(f[7], "RRSIG key tag")?,
-            signer_name: name(f[8])?,
-            signature: decode_base64(f[9], "RRSIG signature", MAX_SIGNATURE_BYTES)?,
+            algorithm: number(&f[2], "RRSIG algorithm")?,
+            labels: number(&f[3], "RRSIG labels")?,
+            original_ttl: number(&f[4], "RRSIG original TTL")?,
+            expiration: dnssec_time(&f[5], "RRSIG expiration")?,
+            inception: dnssec_time(&f[6], "RRSIG inception")?,
+            key_tag: number(&f[7], "RRSIG key tag")?,
+            signer_name: name(&f[8])?,
+            signature: decode_base64(&f[9], "RRSIG signature", MAX_SIGNATURE_BYTES)?,
         })
     }
 }
@@ -195,6 +289,27 @@ pub fn parse_record(input: &str) -> Result<Record, RecordError> {
             "record exceeds {MAX_RECORD_BYTES} bytes"
         )));
     }
+    let mut depth = 0u8;
+    for ch in input.chars() {
+        match ch {
+            '(' => {
+                depth = depth
+                    .checked_add(1)
+                    .filter(|level| *level <= 1)
+                    .ok_or_else(|| RecordError("nested parentheses are not supported".into()))?;
+            }
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| RecordError("unmatched closing parenthesis".into()))?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(RecordError("unclosed parenthesized record".into()));
+    }
+    let parenthesized = input.contains('(');
     let parts: Vec<_> = input
         .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .filter(|part| !part.is_empty())
@@ -226,15 +341,32 @@ pub fn parse_record(input: &str) -> Result<Record, RecordError> {
         }
     }
     let payload_count = if kind == "RRSIG" { 9 } else { 4 };
-    if parts.len() != record_type + 1 + payload_count {
+    let minimum_fields = record_type + 1 + payload_count;
+    let has_folded_base64 = matches!(kind.as_str(), "DNSKEY" | "RRSIG");
+    if parts.len() < minimum_fields
+        || (parts.len() != minimum_fields && (!parenthesized || !has_folded_base64))
+    {
         return Err(RecordError(format!(
-            "{kind} record has an incorrect field count"
+            "{kind} record has an incorrect field count (expected at least {minimum_fields}, got {})",
+            parts.len()
         )));
     }
-    let normalized = std::iter::once(parts[0])
-        .chain(parts.iter().skip(record_type + 1).copied())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut normalized_parts = vec![parts[0].to_owned()];
+    if has_folded_base64 {
+        normalized_parts.extend(
+            parts[record_type + 1..record_type + payload_count]
+                .iter()
+                .map(|part| (*part).to_owned()),
+        );
+        normalized_parts.push(parts[record_type + payload_count..].concat());
+    } else {
+        normalized_parts.extend(
+            parts[record_type + 1..record_type + 1 + payload_count]
+                .iter()
+                .map(|part| (*part).to_owned()),
+        );
+    }
+    let normalized = normalized_parts.join(" ");
     match kind.as_str() {
         "DNSKEY" => DnsKey::parse(&normalized).map(Record::Dnskey),
         "DS" => Ds::parse(&normalized).map(Record::Ds),
@@ -253,5 +385,35 @@ mod tests {
         assert!(matches!(key, Record::Dnskey(_)));
         let ds = parse_record("example. IN DS 1234 15 2 0123456789abcdef").unwrap();
         assert!(matches!(ds, Record::Ds(_)));
+    }
+
+    #[test]
+    fn reassembles_parenthesized_base64_and_rejects_overlong_wire_names() {
+        let key = parse_record("example. DNSKEY 257 3 15 ( AQID BA== )").unwrap();
+        let Record::Dnskey(key) = key else {
+            panic!("expected DNSKEY");
+        };
+        assert_eq!(key.public_key, [1, 2, 3, 4]);
+
+        let too_long = vec!["a".repeat(63); 4].join(".");
+        let record = format!("{too_long} 257 3 15 AQID");
+        assert!(parse_dnskey(&record)
+            .unwrap_err()
+            .to_string()
+            .contains("wire bytes"));
+    }
+
+    #[test]
+    fn parses_standard_calendar_rrsig_times() {
+        let record = Rrsig::parse(
+            "example. DNSKEY 15 1 3600 20261203000000 20261202000000 12345 example. AQ==",
+        )
+        .unwrap();
+        assert_eq!(record.expiration, 1_796_256_000);
+        assert_eq!(record.inception, 1_796_169_600);
+        assert!(Rrsig::parse(
+            "example. DNSKEY 15 1 3600 20260230000000 20261202000000 12345 example. AQ=="
+        )
+        .is_err());
     }
 }
