@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streaming-lora-fusion"
+version = "0.1.0"
+description = "Memory-bounded offline LoRA fusion for named linear safetensors weights"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "safetensors==0.6.2",
+]
+
+[project.scripts]
+streaming-lora-fusion = "streaming_lora_fusion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
