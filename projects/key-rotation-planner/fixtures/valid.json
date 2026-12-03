@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "consumers": [{"id":"payments","propagation_ms":20,"overlap_budget":2}],
+  "keys": [
+    {"id":"key-a","valid_from_ms":0,"valid_until_ms":100,"consumers":["payments"]},
+    {"id":"key-b","valid_from_ms":0,"valid_until_ms":200,"consumers":["payments"]}
+  ],
+  "rotation":{"retiring_key":"key-a","replacement_key":"key-b","activate_not_before_ms":40,"activate_not_after_ms":60,"retire_not_before_ms":50,"retire_not_after_ms":90}
+}
