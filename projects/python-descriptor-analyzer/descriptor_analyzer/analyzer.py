@@ -35,6 +35,7 @@ class ClassInfo:
     symbols: dict[str, Symbol] = field(default_factory=dict)
     dynamic_getattribute: bool = False
     dynamic_getattr: bool = False
+    dynamic_mutation: bool = False
 
 
 def _location(node: ast.AST, filename: str) -> Location:
@@ -77,7 +78,8 @@ class Analyzer:
             "classes": [{"name": item.name, "location": asdict(item.location),
                          "bases": item.bases, "mro": self._mro(item.name),
                          "dynamic_getattribute": item.dynamic_getattribute,
-                         "dynamic_getattr": item.dynamic_getattr}
+                         "dynamic_getattr": item.dynamic_getattr,
+                         "dynamic_mutation": item.dynamic_mutation}
                         for item in sorted(self.classes.values(), key=lambda value: value.name)],
             "symbols": sorted(symbols, key=lambda item: (item["location"]["line"], item["name"])),
             "findings": sorted(self.findings, key=lambda item: (item["location"]["line"],
@@ -126,6 +128,13 @@ class Analyzer:
                             if isinstance(target, ast.Name):
                                 info.symbols[target.id] = Symbol(target.id, kind, _location(statement, self.filename))
             self.classes[node.name] = info
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _expr_name(node.func).rsplit(".", 1)[-1] in {"setattr", "delattr"}:
+                for info in self.classes.values():
+                    info.dynamic_mutation = True
+                self._finding(_location(node, self.filename), "unsupported_dynamic_mutation",
+                              "dynamic attribute mutation prevents a complete static lookup model",
+                              "low", [_location(node, self.filename)])
 
     def _resolve_bases(self) -> None:
         for info in self.classes.values():
@@ -158,15 +167,71 @@ class Analyzer:
 
     def _mro(self, name: str, seen: tuple[str, ...] = (), depth: int = 0) -> list[str]:
         if depth > self.max_depth or name in seen or name not in self.classes:
-            return []
-        info = self.classes[name]
-        result = [name]
-        for base in info.bases:
-            if base in self.classes:
-                for ancestor in self._mro(base, seen + (name,), depth + 1):
-                    if ancestor not in result:
-                        result.append(ancestor)
-        return result
+            return [name] if name in self.classes else []
+        bases = [base for base in self.classes[name].bases if base in self.classes]
+        sequences = [self._mro(base, seen + (name,), depth + 1) for base in bases]
+        sequences.append(list(bases))
+        merged: list[str] = []
+        while any(sequences):
+            sequences = [sequence for sequence in sequences if sequence]
+            candidate = next((seq[0] for seq in sequences
+                              if all(seq[0] not in other[1:] for other in sequences)), None)
+            if candidate is None:
+                self.diagnostics.append({"line": self.classes[name].location.line,
+                                         "message": f"inconsistent MRO for class {name!r}"})
+                return [name]
+            merged.append(candidate)
+            for sequence in sequences:
+                if sequence and sequence[0] == candidate:
+                    sequence.pop(0)
+        return [name, *merged]
+
+    def resolve(self, class_name: str, attribute: str, access: str = "instance") -> dict[str, Any]:
+        if access not in {"instance", "class"}:
+            raise ValueError("access must be 'instance' or 'class'")
+        if class_name not in self.classes:
+            return {"class": class_name, "attribute": attribute, "access": access,
+                    "resolved": False, "trace": [], "uncertain": True}
+        mro = self._mro(class_name)
+        trace = [{"class": owner, "present": attribute in self.classes[owner].symbols}
+                 for owner in mro]
+        owner = next((owner for owner in mro if attribute in self.classes[owner].symbols), None)
+        symbol = self.classes[owner].symbols[attribute] if owner else None
+        decision = "missing"
+        if symbol:
+            decision = "class_attribute"
+            if access == "instance":
+                decision = "data_descriptor" if symbol.data_descriptor else "class_attribute"
+        descriptor = self._descriptor_class(owner, symbol) if symbol and owner else (False, False)
+        if symbol and access == "instance" and descriptor[0]:
+            decision = "data_descriptor"
+        elif symbol and access == "instance" and descriptor[1]:
+            decision = "non_data_descriptor"
+        return {"class": class_name, "attribute": attribute, "access": access,
+                "resolved": symbol is not None, "owner": next((owner for owner in mro
+                    if attribute in self.classes[owner].symbols), None),
+                "kind": symbol.kind if symbol else None, "decision": decision,
+                "trace": trace, "uncertain": any(self.classes[item].dynamic_getattribute for item in mro)}
+
+    def _descriptor_class(self, owner: str, symbol: Symbol) -> tuple[bool, bool]:
+        """Return data/non-data status for an instance of a locally indexed class."""
+        if symbol.kind != "descriptor":
+            return symbol.data_descriptor, symbol.non_data_descriptor
+        # The stored declaration location lets us find its RHS and descriptor type.
+        for node in self._class_nodes:
+            if node.name != owner:
+                continue
+            for statement in node.body:
+                if getattr(statement, "lineno", -1) != symbol.location.line:
+                    continue
+                value = statement.value if isinstance(statement, ast.AnnAssign) else (
+                    statement.value if isinstance(statement, ast.Assign) else None)
+                if isinstance(value, ast.Call):
+                    descriptor = self.classes.get(_expr_name(value.func))
+                    if descriptor:
+                        data = "__set__" in descriptor.symbols or "__delete__" in descriptor.symbols
+                        return data, "__get__" in descriptor.symbols and not data
+        return symbol.data_descriptor, symbol.non_data_descriptor
 
     def _inspect_class(self, node: ast.ClassDef, info: ClassInfo) -> None:
         inherited: dict[str, list[Symbol]] = {}
@@ -248,6 +313,16 @@ def analyze_source(source: str, filename: str = "<string>", max_depth: int = 12)
                 "diagnostics": [{"line": exc.lineno or 1, "column": exc.offset or 0,
                                  "message": f"syntax error: {exc.msg}"}]}
     return Analyzer(source, filename, max(1, max_depth)).run(tree)
+
+
+def query_source(source: str, class_name: str, attribute: str, access: str = "instance",
+                 filename: str = "<string>", max_depth: int = 12) -> dict[str, Any]:
+    tree = ast.parse(source, filename=filename)
+    analyzer = Analyzer(source, filename, max(1, max_depth))
+    analyzer._index(tree)
+    analyzer._classify_descriptor_instances()
+    analyzer._resolve_bases()
+    return analyzer.resolve(class_name, attribute, access)
 
 
 def scan_paths(paths: list[str | Path], max_depth: int = 12, max_files: int = 1000) -> dict[str, Any]:

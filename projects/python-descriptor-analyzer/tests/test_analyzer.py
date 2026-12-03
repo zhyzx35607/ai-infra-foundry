@@ -1,13 +1,13 @@
 from pathlib import Path
 
-from descriptor_analyzer import analyze_source, scan_paths
+from descriptor_analyzer import analyze_source, query_source, scan_paths
 
 
 def test_models_descriptor_mro_slots_and_dynamic_lookup():
     fixture = Path(__file__).parent / "fixtures" / "resolution.py"
     result = analyze_source(fixture.read_text(), str(fixture))
     classes = {item["name"]: item for item in result["classes"]}
-    assert classes["Combined"]["mro"] == ["Combined", "Left", "Root", "Right"]
+    assert classes["Combined"]["mro"] == ["Combined", "Left", "Right", "Root"]
     symbols = {(item["class"], item["name"]): item for item in result["symbols"]}
     assert symbols[("Data", "item")]["data_descriptor"] is True
     assert symbols[("NonData", "__get__")]["non_data_descriptor"] is True
@@ -32,3 +32,42 @@ def test_instance_assignment_shadows_non_data_descriptor():
     finding = next(item for item in result["findings"] if item["kind"] == "descriptor_shadowing")
     assert finding["location"]["line"] == 6
     assert finding["confidence"] == "high"
+
+
+def test_query_models_data_descriptor_instance_shadow_and_c3_order():
+    source = """class Data:
+    def __get__(self, obj, owner): return 1
+    def __set__(self, obj, value): pass
+class Base:
+    value = Data()
+class Left(Base): pass
+class Right(Base):
+    value = 2
+class Child(Left, Right): pass
+"""
+    data = query_source(source, "Child", "value")
+    assert data["owner"] == "Right"
+    assert data["decision"] == "class_attribute"
+    assert [item["class"] for item in data["trace"]] == ["Child", "Left", "Right", "Base"]
+    class_access = query_source(source, "Child", "value", "class")
+    assert class_access["decision"] == "class_attribute"
+
+
+def test_queries_distinguish_data_descriptor_and_instance_dictionary_shadowing():
+    source = """class Data:
+    def __get__(self, obj, owner): return 1
+    def __set__(self, obj, value): pass
+class NonData:
+    def __get__(self, obj, owner): return 2
+class Example:
+    data = Data()
+    method = NonData()
+    def __init__(self):
+        self.data = 3
+        self.method = 4
+"""
+    data = query_source(source, "Example", "data")
+    method = query_source(source, "Example", "method")
+    assert data["decision"] == "data_descriptor"
+    assert method["decision"] == "non_data_descriptor"
+    assert method["owner"] == "Example"
