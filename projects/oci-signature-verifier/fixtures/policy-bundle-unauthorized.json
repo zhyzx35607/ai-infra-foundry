@@ -1,0 +1,31 @@
+{
+  "expires_at": 2082758400,
+  "repository": "registry.example/team/image",
+  "repository_scopes": [
+    "registry.example/team/*"
+  ],
+  "signatures": [
+    {
+      "identity": "spiffe://registry.example/ns/team/sa/release",
+      "key_id": "release-key-1",
+      "repository": "registry.example/team/image",
+      "signature": "ie92V2nXsTk2uS9NFRZoueIijQubIxmhR/cpKu8X8hGeKQKip6w0mFJ7dnHqz1Uiux87bY3pj0jz8DzUqqKeCw==",
+      "subject": "sha256:7e99c831cfd4c74895ad5125ec161c97314c97cf5736d775b2d41092344acdd4",
+      "version": 1
+    }
+  ],
+  "threshold": 2,
+  "trusted_keys": [
+    {
+      "identity": "spiffe://registry.example/ns/team/sa/release",
+      "key_id": "release-key-1",
+      "public_key": "Md6+VdN8cidosTcTHKpghwgLLgtguUvXhdFFdc+kmLw="
+    },
+    {
+      "identity": "spiffe://registry.example/ns/team/sa/security",
+      "key_id": "release-key-2",
+      "public_key": "6NpjpAymh8h8/OBcskp4bH51zEnHDbVXPwJvHGqGzqo="
+    }
+  ],
+  "version": 1
+}
