@@ -1,0 +1,17 @@
+[package]
+name = "merkle-radix-map"
+version = "0.1.0"
+edition = "2021"
+description = "Immutable content-addressed byte-key radix map with verifiable proofs"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
