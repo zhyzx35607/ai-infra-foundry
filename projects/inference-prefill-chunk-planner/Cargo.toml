@@ -1,0 +1,12 @@
+[package]
+name = "prefill-planner"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "prefill_planner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "prefill-planner"
+path = "src/main.rs"
