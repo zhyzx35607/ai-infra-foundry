@@ -39,6 +39,9 @@ fn hex(input: &str) -> Result<Vec<u8>, String> {
 }
 fn run() -> Result<(), i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "audit") {
+        return run_audit(&args);
+    }
     if args.first().is_some_and(|arg| arg == "compare") {
         return run_compare(&args);
     }
@@ -135,6 +138,54 @@ fn run() -> Result<(), i32> {
             Err(1)
         }
     }
+}
+fn run_audit(args: &[String]) -> Result<(), i32> {
+    if args.len() != 6 || args[2] != "--message" || args[4] != "--input" {
+        eprintln!(
+            "usage: protobuf-wire-auditor audit DESCRIPTOR --message FQ_MESSAGE --input WIRE_FILE"
+        );
+        return Err(2);
+    }
+    let descriptor_bytes = read_limited(&args[1], protobuf_wire_auditor::compat::MAX_INPUT_BYTES)?;
+    let descriptor =
+        protobuf_wire_auditor::compat::parse_descriptor(&descriptor_bytes).map_err(|e| {
+            eprintln!("descriptor: {e}");
+            2
+        })?;
+    let wire = read_limited(&args[5], Limits::default().max_bytes)?;
+    let inspected = inspect(&wire, Limits::default()).map_err(|e| {
+        print_error(e);
+        1
+    })?;
+    let report =
+        protobuf_wire_auditor::compat::audit_wire(&descriptor, &args[3], &inspected.fields)
+            .map_err(|e| {
+                eprintln!("audit: {e}");
+                2
+            })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("report serialization")
+    );
+    Ok(())
+}
+fn read_limited(path: &str, limit: usize) -> Result<Vec<u8>, i32> {
+    let file = File::open(path).map_err(|e| {
+        eprintln!("{path}: {e}");
+        2
+    })?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            eprintln!("{path}: {e}");
+            2
+        })?;
+    if bytes.len() > limit {
+        eprintln!("resource limit: {path} exceeds {limit} bytes");
+        return Err(2);
+    }
+    Ok(bytes)
 }
 fn run_compare(args: &[String]) -> Result<(), i32> {
     let mut baseline = None;

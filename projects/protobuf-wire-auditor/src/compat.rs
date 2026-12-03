@@ -18,9 +18,15 @@ pub struct Field {
     pub packed: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedRange {
+    pub start: i32,
+    pub end: i32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub name: String,
     pub fields: BTreeMap<i32, Field>,
+    pub reserved_ranges: Vec<ReservedRange>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enum {
@@ -81,6 +87,99 @@ pub fn report(old: &Descriptor, new: &Descriptor) -> CompatibilityReport {
         old_to_new: direction("old_to_new", analyze(old, new)),
         new_to_old: direction("new_to_old", analyze(new, old)),
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub number: i32,
+    pub name: String,
+    pub occurrences: usize,
+    pub observed_wire_types: Vec<u8>,
+}
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WireFinding {
+    pub code: String,
+    pub field_number: u32,
+    pub observed_wire_type: u8,
+    pub message: String,
+}
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WireAudit {
+    pub message: String,
+    pub fields: Vec<UsageSummary>,
+    pub unknown_field_occurrences: usize,
+    pub findings: Vec<WireFinding>,
+}
+
+/// Match a parsed wire stream against one descriptor message. Length-delimited payloads
+/// remain opaque unless schema information identifies a nested message, avoiding guesses.
+pub fn audit_wire(
+    descriptor: &Descriptor,
+    message: &str,
+    wire: &[crate::Field],
+) -> Result<WireAudit, AuditError> {
+    let schema = descriptor
+        .messages
+        .get(message)
+        .ok_or_else(|| err(format!("unknown message {message}")))?;
+    let mut counts: BTreeMap<i32, (usize, BTreeMap<u8, usize>)> = schema
+        .fields
+        .keys()
+        .map(|n| (*n, (0, BTreeMap::new())))
+        .collect();
+    let mut findings = Vec::new();
+    let mut unknown = 0;
+    for observed in wire {
+        let Some(declared) = schema.fields.get(&(observed.number as i32)) else {
+            unknown += 1;
+            findings.push(WireFinding {
+                code: "unknown_field".into(),
+                field_number: observed.number,
+                observed_wire_type: observed.wire_type,
+                message: "field number is not declared by this schema".into(),
+            });
+            continue;
+        };
+        let entry = counts
+            .get_mut(&declared.number)
+            .expect("schema field count initialized");
+        entry.0 += 1;
+        *entry.1.entry(observed.wire_type).or_default() += 1;
+        let expected = wire_family(&declared.kind);
+        let packed_ok =
+            declared.cardinality == "repeated" && expected == 0 && observed.wire_type == 2;
+        if observed.wire_type != expected && !packed_ok {
+            findings.push(WireFinding {
+                code: "wire_type_mismatch".into(),
+                field_number: observed.number,
+                observed_wire_type: observed.wire_type,
+                message: format!(
+                    "field '{}' expects wire type {expected}, observed {}",
+                    declared.name, observed.wire_type
+                ),
+            });
+        }
+    }
+    let fields = schema
+        .fields
+        .values()
+        .map(|f| {
+            let (occurrences, observed) = &counts[&f.number];
+            UsageSummary {
+                number: f.number,
+                name: f.name.clone(),
+                occurrences: *occurrences,
+                observed_wire_types: observed.keys().copied().collect(),
+            }
+        })
+        .collect();
+    findings.sort_by_key(|f| (f.field_number, f.code.clone(), f.observed_wire_type));
+    Ok(WireAudit {
+        message: message.into(),
+        fields,
+        unknown_field_occurrences: unknown,
+        findings,
+    })
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FieldContext {
@@ -169,6 +268,7 @@ fn binary_descriptor_json(set: prost_types::FileDescriptorSet) -> Value {
         serde_json::json!({
             "name": value.name.unwrap_or_default(),
             "field": value.field.into_iter().map(field_json).collect::<Vec<_>>(),
+            "reservedRange": value.reserved_range.into_iter().map(|range| serde_json::json!({"start": range.start.unwrap_or_default(), "end": range.end.unwrap_or_default()})).collect::<Vec<_>>(),
             "nestedType": value.nested_type.into_iter().map(message_json).collect::<Vec<_>>(),
             "enumType": value.enum_type.into_iter().map(enum_json).collect::<Vec<_>>()
         })
@@ -296,6 +396,27 @@ fn parse_declarations(
             }
             let name = qualify(prefix, raw_name);
             let mut fields = BTreeMap::new();
+            let mut reserved_ranges = Vec::new();
+            if let Some(ranges) = m
+                .get(if proto {
+                    "reservedRange"
+                } else {
+                    "reserved_ranges"
+                })
+                .and_then(Value::as_array)
+            {
+                for range in ranges {
+                    bump(count)?;
+                    let start = intv(range, "start")?;
+                    let end = intv(range, "end")?;
+                    if start < 1 || end <= start || end > 536_870_912 {
+                        return Err(err(format!(
+                            "parse error: invalid reserved range in {name}"
+                        )));
+                    }
+                    reserved_ranges.push(ReservedRange { start, end });
+                }
+            }
             if let Some(fs) = m
                 .get(if proto { "field" } else { "fields" })
                 .and_then(Value::as_array)
@@ -382,6 +503,14 @@ fn parse_declarations(
                         oneof,
                         packed,
                     };
+                    if reserved_ranges
+                        .iter()
+                        .any(|r| number >= r.start && number < r.end)
+                    {
+                        return Err(err(format!(
+                            "parse error: field {number} in {name} is also reserved"
+                        )));
+                    }
                     if fields.insert(number, fld).is_some() {
                         return Err(err(format!(
                             "parse error: duplicate field number {number} in {name}"
@@ -396,6 +525,7 @@ fn parse_declarations(
                     Message {
                         name: name.clone(),
                         fields,
+                        reserved_ranges,
                     },
                 )
                 .is_some()
@@ -670,15 +800,30 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
                         );
                     }
                 } else {
+                    let is_reserved = nm
+                        .reserved_ranges
+                        .iter()
+                        .any(|r| *num >= r.start && *num < r.end);
                     finding(
                         &mut out,
-                        "field_removed",
+                        if is_reserved {
+                            "field_removed_reserved"
+                        } else {
+                            "field_removed"
+                        },
                         "breaking",
                         format!("message.{mn}.field.{num}"),
-                        format!(
-                            "field '{}' was removed; reserve number {num} and its name",
-                            of.name
-                        ),
+                        if is_reserved {
+                            format!(
+                                "field '{}' was removed and its number is now reserved",
+                                of.name
+                            )
+                        } else {
+                            format!(
+                                "field '{}' was removed; reserve number {num} and its name",
+                                of.name
+                            )
+                        },
                         Some(of),
                         None,
                     );
@@ -801,7 +946,8 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
 fn wire_family(kind: &str) -> u8 {
     match kind {
         "double" | "fixed64" | "sfixed64" => 1,
-        "string" | "bytes" | "message" | "group" | "length_delimited" => 2,
+        "string" | "bytes" | "message" | "length_delimited" => 2,
+        "group" => 3,
         "float" | "fixed32" | "sfixed32" => 5,
         "varint" | "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64" | "bool"
         | "enum" => 0,
@@ -955,5 +1101,41 @@ mod tests {
         let parsed = parse_descriptor(&binary).unwrap();
         assert_eq!(parsed.messages["p.M"].fields[&1].kind, "int32");
         assert!(parse_descriptor(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn reserved_ranges_are_parsed_and_removed_fields_report_reservation() {
+        let old = parse(
+            r#"{"messages":[{"name":"M","fields":[{"name":"x","number":4,"wire_type":"varint","cardinality":"optional"}]}]}"#,
+        );
+        let new = parse(
+            r#"{"messages":[{"name":"M","fields":[],"reserved_ranges":[{"start":4,"end":5}]}]}"#,
+        );
+        let findings = analyze(&old, &new);
+        assert!(findings.iter().any(|f| f.code == "field_removed_reserved"));
+    }
+
+    #[test]
+    fn schema_wire_audit_counts_usage_and_reports_unknown_and_mismatch() {
+        let descriptor = parse(
+            r#"{"messages":[{"name":"M","fields":[{"name":"id","number":1,"wire_type":"varint","cardinality":"optional"},{"name":"label","number":2,"wire_type":"length_delimited","cardinality":"optional"}]}]}"#,
+        );
+        let wire = crate::inspect(
+            &[8, 1, 17, 1, 2, 3, 4, 5, 6, 7, 8, 24, 9],
+            crate::Limits::default(),
+        )
+        .unwrap();
+        let result = audit_wire(&descriptor, "M", &wire.fields).unwrap();
+        assert_eq!(result.fields[0].occurrences, 1);
+        assert_eq!(result.unknown_field_occurrences, 1);
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .filter(|f| f.code == "wire_type_mismatch")
+                .count(),
+            1
+        );
+        assert!(result.findings.iter().any(|f| f.code == "unknown_field"));
     }
 }

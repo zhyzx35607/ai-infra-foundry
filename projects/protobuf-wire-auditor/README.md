@@ -18,9 +18,12 @@ Compare old and new Protocol Buffers descriptor sets with a deterministic, path-
 cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare projects/protobuf-wire-auditor/fixtures/baseline.json --candidate projects/protobuf-wire-auditor/fixtures/breaking.json
 cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare baseline.pb --candidate candidate.pb
 cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- compare projects/protobuf-wire-auditor/fixtures/baseline.json --candidate projects/protobuf-wire-auditor/fixtures/compatible.json
+cargo run --manifest-path projects/protobuf-wire-auditor/Cargo.toml -- audit projects/protobuf-wire-auditor/fixtures/baseline.json --message example.v1.Record --input capture.bin
 bash projects/protobuf-wire-auditor/fixtures-check.sh
 cargo test --manifest-path projects/protobuf-wire-auditor/Cargo.toml
 cargo clippy --manifest-path projects/protobuf-wire-auditor/Cargo.toml --all-targets -- -D warnings
 ```
 
 The JSON report contains `old_to_new` and `new_to_old` results, each with a machine-readable `status`, a boolean `compatible`, and stable findings. Compare exits 1 when either direction has a breaking finding. Use `--allow-breaking` to emit the report with exit 0, or `--fail-on-breaking` to state the default explicitly. Each finding has a `code`, `severity`, fully qualified `path`, actionable message, and nullable `old`/`new` field contexts. The parser caps nesting at 128. Parse and resource-limit errors exit with status 2. Findings cover field-number reuse, removals, wire-family and cardinality changes, packed-option changes, oneof changes, required field additions, and enum number reuse/removal/renumbering. Packing changes are warnings because protobuf parsers accept packed and unpacked repeated primitive values.
+
+`audit DESCRIPTOR --message FQ_MESSAGE --input WIRE_FILE` scans a captured message against one descriptor message and emits occurrence counts and observed wire types for every declared field, plus per-occurrence `unknown_field` and `wire_type_mismatch` findings. Repeated packable scalar fields accept wire type 2 as packed values. Descriptor JSON parsing retains reserved number ranges and oneof membership; binary descriptor sets and protoc JSON are supported.
