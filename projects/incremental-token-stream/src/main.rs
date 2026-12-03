@@ -2,7 +2,7 @@ use incremental_token_stream::{BpeStream, ByteBpe, Tokenizer};
 use std::{
     env,
     fs::File,
-    io::{self, Read},
+    io::{self, BufWriter, Read, Write},
 };
 fn main() {
     if let Err(e) = run() {
@@ -15,12 +15,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut limit = 64 * 1024 * 1024u64;
     let mut path = None;
     let mut merges_path = None;
+    let mut validate_utf8 = false;
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--chunk-size" => chunk = args.next().ok_or("missing chunk size")?.parse()?,
             "--max-input" => limit = args.next().ok_or("missing input limit")?.parse()?,
             "--merges" => merges_path = Some(args.next().ok_or("missing merges file")?),
+            "--validate-utf8" => validate_utf8 = true,
             "-" => path = Some(a),
             _ if a.starts_with('-') => return Err(format!("unknown option {a}").into()),
             _ => path = Some(a),
@@ -33,7 +35,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(p)?;
         let mut merges = Vec::new();
         for (line_no, line) in text.lines().enumerate() {
-            if line.trim().is_empty() || line.starts_with('#') {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let cols: Vec<u32> = line
@@ -48,7 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             merges.push((cols[0], cols[1], cols[2], cols[3]));
         }
-        ByteBpe::new(&merges)
+        ByteBpe::try_new(&merges)?
     } else {
         ByteBpe::empty()
     };
@@ -57,6 +60,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => Box::new(io::stdin()),
     };
     let mut stream = BpeStream::new(bpe, limit);
+    if validate_utf8 {
+        stream = stream.with_utf8_validation()?;
+    }
+    let stdout = io::stdout();
+    let mut output = BufWriter::new(stdout.lock());
     let mut buf = vec![0; chunk];
     let mut count = 0u64;
     loop {
@@ -65,20 +73,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         for t in stream.feed(&buf[..n])? {
-            println!(
+            writeln!(
+                output,
                 "{{\"id\":{},\"start\":{},\"end\":{}}}",
                 t.id, t.start, t.end
-            );
+            )?;
             count += 1
         }
     }
     for t in stream.finalize()? {
-        println!(
+        writeln!(
+            output,
             "{{\"id\":{},\"start\":{},\"end\":{}}}",
             t.id, t.start, t.end
-        );
+        )?;
         count += 1
     }
+    output.flush()?;
     eprintln!(
         "{{\"tokens\":{count},\"input_bytes\":{},\"peak_buffered_bytes\":{}}}",
         stream.input_bytes(),
