@@ -17,3 +17,4 @@ packages = ["conversation_budget_planner"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
+pythonpath = ["."]

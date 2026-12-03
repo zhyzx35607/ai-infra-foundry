@@ -1,5 +1,6 @@
 {
   "context_tokens": 4,
+  "overflow": "retain_mandatory",
   "segments": [
     {"id": "system", "role": "system", "text": "rules", "tokens": 3},
     {"id": "developer", "role": "developer", "mandatory": true, "text": "guardrails", "tokens": 2}

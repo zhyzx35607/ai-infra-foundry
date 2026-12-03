@@ -29,7 +29,14 @@ def main() -> int:
         plan = plan_conversation(segments, policy, table)
         print(json.dumps(plan.to_dict(), sort_keys=True, separators=(",", ":")))
         return 0
-    except (OSError, json.JSONDecodeError, PlanningError, TypeError, AttributeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ) as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
 
