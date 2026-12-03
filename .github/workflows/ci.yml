@@ -63,3 +63,15 @@ jobs:
           workspaces: projects/riscv-trace-analyzer
       - run: cargo test --locked --manifest-path projects/riscv-trace-analyzer/Cargo.toml
       - run: cargo clippy --locked --manifest-path projects/riscv-trace-analyzer/Cargo.toml --all-targets -- -D warnings
+  resource-admission-controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/resource-admission-controller
+      - run: cargo test --locked --manifest-path projects/resource-admission-controller/Cargo.toml
+      - run: cargo clippy --locked --manifest-path projects/resource-admission-controller/Cargo.toml --all-targets -- -D warnings

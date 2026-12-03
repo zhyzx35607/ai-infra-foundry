@@ -4,7 +4,7 @@ This crate replays timestamped workload traces against a fixed resource capacity
 
 Scheduling decisions are deterministic. The queue orders higher priorities first, then earlier enqueue times, then trace order. The `queue` policy leaves running work in place. The `preempt` policy may displace active workloads with strictly lower priority; it chooses lower-priority victims first and records every displacement. If all eligible victims still cannot make the request fit, it leaves the active reservations unchanged and applies the configured wait policy. `max_wait_ms: 0` rejects a request that cannot start immediately; a positive value permits it to wait.
 
-Workload deadlines are absolute trace timestamps in milliseconds. A workload that arrives after its deadline is rejected, and queued work must start by its deadline. Durations and deadlines are checked as part of admission and trace replay. Resource requests above configured capacity, empty IDs or tenant names, zero durations, duplicate IDs, and backwards-moving trace timestamps are invalid input.
+Workload deadlines are absolute trace timestamps in milliseconds. A workload that arrives after its deadline is rejected, and queued work must start by its deadline. Durations and deadlines are checked as part of admission and trace replay. Resource requests above configured capacity, empty IDs or tenant names, zero durations, duplicate IDs, and backwards-moving trace timestamps are invalid input. IDs remain unique across the full replay, including after release, expiry, or rejection.
 
 ## Run
 
@@ -38,4 +38,4 @@ JSONL records use a tagged `op` field. Admission records contain a complete work
 {"op":"advance","at_ms":30000}
 ```
 
-The report preserves decisions in trace order, including queue, rejection, expiry, release, and preemption reasons. It also includes final utilization and per-tenant admitted/rejected counts and wait-time totals/means, plus the overall mean wait. These fields allow repeatable comparisons of tenant service and queueing across traces.
+The report preserves decisions in trace order. Duration expiry, queue-wait expiry, queued-deadline expiry, and explicit release have separate outcomes, as do queued, rejected, and preempted workloads. It also includes final utilization and per-tenant admitted/rejected counts and wait-time totals/means, plus the overall mean wait.

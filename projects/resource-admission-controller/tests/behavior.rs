@@ -1,5 +1,5 @@
 use resource_admission_controller::{
-    replay, Config, Decision, Policy, Record, ResourceVector, Workload,
+    replay, Config, Decision, Engine, Policy, Record, ResourceVector, Workload,
 };
 use std::collections::BTreeMap;
 
@@ -15,12 +15,7 @@ fn config(policy: Policy, accelerator_mb: u64, cpu_millis: u64, host_memory_mb: 
     }
 }
 
-fn workload(
-    id: &str,
-    tenant: &str,
-    resources: ResourceVector,
-    priority: i32,
-) -> Workload {
+fn workload(id: &str, tenant: &str, resources: ResourceVector, priority: i32) -> Workload {
     Workload {
         id: id.to_owned(),
         tenant: tenant.to_owned(),
@@ -84,7 +79,11 @@ fn multi_resource_reservation_is_atomic_and_release_drains_queue() {
     );
     assert_eq!(report.utilization, second_resources);
     assert!(report.events.iter().any(|event| {
-        event.at_ms == 5 && event.result == Decision::Admitted { id: "second".into() }
+        event.at_ms == 5
+            && event.result
+                == Decision::Admitted {
+                    id: "second".into(),
+                }
     }));
     assert_eq!(report.tenant_metrics["two"].wait_ms, 4);
 }
@@ -131,7 +130,7 @@ fn queued_work_is_priority_ordered_then_fifo() {
             },
             Record::Admit {
                 at_ms: 1,
-                workload: request("low", "low", 10, 1),
+                workload: request("low", "low", 30, 1),
             },
             Record::Admit {
                 at_ms: 2,
@@ -202,7 +201,7 @@ fn failed_preemption_rolls_back_every_victim_and_deadline_rejection_is_counted()
                         cpu_millis: 30,
                         host_memory_mb: 0,
                     },
-                    8,
+                    10,
                 ),
             },
             Record::Admit {
@@ -276,10 +275,142 @@ fn queued_request_expiry_records_rejection_without_changing_reservations() {
     )
     .expect("trace is valid");
 
-    assert!(report
-        .events
-        .iter()
-        .any(|event| event.result == Decision::Expired { id: "waiting".into() }));
+    assert!(report.events.iter().any(|event| event.result
+        == Decision::Expired {
+            id: "waiting".into()
+        }));
     assert_eq!(report.tenant_metrics["waiting"].rejected, 1);
     assert_eq!(report.utilization.accelerator_mb, 10);
+}
+
+#[test]
+fn invalid_admission_does_not_advance_time_or_expire_reservations() {
+    let mut engine = Engine::new(config(Policy::Queue { max_wait_ms: 10 }, 10, 10, 10))
+        .expect("config is valid");
+    engine
+        .apply(Record::Admit {
+            at_ms: 0,
+            workload: request("holder", "holder", 10, 1),
+        })
+        .expect("holder is admitted");
+
+    let invalid = engine.apply(Record::Admit {
+        at_ms: 20,
+        workload: request("oversized", "tenant", 11, 1),
+    });
+    assert!(invalid.is_err());
+    engine
+        .apply(Record::Release {
+            at_ms: 5,
+            id: "holder".into(),
+        })
+        .expect("failed input did not advance simulated time");
+
+    let report = engine.report();
+    assert_eq!(report.utilization, ResourceVector::default());
+    assert!(report.events.iter().any(|event| {
+        event.at_ms == 5
+            && event.result
+                == Decision::Released {
+                    id: "holder".into(),
+                }
+    }));
+    assert!(!report.events.iter().any(|event| {
+        event.result
+            == Decision::DurationExpired {
+                id: "holder".into(),
+            }
+    }));
+}
+
+#[test]
+fn workload_ids_remain_unique_after_reservations_end() {
+    let mut engine = Engine::new(config(Policy::Queue { max_wait_ms: 10 }, 10, 10, 10))
+        .expect("config is valid");
+    engine
+        .apply(Record::Admit {
+            at_ms: 0,
+            workload: request("reused", "tenant", 1, 1),
+        })
+        .expect("first admission is valid");
+    engine
+        .apply(Record::Advance { at_ms: 100 })
+        .expect("reservation expires");
+
+    let duplicate = engine.apply(Record::Admit {
+        at_ms: 101,
+        workload: request("reused", "tenant", 1, 1),
+    });
+    assert!(duplicate.is_err());
+    engine
+        .apply(Record::Admit {
+            at_ms: 100,
+            workload: request("new-id", "tenant", 1, 1),
+        })
+        .expect("duplicate input did not advance simulated time");
+}
+
+#[test]
+fn pending_work_expires_at_its_deadline() {
+    let report = replay(
+        config(Policy::Queue { max_wait_ms: 100 }, 10, 10, 10),
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: request("holder", "holder", 10, 0),
+            },
+            Record::Admit {
+                at_ms: 1,
+                workload: Workload {
+                    deadline_ms: Some(2),
+                    ..request("waiting", "waiting", 1, 1)
+                },
+            },
+            Record::Advance { at_ms: 3 },
+        ],
+    )
+    .expect("trace is valid");
+
+    assert!(report.events.iter().any(|event| {
+        event.at_ms == 3
+            && event.result
+                == Decision::DeadlineExpired {
+                    id: "waiting".into(),
+                }
+    }));
+    assert!(!report.events.iter().any(|event| {
+        event.result
+            == Decision::Admitted {
+                id: "waiting".into(),
+            }
+    }));
+    assert_eq!(report.tenant_metrics["waiting"].rejected, 1);
+}
+
+#[test]
+fn same_time_reservation_expiry_events_are_deterministic() {
+    let report = replay(
+        config(Policy::Queue { max_wait_ms: 10 }, 10, 10, 10),
+        [
+            Record::Admit {
+                at_ms: 0,
+                workload: request("zeta", "z", 1, 1),
+            },
+            Record::Admit {
+                at_ms: 0,
+                workload: request("alpha", "a", 1, 1),
+            },
+            Record::Advance { at_ms: 100 },
+        ],
+    )
+    .expect("trace is valid");
+
+    let expired: Vec<&str> = report.events[2..]
+        .iter()
+        .filter_map(|event| match &event.result {
+            Decision::DurationExpired { id } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expired, ["alpha", "zeta"]);
 }
