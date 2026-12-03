@@ -1,0 +1,6 @@
+{"trace_id":"slow-out-of-order","tenant_id":"team-a","span_id":"child","parent_span_id":"root","timestamp_ms":1200,"observed_at_ms":1000,"duration_ms":5}
+{"trace_id":"slow-out-of-order","tenant_id":"team-a","span_id":"root","timestamp_ms":1000,"observed_at_ms":1001,"duration_ms":10,"sampled_end":true}
+{"trace_id":"missing-root","tenant_id":"team-a","span_id":"orphan","parent_span_id":"absent-root","timestamp_ms":2000,"observed_at_ms":2000,"duration_ms":2}
+{"trace_id":"clock-advance","tenant_id":"team-a","span_id":"tick","timestamp_ms":2011,"observed_at_ms":2011,"duration_ms":1,"sampled_end":true}
+{"trace_id":"missing-root","tenant_id":"team-a","span_id":"late","parent_span_id":"absent-root","timestamp_ms":1990,"observed_at_ms":2012,"duration_ms":1,"sampled_end":true}
+{"trace_id":"error","tenant_id":"team-a","span_id":"root-error","timestamp_ms":3000,"observed_at_ms":3000,"duration_ms":2,"status":"error","attributes":{"operation":"checkout"},"sampled_end":true}

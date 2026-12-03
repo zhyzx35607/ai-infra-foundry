@@ -1,0 +1,16 @@
+{
+  "policies": [
+    {"name": "errors", "policy": {"kind": "error"}},
+    {"name": "slow", "policy": {"kind": "latency", "min_ms": 100}},
+    {"name": "checkout", "policy": {"kind": "attribute", "key": "operation", "equals": "checkout"}},
+    {"name": "baseline", "policy": {"kind": "probability", "rate": 0.05, "seed": 42}}
+  ],
+  "max_traces": 32,
+  "max_buffer_bytes": 1048576,
+  "trace_timeout_ms": 10,
+  "late_span_policy": "drop",
+  "max_closed_traces": 32,
+  "tenant_budgets": {
+    "team-a": {"limit": 100, "window_ms": 60000}
+  }
+}
