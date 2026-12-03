@@ -1,0 +1,13 @@
+[package]
+name = "prefix-cache-isolation-auditor"
+version = "0.1.0"
+edition = "2021"
+description = "Static auditor for tenant isolation in shared LLM prefix caches"
+
+[lib]
+name = "prefix_cache_isolation_auditor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "prefix-cache-auditor"
+path = "src/main.rs"

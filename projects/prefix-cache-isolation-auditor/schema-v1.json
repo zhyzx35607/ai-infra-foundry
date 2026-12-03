@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:prefix-cache-isolation-auditor:schema:v1",
+  "title": "LLM Prefix Cache Isolation Audit Input",
+  "description": "Version 1 input for finite cross-boundary cache identity analysis.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "dimensions", "boundaries", "namespaces", "requests"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "dimensions": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/dimension"},
+      "minItems": 1,
+      "maxItems": 128
+    },
+    "boundaries": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/boundary"},
+      "minItems": 1,
+      "maxItems": 128
+    },
+    "namespaces": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/namespace"},
+      "minItems": 1,
+      "maxItems": 128
+    },
+    "requests": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/request"},
+      "minItems": 1,
+      "maxItems": 2000
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"
+    },
+    "scalar": {
+      "type": ["string", "number", "boolean"],
+      "description": "Numbers compare by exact decimal value; exponent magnitude is limited to 1,000,000,000."
+    },
+    "requestValue": {
+      "type": ["string", "number", "boolean", "null"],
+      "description": "Numbers compare by exact decimal value; exponent magnitude is limited to 1,000,000,000."
+    },
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {"id": {"$ref": "#/$defs/identifier"}}
+    },
+    "boundary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "dimension", "severity", "values"],
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "dimension": {"$ref": "#/$defs/identifier"},
+        "severity": {"enum": ["info", "low", "medium", "high", "critical"]},
+        "values": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/scalar"},
+          "minItems": 2,
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      }
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimension", "equals"],
+      "properties": {
+        "dimension": {"$ref": "#/$defs/identifier"},
+        "equals": {"$ref": "#/$defs/scalar"}
+      }
+    },
+    "normalization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trim": {"type": "boolean", "default": false},
+        "lowercase": {"type": "boolean", "default": false}
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimension"],
+      "properties": {
+        "dimension": {"$ref": "#/$defs/identifier"},
+        "normalization": {"$ref": "#/$defs/normalization"},
+        "when": {"$ref": "#/$defs/condition"}
+      }
+    },
+    "namespace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "identity"],
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "identity": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/identity"}
+        }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "values"],
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "values": {
+          "type": "object",
+          "maxProperties": 128,
+          "additionalProperties": {"$ref": "#/$defs/requestValue"}
+        }
+      }
+    }
+  }
+}

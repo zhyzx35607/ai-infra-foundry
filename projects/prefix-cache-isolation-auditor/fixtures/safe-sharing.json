@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "dimensions": [
+    {"id": "tenant"},
+    {"id": "authorization_scope"},
+    {"id": "model"},
+    {"id": "adapter"}
+  ],
+  "boundaries": [
+    {
+      "id": "tenant-isolation",
+      "dimension": "tenant",
+      "severity": "critical",
+      "values": ["tenant-a", "tenant-b"]
+    }
+  ],
+  "namespaces": [
+    {
+      "id": "shared-prefix-cache",
+      "identity": [
+        {"dimension": "tenant"},
+        {"dimension": "authorization_scope"},
+        {"dimension": "model"},
+        {"dimension": "adapter"}
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "id": "tenant-a-request",
+      "values": {
+        "tenant": "tenant-a",
+        "authorization_scope": "workspace-a",
+        "model": "model-x",
+        "adapter": "adapter-v1"
+      }
+    },
+    {
+      "id": "tenant-b-request",
+      "values": {
+        "tenant": "tenant-b",
+        "authorization_scope": "workspace-b",
+        "model": "model-x",
+        "adapter": "adapter-v1"
+      }
+    }
+  ]
+}

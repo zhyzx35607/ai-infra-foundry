@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "dimensions": [
+    {"id": "tenant"},
+    {"id": "model"}
+  ],
+  "boundaries": [
+    {
+      "id": "tenant-isolation",
+      "dimension": "tenant",
+      "severity": "critical",
+      "values": ["Tenant-A", " tenant-a "]
+    }
+  ],
+  "namespaces": [
+    {
+      "id": "shared-prefix-cache",
+      "identity": [
+        {
+          "dimension": "tenant",
+          "normalization": {"trim": true, "lowercase": true}
+        },
+        {"dimension": "model"}
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "id": "tenant-uppercase",
+      "values": {"tenant": "Tenant-A", "model": "model-x"}
+    },
+    {
+      "id": "tenant-padded-lowercase",
+      "values": {"tenant": " tenant-a ", "model": "model-x"}
+    }
+  ]
+}
