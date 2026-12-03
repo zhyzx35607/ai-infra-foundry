@@ -18,6 +18,12 @@ Adapter tensor names use the PEFT-style suffixes
 match a base tensor name. Only ordinary additive LoRA is supported;
 embedding adapters, DoRA, fan-in/fan-out layouts, biases, modules-to-save,
 and other adapter variants are rejected.
+When a PEFT `adapter_config.json` is present beside an adapter file or in its
+directory, the merger checks variant flags as well as tensor names. DoRA,
+rank-stabilized LoRA, fan-in/fan-out, bias updates, per-target rank/alpha
+patterns, and other unsupported config options are rejected. The manifest
+remains the source of `weight` and `alpha`; a present config is validated and
+its SHA256 is recorded in provenance.
 
 An adapter manifest is JSON with this shape:
 

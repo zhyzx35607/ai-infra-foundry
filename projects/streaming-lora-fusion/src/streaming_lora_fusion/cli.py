@@ -132,6 +132,53 @@ def _adapter_tensor_names(source: TensorSource, adapter_name: str) -> dict[str, 
     return pairs
 
 
+def _validate_adapter_config(path: Path, adapter_name: str) -> Path | None:
+    """Reject PEFT config options whose semantics are outside this merger.
+
+    The manifest supplies the scaling values. A colocated PEFT config is
+    consulted only to prevent config-only variants from being mistaken for
+    ordinary LoRA when they happen to use the same factor tensor names.
+    """
+    config_path = (path if path.is_dir() else path.parent) / "adapter_config.json"
+    if not config_path.exists():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read adapter config for {adapter_name!r}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"adapter config for {adapter_name!r} must be a JSON object")
+
+    peft_type = config.get("peft_type")
+    if peft_type is not None and str(peft_type).upper() != "LORA":
+        raise ValueError(
+            f"adapter {adapter_name!r} has unsupported PEFT type {peft_type!r}; only LORA is supported"
+        )
+    for option in ("use_dora", "use_rslora", "fan_in_fan_out", "use_qalora", "lora_bias"):
+        value = config.get(option, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"adapter {adapter_name!r} config option {option!r} must be boolean")
+        if value:
+            raise ValueError(f"adapter {adapter_name!r} uses unsupported config option {option!r}")
+
+    bias = config.get("bias", "none")
+    if bias is not None and (not isinstance(bias, str) or bias.lower() != "none"):
+        raise ValueError(f"adapter {adapter_name!r} uses unsupported bias option {bias!r}")
+    for option in (
+        "modules_to_save",
+        "rank_pattern",
+        "alpha_pattern",
+        "layer_replication",
+        "target_parameters",
+        "loftq_config",
+        "megatron_config",
+    ):
+        value = config.get(option)
+        if value not in (None, {}, []):
+            raise ValueError(f"adapter {adapter_name!r} uses unsupported config option {option!r}")
+    return config_path
+
+
 def _load_adapters(
     manifest_path: Path,
     base_shapes: dict[str, tuple[int, int]],
@@ -144,6 +191,7 @@ def _load_adapters(
     for entry in entries:
         name = entry["name"]
         path = entry["path"]
+        config_path = _validate_adapter_config(path, name)
         with TensorSource(path) as source:
             pairs = _adapter_tensor_names(source, name)
             target_scales: dict[str, dict[str, object]] = {}
@@ -181,6 +229,7 @@ def _load_adapters(
             input_sources.append({
                 "adapter": name,
                 "sha256": source.source_digests(),
+                **({"config_sha256": sha256_file(config_path)} if config_path else {}),
             })
     return by_target, provenance, input_sources
 
