@@ -1,4 +1,3 @@
-use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +81,11 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     {
         validate_manifest_path(p)?;
     }
+    if let Some(bs) = &m.build_system {
+        if bs.backend.trim().is_empty() {
+            return Err("build-system backend must be nonempty".into());
+        }
+    }
     Ok(m)
 }
 
@@ -132,7 +136,9 @@ pub fn audit(archive_bytes: &[u8], archive_label: &str, manifest: &Manifest) -> 
         return report;
     }
     let decoded = if archive_label.ends_with(".gz") || archive_label.ends_with(".tgz") {
-        let decoder = GzDecoder::new(archive_bytes);
+        // MultiGzDecoder consumes concatenated gzip members; the byte cap applies
+        // across all members rather than permitting a second oversized stream.
+        let decoder = flate2::read::MultiGzDecoder::new(archive_bytes);
         let mut out = Vec::new();
         if let Err(e) = decoder
             .take(MAX_UNCOMPRESSED_BYTES + 1)
@@ -283,8 +289,9 @@ pub fn audit(archive_bytes: &[u8], archive_label: &str, manifest: &Manifest) -> 
         .iter()
         .find(|(p, _)| p.ends_with("/PKG-INFO") || *p == "PKG-INFO")
     {
-        let name = pkg_info.lines().find_map(|l| l.strip_prefix("Name: "));
-        let version = pkg_info.lines().find_map(|l| l.strip_prefix("Version: "));
+        let fields = parse_header_fields(pkg_info);
+        let name = fields.get("name").map(String::as_str);
+        let version = fields.get("version").map(String::as_str);
         if name.is_none_or(|v| !v.eq_ignore_ascii_case(&manifest.name)) {
             report
                 .metadata_mismatches
@@ -301,35 +308,96 @@ pub fn audit(archive_bytes: &[u8], archive_label: &str, manifest: &Manifest) -> 
             .iter()
             .find(|(p, _)| p.ends_with("/pyproject.toml") || *p == "pyproject.toml")
         {
-            if !pyproject.contains("[build-system]") || !pyproject.contains(&bs.backend) {
+            let declarations = parse_build_system(pyproject);
+            if declarations.as_ref().and_then(|d| d.get("build-backend")) != Some(&bs.backend) {
                 report
                     .metadata_mismatches
                     .push("pyproject.toml build backend does not match manifest".into());
             }
             for req in &bs.requires {
-                if !pyproject.contains(req) {
+                if !declarations
+                    .as_ref()
+                    .is_some_and(|d| list_contains(d.get("requires"), req))
+                {
                     report
                         .metadata_mismatches
                         .push(format!("pyproject.toml omits build requirement {req}"));
                 }
             }
             for path in &bs.backend_path {
-                if !pyproject.contains(path) {
+                if !declarations
+                    .as_ref()
+                    .is_some_and(|d| list_contains(d.get("backend-path"), path))
+                {
                     report
                         .metadata_mismatches
                         .push(format!("pyproject.toml omits backend-path entry {path}"));
                 }
             }
         }
-        if bs.backend.trim().is_empty() {
-            report
-                .metadata_mismatches
-                .push("build-system backend is empty".into());
-        }
     }
     report.metadata_mismatches.sort();
     report.metadata_mismatches.dedup();
     report
+}
+
+fn parse_header_fields(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            Some((key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+// Deliberately parse only PEP 518's simple build-system table and string arrays.
+// Unsupported TOML syntax is treated as absent declarations, which is safe for
+// an auditor because it produces a mismatch rather than silently accepting it.
+fn parse_build_system(text: &str) -> Option<BTreeMap<String, String>> {
+    let mut in_section = false;
+    let mut result = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next()?.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[build-system]";
+            continue;
+        }
+        if !in_section || line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim().to_owned();
+        let value = value.trim();
+        if key == "build-backend" {
+            result.insert(key, unquote(value)?);
+        } else if key == "requires" || key == "backend-path" {
+            let contents = value.strip_prefix('[')?.strip_suffix(']')?;
+            let values = contents
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(unquote)
+                .collect::<Option<Vec<_>>>()?;
+            result.insert(key, values.join("\n"));
+        }
+    }
+    Some(result)
+}
+
+fn unquote(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        Some(value[1..value.len() - 1].to_owned())
+    } else {
+        None
+    }
+}
+
+fn list_contains(value: Option<&String>, needle: &str) -> bool {
+    value.is_some_and(|v| v.split('\n').any(|item| item == needle))
 }
 
 #[cfg(test)]
@@ -340,6 +408,29 @@ mod tests {
     #[test]
     fn rejects_unsafe_manifest_paths() {
         assert!(parse_manifest(br#"{"name":"x","version":"1","expected":["../secret"]}"#).is_err());
+    }
+
+    #[test]
+    fn build_declarations_are_parsed_as_values_not_substrings() {
+        let manifest = parse_manifest(br#"{"name":"sample","version":"1","build_system":{"backend":"good.backend","requires":["good>=1"]}}"#).unwrap();
+        let mut tar = Builder::new(Vec::new());
+        for (name, content) in [
+            ("PKG-INFO", b"Name: sample\nVersion: 1\n".as_slice()),
+            ("pyproject.toml", b"[build-system]\nrequires = [\"bad-good>=1\"]\nbuild-backend = \"bad.good.backend\"\n".as_slice()),
+        ] {
+            let mut h = Header::new_gnu(); h.set_size(content.len() as u64); h.set_mode(0o644); h.set_cksum();
+            tar.append_data(&mut h, format!("sample-1/{name}"), content).unwrap();
+        }
+        tar.finish().unwrap();
+        let report = audit(&tar.into_inner().unwrap(), "sample.tar", &manifest);
+        assert!(report
+            .metadata_mismatches
+            .iter()
+            .any(|m| m.contains("backend")));
+        assert!(report
+            .metadata_mismatches
+            .iter()
+            .any(|m| m.contains("requirement")));
     }
 
     #[test]
