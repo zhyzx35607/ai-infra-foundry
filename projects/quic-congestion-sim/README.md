@@ -1,6 +1,6 @@
 # QUIC congestion-control simulator
 
-This self-contained Rust crate runs deterministic packet-level experiments over a shared bottleneck. It models paced Reno and CUBIC-style flows, packet serialization, propagation delay, seeded RTT jitter and loss, delayed acknowledgments, queue drops, and timeout-based retransmission. The event queue is bounded at two million events. A workload seed controls the simulator's deterministic pseudo-random loss and jitter sequence.
+This self-contained Rust crate runs deterministic packet-level experiments over a shared bottleneck. It models paced Reno and CUBIC-style flows, packet serialization, propagation delay, seeded RTT jitter and loss, delayed acknowledgments, queue drops, packet-threshold loss detection, and exponentially backed-off timeout recovery. Event, work, flow, and packet-state limits bound resource use. A workload seed controls the simulator's deterministic pseudo-random loss and jitter sequence.
 
 ## Commands
 
@@ -30,4 +30,4 @@ The first non-empty JSON object is the scenario header. Each subsequent object d
 {"id":2,"policy":"cubic","start_ms":100}
 ```
 
-Loss and queue limits are deterministic for a given seed and event ordering. Throughput counts transmitted packet bytes, including retransmissions. Goodput counts bytes acknowledged by the receiver. Jain's fairness index is calculated from per-flow goodput rates.
+Loss and queue limits are deterministic for a given seed and event ordering. Throughput counts transmitted packet bytes, including retransmissions. Goodput counts unique bytes acknowledged by the receiver. Loss metrics count packets declared lost by packet-threshold detection or timeout. Jain's fairness index is calculated from per-flow goodput rates. ACKs share the configured propagation and jitter model, while serialization and queueing apply to data packets at the bottleneck.

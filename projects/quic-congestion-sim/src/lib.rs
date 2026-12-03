@@ -13,6 +13,7 @@ const MAX_QUEUE_PACKETS: u32 = 1_000_000;
 const MAX_EVENTS: usize = 2_000_000;
 const MAX_PROCESSED_EVENTS: u64 = 20_000_000;
 const MAX_PACKET_STATES: usize = 2_000_000;
+const PACKET_THRESHOLD: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +131,7 @@ struct Flow {
     rtt_sum_us: u64,
     rtt_samples: u64,
     next_data_id: u64,
+    next_packet_number: u64,
     delivered_data: HashSet<u64>,
     retry_queue: VecDeque<RetryPacket>,
     pending_acks: Vec<u64>,
@@ -151,6 +153,7 @@ struct RetryPacket {
 struct Packet {
     flow_id: u32,
     data_id: u64,
+    packet_number: u64,
     bytes: u64,
     sent_at_us: u64,
     attempt: u8,
@@ -272,6 +275,7 @@ impl Scenario {
                         rtt_sum_us: 0,
                         rtt_samples: 0,
                         next_data_id: 1,
+                        next_packet_number: 1,
                         delivered_data: HashSet::new(),
                         retry_queue: VecDeque::new(),
                         pending_acks: Vec::new(),
@@ -362,6 +366,8 @@ impl Scenario {
                     }
                     flow.bytes_sent = flow.bytes_sent.saturating_add(bytes);
                     flow.inflight = flow.inflight.saturating_add(bytes);
+                    let packet_number = flow.next_packet_number;
+                    flow.next_packet_number = flow.next_packet_number.saturating_add(1);
                     let cwnd = flow.cwnd;
                     let retry_pending = !flow.retry_queue.is_empty();
                     let more_data = flow
@@ -382,6 +388,7 @@ impl Scenario {
                         Packet {
                             flow_id,
                             data_id,
+                            packet_number,
                             bytes,
                             sent_at_us: at_us,
                             attempt,
@@ -403,9 +410,7 @@ impl Scenario {
                     let start_us = at_us.max(link_free_us);
                     let waiting = start_us > at_us;
                     let queue_dropped = waiting && queue_depth >= self.queue_packets;
-                    if queue_dropped {
-                        flow.loss_packets = flow.loss_packets.saturating_add(1);
-                    } else {
+                    if !queue_dropped {
                         if waiting {
                             queue_depth = queue_depth.saturating_add(1);
                             queue_departures.push(Reverse(start_us));
@@ -414,9 +419,7 @@ impl Scenario {
                             (bytes as f64 * 8.0 / self.bandwidth_mbps).ceil() as u64;
                         let finish_us = start_us.saturating_add(packet_serialization_us.max(1));
                         link_free_us = finish_us;
-                        if next_random(&mut rng) % 1_000_000 < u64::from(self.loss_ppm) {
-                            flow.loss_packets = flow.loss_packets.saturating_add(1);
-                        } else {
+                        if next_random(&mut rng) % 1_000_000 >= u64::from(self.loss_ppm) {
                             let outbound_jitter = random_delay(&mut rng, jitter_us);
                             schedule(
                                 &mut queue,
@@ -505,6 +508,25 @@ impl Scenario {
                     } else {
                         tracked_packet_states = tracked_packet_states.saturating_sub(1);
                     }
+                    let lost_packet_ids =
+                        packet_threshold_losses(&packets, packet.flow_id, packet.packet_number);
+                    for lost_packet_id in lost_packet_ids {
+                        let Some(lost_packet) = packets.remove(&lost_packet_id) else {
+                            continue;
+                        };
+                        flow.inflight = flow.inflight.saturating_sub(lost_packet.bytes);
+                        if flow.delivered_data.contains(&lost_packet.data_id) {
+                            tracked_packet_states = tracked_packet_states.saturating_sub(1);
+                        } else {
+                            flow.loss_packets = flow.loss_packets.saturating_add(1);
+                            apply_congestion_loss(flow, at_us, base_rtt_us);
+                            flow.retry_queue.push_back(RetryPacket {
+                                data_id: lost_packet.data_id,
+                                bytes: lost_packet.bytes,
+                                attempt: lost_packet.attempt.saturating_add(1),
+                            });
+                        }
+                    }
                     schedule_send(&mut flows, &mut queue, at_us, &mut sequence, packet.flow_id)?;
                 }
                 EventKind::Timeout(timed_out_packet_id) => {
@@ -514,7 +536,8 @@ impl Scenario {
                     let flow = flows.get_mut(&packet.flow_id).expect("known packet flow");
                     flow.inflight = flow.inflight.saturating_sub(packet.bytes);
                     if !flow.delivered_data.contains(&packet.data_id) {
-                        apply_timeout_loss(flow, at_us, base_rtt_us);
+                        flow.loss_packets = flow.loss_packets.saturating_add(1);
+                        apply_congestion_loss(flow, at_us, base_rtt_us);
                         flow.retry_queue.push_back(RetryPacket {
                             data_id: packet.data_id,
                             bytes: packet.bytes,
@@ -572,6 +595,26 @@ fn packet_timeout_us(base_rtt_us: u64, jitter_us: u64, ack_delay_us: u64, attemp
     initial.saturating_mul(1u64 << attempt.min(20))
 }
 
+fn packet_threshold_losses(
+    packets: &HashMap<u64, Packet>,
+    flow_id: u32,
+    largest_acked: u64,
+) -> Vec<u64> {
+    let Some(lost_through) = largest_acked.checked_sub(PACKET_THRESHOLD) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u64, u64)> = packets
+        .iter()
+        .filter(|(_, packet)| packet.flow_id == flow_id && packet.packet_number <= lost_through)
+        .map(|(packet_id, packet)| (packet.packet_number, *packet_id))
+        .collect();
+    candidates.sort_unstable();
+    candidates
+        .into_iter()
+        .map(|(_, packet_id)| packet_id)
+        .collect()
+}
+
 fn pacing_interval_us(base_rtt_us: u64, serialization_us: u64, cwnd: f64, bytes: u64) -> u64 {
     let interval = (base_rtt_us as f64 * bytes as f64 / cwnd).ceil() as u64;
     interval.max(serialization_us).max(1)
@@ -604,7 +647,7 @@ fn grow_window(flow: &mut Flow, now_us: u64, acknowledged_bytes: u64) {
     }
 }
 
-fn apply_timeout_loss(flow: &mut Flow, now_us: u64, base_rtt_us: u64) {
+fn apply_congestion_loss(flow: &mut Flow, now_us: u64, base_rtt_us: u64) {
     if now_us < flow.recovery_until_us {
         return;
     }
@@ -777,5 +820,46 @@ mod tests {
         let report = finite.simulate().unwrap();
         assert_eq!(report.flows[&1].goodput_bytes, 2_501);
         assert_eq!(report.flows[&1].bytes_sent, 2_501);
+    }
+
+    #[test]
+    fn packet_threshold_loss_detection_is_per_flow_and_ordered() {
+        let packets = HashMap::from([
+            (
+                10,
+                Packet {
+                    flow_id: 1,
+                    data_id: 1,
+                    packet_number: 1,
+                    bytes: MSS,
+                    sent_at_us: 0,
+                    attempt: 0,
+                },
+            ),
+            (
+                11,
+                Packet {
+                    flow_id: 1,
+                    data_id: 2,
+                    packet_number: 2,
+                    bytes: MSS,
+                    sent_at_us: 0,
+                    attempt: 0,
+                },
+            ),
+            (
+                12,
+                Packet {
+                    flow_id: 2,
+                    data_id: 1,
+                    packet_number: 1,
+                    bytes: MSS,
+                    sent_at_us: 0,
+                    attempt: 0,
+                },
+            ),
+        ]);
+        assert_eq!(packet_threshold_losses(&packets, 1, 4), vec![10]);
+        assert!(packet_threshold_losses(&packets, 1, 3).is_empty());
     }
 }
