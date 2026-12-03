@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foundry:model-adapter-compat-auditor:manifest:1",
+  "title": "Model Adapter Compatibility Manifest v1",
+  "description": "Metadata-only description of a base model and an adapter. Tensor weights are never included.",
+  "type": "object",
+  "required": ["schema_version", "base_model", "adapter"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Manifest schema version supported by this auditor."
+    },
+    "base_model": { "$ref": "#/$defs/modelIdentity" },
+    "adapter": { "$ref": "#/$defs/adapter" },
+    "supported_quantization": {
+      "type": "array",
+      "description": "Quantization configurations accepted by the deployment runtime. A configuration is supported only when all fields match. If this field is absent, format support is unknown.",
+      "items": { "$ref": "#/$defs/quantization" }
+    },
+    "supported_quantization_combinations": {
+      "type": "array",
+      "description": "Exact base-model and adapter quantization pairs accepted by the deployment runtime. If this field is absent, pair support is unknown.",
+      "items": { "$ref": "#/$defs/quantizationCombination" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "modelIdentity": {
+      "type": "object",
+      "required": ["identifier", "tensor_inventory_complete"],
+      "properties": {
+        "identifier": { "type": "string", "minLength": 1, "pattern": "\\S" },
+        "fingerprint": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Optional content or revision fingerprint used to establish exact base-model identity."
+        },
+        "tensor_inventory_complete": {
+          "type": "boolean",
+          "description": "True only when tensors contains the complete base-model tensor inventory. False makes absent tensor matches unknown."
+        },
+        "tensors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tensor" },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "adapter": {
+      "type": "object",
+      "required": ["identifier", "base_model_identifier", "tensor_inventory_complete", "provenance"],
+      "properties": {
+        "identifier": { "type": "string", "minLength": 1, "pattern": "\\S" },
+        "base_model_identifier": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Base-model identifier against which this adapter was trained."
+        },
+        "base_model_fingerprint": {
+          "type": ["string", "null"],
+          "description": "Optional fingerprint of the exact base-model revision used during adapter training."
+        },
+        "tensor_inventory_complete": {
+          "type": "boolean",
+          "description": "True only when tensors contains the complete adapter tensor inventory. False makes absent factor coverage unknown."
+        },
+        "tensors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/tensor" },
+          "default": []
+        },
+        "target_modules": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact base tensor names targeted by the adapter."
+        },
+        "provenance": { "$ref": "#/$defs/provenance" }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "source": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S" },
+        "revision": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S" },
+        "artifact_digest": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S" }
+      },
+      "additionalProperties": false,
+      "default": {}
+    },
+    "tensor": {
+      "type": "object",
+      "required": ["name", "shape", "role"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "pattern": "\\S" },
+        "shape": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "minItems": 1,
+          "description": "Tensor dimensions in stored order."
+        },
+        "role": {
+          "enum": ["base", "lora_a", "lora_b"],
+          "description": "Base-model tensor metadata or one factor of a LoRA update. LoRA A is [rank, input], LoRA B is [output, rank]."
+        },
+        "quantization": {
+          "oneOf": [
+            { "$ref": "#/$defs/quantization" },
+            { "type": "null" }
+          ],
+          "description": "Absent or null means quantization metadata is unavailable, which can leave compatibility indeterminate."
+        }
+      },
+      "additionalProperties": false
+    },
+    "quantization": {
+      "type": "object",
+      "required": ["scheme", "bits"],
+      "properties": {
+        "scheme": { "type": "string", "minLength": 1, "pattern": "\\S" },
+        "bits": { "enum": [2, 3, 4, 8, 16, 32] },
+        "group_size": { "type": ["integer", "null"], "minimum": 1 },
+        "scale_dtype": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S" }
+      },
+      "additionalProperties": false
+    },
+    "quantizationCombination": {
+      "type": "object",
+      "required": ["base_model", "adapter"],
+      "properties": {
+        "base_model": { "$ref": "#/$defs/quantization" },
+        "adapter": { "$ref": "#/$defs/quantization" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
