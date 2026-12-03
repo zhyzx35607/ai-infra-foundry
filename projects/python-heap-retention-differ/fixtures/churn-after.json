@@ -1,0 +1,1 @@
+{"format":"python-heap-snapshot","version":1,"roots":["root"],"objects":[{"id":"root","type":"dict","size":10,"site":"app.py:1","refs":["new"]},{"id":"new","type":"bytes","size":90,"site":"worker.py:3","refs":[]}]}
