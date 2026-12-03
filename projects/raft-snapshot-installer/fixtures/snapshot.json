@@ -1,0 +1,29 @@
+{
+  "last_included_index": 128,
+  "last_included_term": 12,
+  "chunk_size": 96,
+  "state": {
+    "cluster": "test-cluster",
+    "revision": 128,
+    "records": [
+      {"key": "account:001", "value": "ready"},
+      {"key": "account:002", "value": "pending"},
+      {"key": "account:003", "value": "committed"},
+      {"key": "account:004", "value": "ready"},
+      {"key": "account:005", "value": "pending"},
+      {"key": "account:006", "value": "committed"},
+      {"key": "account:007", "value": "ready"},
+      {"key": "account:008", "value": "pending"},
+      {"key": "account:009", "value": "committed"},
+      {"key": "account:010", "value": "ready"},
+      {"key": "account:011", "value": "pending"},
+      {"key": "account:012", "value": "committed"},
+      {"key": "account:013", "value": "ready"},
+      {"key": "account:014", "value": "pending"},
+      {"key": "account:015", "value": "committed"},
+      {"key": "account:016", "value": "ready"},
+      {"key": "account:017", "value": "pending"},
+      {"key": "account:018", "value": "committed"}
+    ]
+  }
+}
