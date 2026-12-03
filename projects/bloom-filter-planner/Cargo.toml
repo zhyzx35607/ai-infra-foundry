@@ -1,0 +1,6 @@
+[package]
+name = "bloom-filter-planner"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic Bloom-filter sizing and workload planning"
+license = "MIT"
