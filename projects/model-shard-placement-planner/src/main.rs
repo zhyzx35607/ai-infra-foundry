@@ -24,16 +24,19 @@ fn main() {
 }
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    let bytes = if cli.input.as_os_str() == "-" {
-        let mut b = Vec::new();
+    let mut bytes = Vec::new();
+    if cli.input.as_os_str() == "-" {
         io::stdin()
             .take(1_048_577)
-            .read_to_end(&mut b)
+            .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        b
     } else {
-        fs::read(&cli.input).map_err(|e| format!("cannot read {}: {e}", cli.input.display()))?
-    };
+        fs::File::open(&cli.input)
+            .map_err(|e| format!("cannot open {}: {e}", cli.input.display()))?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read {}: {e}", cli.input.display()))?;
+    }
     if bytes.len() > 1_048_576 {
         return Err("input exceeds 1 MiB".into());
     }

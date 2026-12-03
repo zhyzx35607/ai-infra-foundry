@@ -1,8 +1,8 @@
 {
   "devices": [
-    {"id":"gpu-a","memory_bytes":120,"reserved_bytes":10},
-    {"id":"gpu-b","memory_bytes":120,"reserved_bytes":10},
-    {"id":"gpu-c","memory_bytes":100,"reserved_bytes":10}
+    {"id":"gpu-a","memory_bytes":120,"reserved_bytes":10,"failure_domain":"rack-a"},
+    {"id":"gpu-b","memory_bytes":120,"reserved_bytes":10,"failure_domain":"rack-b"},
+    {"id":"gpu-c","memory_bytes":100,"reserved_bytes":10,"failure_domain":"rack-c"}
   ],
   "links": [
     {"a":"gpu-a","b":"gpu-b","bandwidth_bytes_per_second":1000,"latency_micros":2},
@@ -14,5 +14,5 @@
     {"id":"attention","size_bytes":50,"replicas":1,"communicate_bytes_per_second":500},
     {"id":"output","size_bytes":30,"replicas":1,"communicate_bytes_per_second":100}
   ],
-  "constraints":{"min_free_bytes":10}
+  "constraints":{"min_free_bytes":10,"seed":41}
 }
