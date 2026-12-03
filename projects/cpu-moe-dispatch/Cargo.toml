@@ -1,0 +1,14 @@
+[package]
+name = "cpu-moe-dispatch"
+version = "0.1.0"
+edition = "2021"
+description = "Capacity-bounded CPU mixture-of-experts routing and dispatch"
+license = "MIT"
+
+[lib]
+name = "cpu_moe_dispatch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cpu-moe-dispatch"
+path = "src/main.rs"
