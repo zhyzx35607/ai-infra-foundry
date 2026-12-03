@@ -55,12 +55,71 @@ pub enum RevalidationOutcome {
     Failure,
 }
 
+/// Result of applying an origin status to a pending conditional request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevalidationEvaluation {
+    pub outcome: RevalidationOutcome,
+    /// `fresh_hit`, `stale_hit`, or `origin_fetch` after the origin response.
+    pub decision: &'static str,
+    /// Stable machine-readable result code.
+    pub reason_code: &'static str,
+    pub explanation: String,
+    pub stale_served: bool,
+}
+
 /// Classify an origin response to a conditional request.
 pub fn revalidation_outcome(status: u16) -> RevalidationOutcome {
     match status {
         304 => RevalidationOutcome::NotModified,
-        200..=299 => RevalidationOutcome::Modified,
+        200..=499 => RevalidationOutcome::Modified,
         _ => RevalidationOutcome::Failure,
+    }
+}
+
+/// Resolve a completed conditional request, including bounded `stale-if-error`
+/// fallback. The exchange must describe the cached response that was validated.
+pub fn evaluate_revalidation(
+    exchange: &Exchange,
+    config: &Config,
+    status: u16,
+) -> RevalidationEvaluation {
+    match revalidation_outcome(status) {
+        RevalidationOutcome::NotModified => RevalidationEvaluation {
+            outcome: RevalidationOutcome::NotModified,
+            decision: "fresh_hit",
+            reason_code: "revalidated_not_modified",
+            explanation: "origin returned 304; the stored representation remains reusable".into(),
+            stale_served: false,
+        },
+        RevalidationOutcome::Modified => RevalidationEvaluation {
+            outcome: RevalidationOutcome::Modified,
+            decision: "origin_fetch",
+            reason_code: "revalidation_modified",
+            explanation: "origin returned a replacement representation".into(),
+            stale_served: false,
+        },
+        RevalidationOutcome::Failure => {
+            if (500..=599).contains(&status) && stale_if_error_permits(exchange, config) {
+                RevalidationEvaluation {
+                    outcome: RevalidationOutcome::Failure,
+                    decision: "stale_hit",
+                    reason_code: "stale_if_error",
+                    explanation:
+                        "origin revalidation failed; stale-if-error permits the stored response"
+                            .into(),
+                    stale_served: true,
+                }
+            } else {
+                RevalidationEvaluation {
+                    outcome: RevalidationOutcome::Failure,
+                    decision: "origin_fetch",
+                    reason_code: "revalidation_failed",
+                    explanation: "origin revalidation failed and stale reuse is not permitted"
+                        .into(),
+                    stale_served: false,
+                }
+            }
+        }
     }
 }
 
@@ -95,6 +154,35 @@ fn current_age(exchange: &Exchange, date: Option<i64>) -> u64 {
     let response_delay = elapsed(exchange.response_time, exchange.request_time);
     let corrected_received_age = apparent_age.max(response_delay.saturating_add(age_value));
     corrected_received_age.saturating_add(elapsed(exchange.now, exchange.response_time))
+}
+
+fn stale_if_error_permits(exchange: &Exchange, config: &Config) -> bool {
+    let request = directives(&exchange.request_headers);
+    let response = directives(&exchange.response_headers);
+    if request.contains("no-store")
+        || request.contains("no-cache")
+        || response.contains("no-store")
+        || response.contains("no-cache")
+        || (config.shared_cache && response.contains("private"))
+    {
+        return false;
+    }
+    let Some(allowance) = response.seconds("stale-if-error") else {
+        return false;
+    };
+    let date = header(&exchange.response_headers, "date").and_then(parse::parse_http_date);
+    let age = current_age(exchange, date);
+    let lifetime = freshness_lifetime(exchange, config, &response);
+    if request
+        .seconds("max-age")
+        .is_some_and(|max_age| age > max_age)
+        || request
+            .seconds("min-fresh")
+            .is_some_and(|min_fresh| age.saturating_add(min_fresh) > lifetime)
+    {
+        return false;
+    }
+    age >= lifetime && age.saturating_sub(lifetime) <= allowance
 }
 
 fn freshness_lifetime(exchange: &Exchange, config: &Config, response: &parse::CacheControl) -> u64 {
@@ -213,7 +301,7 @@ fn evaluate_core(exchange: &Exchange, config: &Config) -> Evaluation {
     let age_limit_failed = request.seconds("max-age").is_some_and(|limit| age > limit);
     let min_fresh_failed = request
         .seconds("min-fresh")
-        .is_some_and(|required| age.saturating_add(required) >= lifetime);
+        .is_some_and(|required| age.saturating_add(required) > lifetime);
     let fresh = age < lifetime;
     let explicitly_requires_validation =
         request.contains("no-cache") || response.contains("no-cache");
@@ -231,7 +319,8 @@ fn evaluate_core(exchange: &Exchange, config: &Config) -> Evaluation {
 
     let stale_by = age.saturating_sub(lifetime);
     let must_revalidate = response.contains("must-revalidate")
-        || (config.shared_cache && response.contains("proxy-revalidate"));
+        || (config.shared_cache
+            && (response.contains("proxy-revalidate") || response.contains("s-maxage")));
     if !fresh
         && !explicitly_requires_validation
         && !age_limit_failed
@@ -306,6 +395,15 @@ pub fn evaluate(exchange: &Exchange, config: &Config) -> Evaluation {
     let mut result = evaluate_core(exchange, config);
     let request = directives(&exchange.request_headers);
     let response = directives(&exchange.response_headers);
+    if request.contains("only-if-cached") && !matches!(result.decision, "fresh_hit" | "stale_hit") {
+        result.decision = "cache_miss";
+        result.reason_code = "only_if_cached_miss";
+        result.explanation = vec![
+            "only-if-cached prevents an origin request and no reusable response is available"
+                .into(),
+        ];
+        result.conditional_request = None;
+    }
     result.diagnostics.extend(request.diagnostics);
     result.diagnostics.extend(response.diagnostics);
     for (field, value, parser) in [
@@ -395,6 +493,42 @@ mod tests {
     }
 
     #[test]
+    fn expires_and_bounded_last_modified_heuristic_supply_freshness_lifetimes() {
+        let expires = exchange(
+            &[
+                ("Date", "Thu, 01 Jan 1970 00:01:40 GMT"),
+                ("Expires", "Thu, 01 Jan 1970 00:01:50 GMT"),
+            ],
+            &[],
+            105,
+        );
+        let result = evaluate(&expires, &Config::default());
+        assert_eq!(result.freshness_lifetime, 10);
+        assert_eq!(result.current_age, 5);
+        assert_eq!(result.decision, "fresh_hit");
+
+        let heuristic = exchange(
+            &[("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            &[],
+            105,
+        );
+        let capped = evaluate(
+            &heuristic,
+            &Config {
+                heuristic_fraction: 0.5,
+                heuristic_max_age: 4,
+                shared_cache: true,
+            },
+        );
+        assert_eq!(capped.freshness_lifetime, 4);
+        assert_eq!(capped.decision, "conditional_request");
+        assert_eq!(
+            capped.conditional_request.unwrap().header,
+            "If-Modified-Since"
+        );
+    }
+
+    #[test]
     fn request_constraints_and_must_revalidate_are_applied_only_when_needed() {
         let fresh = exchange(
             &[("Cache-Control", "max-age=100, must-revalidate")],
@@ -459,6 +593,80 @@ mod tests {
         assert_eq!(result.current_age, u64::MAX);
         assert_eq!(result.decision, "origin_fetch");
         assert_eq!(revalidation_outcome(304), RevalidationOutcome::NotModified);
+        assert_eq!(revalidation_outcome(404), RevalidationOutcome::Modified);
         assert_eq!(revalidation_outcome(503), RevalidationOutcome::Failure);
+    }
+
+    #[test]
+    fn min_fresh_accepts_exact_remaining_lifetime_and_s_maxage_requires_revalidation() {
+        let exact = exchange(
+            &[("Cache-Control", "max-age=10")],
+            &[("Cache-Control", "min-fresh=5")],
+            105,
+        );
+        assert_eq!(evaluate(&exact, &Config::default()).decision, "fresh_hit");
+
+        let stale = exchange(
+            &[
+                ("Cache-Control", "max-age=10, s-maxage=5"),
+                ("ETag", "\"stored\""),
+            ],
+            &[("Cache-Control", "max-stale=10")],
+            108,
+        );
+        let result = evaluate(&stale, &Config::default());
+        assert_eq!(result.decision, "conditional_request");
+        assert_eq!(result.reason_code, "must_revalidate_stale");
+    }
+
+    #[test]
+    fn only_if_cached_suppresses_origin_requests() {
+        let stale = exchange(
+            &[("Cache-Control", "max-age=1"), ("ETag", "\"stored\"")],
+            &[("Cache-Control", "only-if-cached")],
+            105,
+        );
+        let result = evaluate(&stale, &Config::default());
+        assert_eq!(result.decision, "cache_miss");
+        assert_eq!(result.reason_code, "only_if_cached_miss");
+        assert!(result.conditional_request.is_none());
+    }
+
+    #[test]
+    fn revalidation_outcomes_have_stable_codes_and_bounded_stale_fallback() {
+        let stale = exchange(
+            &[
+                ("Cache-Control", "max-age=5, stale-if-error=10"),
+                ("ETag", "\"stored\""),
+            ],
+            &[],
+            110,
+        );
+        let not_modified = evaluate_revalidation(&stale, &Config::default(), 304);
+        assert_eq!(not_modified.decision, "fresh_hit");
+        assert_eq!(not_modified.reason_code, "revalidated_not_modified");
+        let modified = evaluate_revalidation(&stale, &Config::default(), 200);
+        assert_eq!(modified.reason_code, "revalidation_modified");
+        let fallback = evaluate_revalidation(&stale, &Config::default(), 503);
+        assert_eq!(fallback.decision, "stale_hit");
+        assert_eq!(fallback.reason_code, "stale_if_error");
+        assert!(fallback.stale_served);
+
+        let constrained = exchange(
+            &[("Cache-Control", "max-age=5, stale-if-error=10")],
+            &[("Cache-Control", "max-age=2")],
+            110,
+        );
+        let refused = evaluate_revalidation(&constrained, &Config::default(), 503);
+        assert_eq!(refused.reason_code, "revalidation_failed");
+
+        let too_old = exchange(
+            &[("Cache-Control", "max-age=5, stale-if-error=10")],
+            &[],
+            120,
+        );
+        let failed = evaluate_revalidation(&too_old, &Config::default(), 503);
+        assert_eq!(failed.decision, "origin_fetch");
+        assert_eq!(failed.reason_code, "revalidation_failed");
     }
 }

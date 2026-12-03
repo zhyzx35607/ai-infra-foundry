@@ -1,0 +1,13 @@
+{"request_time":100,"response_time":100,"now":101,"request_headers":{},"response_headers":{"Cache-Control":"max-age=60"}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{},"response_headers":{"Cache-Control":"max-age=1","ETag":"\"v1\""}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{},"response_headers":{"Cache-Control":"max-age=1"}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{"Cache-Control":"max-stale=100"},"response_headers":{"Cache-Control":"max-age=1, must-revalidate","ETag":"\"v2\""}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{"Cache-Control":"max-stale=30"},"response_headers":{"Cache-Control":"max-age=1"}}
+{"request_time":100,"response_time":100,"now":101,"request_headers":{"Cache-Control":"no-cache"},"response_headers":{"Cache-Control":"max-age=60","ETag":"\"v3\""}}
+{"request_time":100,"response_time":100,"now":101,"request_headers":{},"response_headers":{"Cache-Control":"max-age=20, max-age=40"}}
+{"request_time":100,"response_time":100,"now":101,"request_headers":{},"response_headers":{"Cache-Control":"max-age=bad","Age":"-4","Date":"nonsense"}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{},"response_headers":{"Cache-Control":"max-age=10, s-maxage=30"}}
+{"request_time":100,"response_time":100,"now":110,"revalidation_status":304,"request_headers":{},"response_headers":{"Cache-Control":"max-age=5","ETag":"\"v4\""}}
+{"request_time":100,"response_time":100,"now":110,"revalidation_status":200,"request_headers":{},"response_headers":{"Cache-Control":"max-age=5","ETag":"\"v5\""}}
+{"request_time":100,"response_time":100,"now":110,"revalidation_status":503,"request_headers":{},"response_headers":{"Cache-Control":"max-age=5, stale-if-error=10","ETag":"\"v6\""}}
+{"request_time":100,"response_time":100,"now":120,"request_headers":{"Cache-Control":"only-if-cached"},"response_headers":{"Cache-Control":"max-age=1","ETag":"\"v7\""}}

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 /// Parser limits keep untrusted header values from consuming unbounded CPU or memory.
 pub const MAX_HEADER_VALUE_BYTES: usize = 8_192;
+pub const MAX_CACHE_CONTROL_FIELDS: usize = 64;
 pub const MAX_CACHE_CONTROL_DIRECTIVES: usize = 64;
 const MAX_DIAGNOSTICS: usize = 32;
 
@@ -47,7 +48,14 @@ impl CacheControl {
 /// Malformed values are ignored and reported; repeated directives use the first value.
 pub fn parse_cache_control<'a>(values: impl IntoIterator<Item = &'a str>) -> CacheControl {
     let mut result = CacheControl::default();
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
+        if index == MAX_CACHE_CONTROL_FIELDS {
+            push_diagnostic(
+                &mut result.diagnostics,
+                diagnostic("cache-control", "field count exceeds parser limit"),
+            );
+            break;
+        }
         if value.len() > MAX_HEADER_VALUE_BYTES {
             push_diagnostic(
                 &mut result.diagnostics,
@@ -97,11 +105,28 @@ pub fn parse_cache_control<'a>(values: impl IntoIterator<Item = &'a str>) -> Cac
                 continue;
             }
             let key = name.to_ascii_lowercase();
-            if matches!(
-                key.as_str(),
-                "max-age" | "s-maxage" | "min-fresh" | "max-stale"
-            ) && !value.as_deref().and_then(parse_delta_seconds).is_some()
-            {
+            let delta_seconds_valid = match (key.as_str(), value.as_deref()) {
+                ("max-stale", None) => true,
+                (
+                    "max-age"
+                    | "s-maxage"
+                    | "min-fresh"
+                    | "max-stale"
+                    | "stale-if-error"
+                    | "stale-while-revalidate",
+                    Some(value),
+                ) => parse_delta_seconds(value).is_some(),
+                (
+                    "max-age"
+                    | "s-maxage"
+                    | "min-fresh"
+                    | "stale-if-error"
+                    | "stale-while-revalidate",
+                    None,
+                ) => false,
+                _ => true,
+            };
+            if !delta_seconds_valid {
                 push_diagnostic(
                     &mut result.diagnostics,
                     diagnostic(
@@ -150,16 +175,36 @@ pub fn parse_http_date(value: &str) -> Option<i64> {
         return None;
     }
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix_weekday_comma() {
+    if let Some((weekday, rest)) = value.split_once(',') {
+        if rest.contains(',') {
+            return None;
+        }
+        let rest = rest.trim();
         // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
         let parts: Vec<_> = rest.split_ascii_whitespace().collect();
-        if parts.len() == 5 && parts[4].eq_ignore_ascii_case("GMT") {
+        if parts.len() == 5
+            && is_short_weekday(weekday)
+            && is_fixed_digits(parts[0], 2)
+            && is_fixed_digits(parts[2], 4)
+            && is_http_time(parts[3])
+            && parts[4].eq_ignore_ascii_case("GMT")
+        {
             return date_time(parts[0], parts[1], parts[2], parts[3]);
         }
         // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
-        if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
-            let (day, month_year) = parts[0].split_once('-')?;
-            let (month, year) = month_year.split_once('-')?;
+        if parts.len() == 3 && is_full_weekday(weekday) && parts[2].eq_ignore_ascii_case("GMT") {
+            let date_parts: Vec<_> = parts[0].split('-').collect();
+            if date_parts.len() != 3
+                || !is_fixed_digits(date_parts[0], 2)
+                || date_parts[1].len() != 3
+                || !is_fixed_digits(date_parts[2], 2)
+                || !is_http_time(parts[1])
+            {
+                return None;
+            }
+            let [day, month, year] = date_parts.as_slice() else {
+                return None;
+            };
             let short_year: i32 = year.parse().ok()?;
             let year = if short_year >= 70 {
                 1900 + short_year
@@ -168,10 +213,17 @@ pub fn parse_http_date(value: &str) -> Option<i64> {
             };
             return date_time(day, month, &year.to_string(), parts[1]);
         }
+        return None;
     }
     // ANSI C asctime: Sun Nov  6 08:49:37 1994
     let parts: Vec<_> = value.split_ascii_whitespace().collect();
-    if parts.len() == 5 {
+    if parts.len() == 5
+        && is_short_weekday(parts[0])
+        && (1..=2).contains(&parts[2].len())
+        && parts[2].bytes().all(|byte| byte.is_ascii_digit())
+        && is_http_time(parts[3])
+        && is_fixed_digits(parts[4], 4)
+    {
         return date_time(parts[2], parts[1], parts[4], parts[3]);
     }
     None
@@ -186,10 +238,7 @@ pub fn parse_etag(value: &str) -> Option<String> {
         return None;
     }
     let value = value.trim();
-    let opaque = value
-        .strip_prefix("W/")
-        .or_else(|| value.strip_prefix("w/"))
-        .unwrap_or(value);
+    let opaque = value.strip_prefix("W/").unwrap_or(value);
     if opaque.len() < 2 || !opaque.starts_with('"') || !opaque.ends_with('"') {
         return None;
     }
@@ -220,6 +269,9 @@ fn date_time(day: &str, month: &str, year: &str, time: &str) -> Option<i64> {
 }
 
 fn parse_time(value: &str) -> Option<(u32, u32, u32)> {
+    if !is_http_time(value) {
+        return None;
+    }
     let mut parts = value.split(':');
     let hour = parts.next()?.parse().ok()?;
     let minute = parts.next()?.parse().ok()?;
@@ -228,6 +280,43 @@ fn parse_time(value: &str) -> Option<(u32, u32, u32)> {
         return None;
     }
     Some((hour, minute, second))
+}
+
+fn is_fixed_digits(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_http_time(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 8
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b':'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && bytes[5] == b':'
+        && bytes[6].is_ascii_digit()
+        && bytes[7].is_ascii_digit()
+}
+
+fn is_short_weekday(value: &str) -> bool {
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .iter()
+        .any(|weekday| value.eq_ignore_ascii_case(weekday))
+}
+
+fn is_full_weekday(value: &str) -> bool {
+    [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ]
+    .iter()
+    .any(|weekday| value.eq_ignore_ascii_case(weekday))
 }
 
 fn month_number(value: &str) -> Option<i32> {
@@ -307,16 +396,6 @@ fn valid_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-trait WeekdayComma {
-    fn strip_prefix_weekday_comma(&self) -> Option<&str>;
-}
-impl WeekdayComma for str {
-    fn strip_prefix_weekday_comma(&self) -> Option<&str> {
-        let (_, rest) = self.split_once(',')?;
-        Some(rest.trim())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +415,34 @@ mod tests {
         assert_eq!(parsed.seconds("max-age"), Some(12));
         assert!(parsed.diagnostics.len() >= 3);
         assert_eq!(parse_delta_seconds("18446744073709551616"), None);
+
+        let noisy = parse_cache_control(std::iter::repeat("bad=\"unterminated"));
+        assert_eq!(noisy.diagnostics.len(), MAX_DIAGNOSTICS);
+        let many_fields = parse_cache_control(std::iter::repeat(""));
+        assert_eq!(many_fields.diagnostics.len(), 1);
+        assert!(many_fields.diagnostics[0].message.contains("limit"));
+    }
+
+    #[test]
+    fn max_stale_accepts_bare_form_but_rejects_malformed_value() {
+        let parsed = parse_cache_control(["max-stale"]);
+        assert_eq!(parsed.directives.get("max-stale"), Some(&None));
+        assert_eq!(parsed.seconds("max-stale"), None);
+
+        let valued = parse_cache_control(["max-stale=12"]);
+        assert_eq!(valued.seconds("max-stale"), Some(12));
+        let invalid = parse_cache_control(["max-stale=bad"]);
+        assert!(invalid
+            .diagnostics
+            .iter()
+            .any(|item| item.message.contains("invalid value")));
+
+        let extensions = parse_cache_control(["stale-if-error=2, stale-while-revalidate=3"]);
+        assert_eq!(extensions.seconds("stale-if-error"), Some(2));
+        assert_eq!(extensions.seconds("stale-while-revalidate"), Some(3));
+        let malformed_extensions =
+            parse_cache_control(["stale-if-error=nope, stale-while-revalidate"]);
+        assert_eq!(malformed_extensions.diagnostics.len(), 2);
     }
 
     #[test]
@@ -344,7 +451,13 @@ mod tests {
         assert_eq!(parse_age("-1").unwrap_err().field, "age");
         assert!(parse_http_date_field("date", "Thu, 01 Jan 1970 00:00:00 GMT").is_ok());
         assert!(parse_http_date_field("expires", "not a date").is_err());
+        assert!(parse_http_date("Sun, 6 Nov 1994 08:49:37 GMT").is_none());
+        assert!(parse_http_date("Funday, 06 Nov 1994 08:49:37 GMT").is_none());
+        assert!(parse_http_date("Sun, 06 Nov 1994 8:49:37 GMT").is_none());
+        assert!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").is_some());
+        assert!(parse_http_date("Sun Nov  6 08:49:37 1994").is_some());
         assert_eq!(parse_etag_field("W/\"v1\"").unwrap(), "W/\"v1\"");
+        assert!(parse_etag_field("w/\"v1\"").is_err());
         assert!(parse_etag_field("not-an-etag").is_err());
     }
 }
