@@ -92,7 +92,7 @@ fn classify_choice(fields: &mut Map<String, Value>) -> EventKind {
 pub struct Replay { pub counts: BTreeMap<String, usize>, pub terminated: bool, pub diagnostics: Vec<Diagnostic> }
 pub fn replay_chunks(input: &[u8], chunk_size: usize, limits: Limits) -> Replay {
     let mut parser = SseDecoder::new(limits); let mut replay = Replay::default(); let mut decoder_offset = 0;
-    for chunk in input.chunks(chunk_size.max(1)) { for frame in parser.push(chunk) { match decode_frame(frame, decoder_offset) { Ok(event) => { let label = match event.kind { EventKind::Content { .. } => "content", EventKind::ToolCall { .. } => "tool_call", EventKind::Usage { .. } => "usage", EventKind::Finish { .. } => { replay.terminated = true; "finish" }, EventKind::Heartbeat => "heartbeat", EventKind::Error { .. } => "error", EventKind::Unknown { .. } => "unknown" }; *replay.counts.entry(label.into()).or_default() += 1; }, Err(e) => replay.diagnostics.push(e) } decoder_offset += 1; } }
+    for chunk in input.chunks(chunk_size.max(1)) { for frame in parser.push(chunk) { match decode_frame(frame, decoder_offset) { Ok(event) => { let label = match event.kind { EventKind::Content { .. } => "content", EventKind::ToolCall { .. } => "tool_call", EventKind::Usage { .. } => "usage", EventKind::Finish { .. } => { parser.mark_terminal(); replay.terminated = true; "finish" }, EventKind::Heartbeat => "heartbeat", EventKind::Error { .. } => "error", EventKind::Unknown { .. } => "unknown" }; *replay.counts.entry(label.into()).or_default() += 1; }, Err(e) => replay.diagnostics.push(e) } decoder_offset += 1; } }
     parser.finish(); replay.diagnostics.extend(parser.diagnostics); replay
 }
 
@@ -104,4 +104,5 @@ mod tests {
     #[test] fn decodes_content_usage_and_finish_with_unknown_fields() { let frame = Frame { data: br#"{"choices":[{"delta":{"content":"hi"}}],"trace":"x"}"#.to_vec(), ..Frame::default() }; let event = decode_frame(frame, 0).unwrap(); assert!(matches!(event.kind, EventKind::Content { text, fields } if text == "hi" && fields.contains_key("trace"))); }
     #[test] fn reports_malformed_and_truncated_streams() { assert!(decode_frame(Frame { data: b"{".to_vec(), ..Frame::default() }, 9).unwrap_err().message.contains("malformed JSON")); let mut p = SseDecoder::new(Limits::default()); p.push(b"data: {}\n"); p.finish(); assert!(p.diagnostics.iter().any(|d| d.message.contains("truncated"))); }
     #[test] fn replay_fixture_split_each_byte() { for n in 1..=CAPTURE.len() { let result = replay_chunks(CAPTURE, n, Limits::default()); assert!(result.terminated); assert!(result.diagnostics.is_empty(), "chunk {n}: {:?}", result.diagnostics); } }
+    #[test] fn replay_reports_duplicate_terminal_events() { let result = replay_chunks(b"data: [DONE]\n\ndata: [DONE]\n\n", 3, Limits::default()); assert_eq!(result.counts["finish"], 2); assert_eq!(result.diagnostics.iter().filter(|d| d.message == "duplicate terminal event").count(), 1); }
 }
