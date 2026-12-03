@@ -1,0 +1,10 @@
+[package]
+name = "elf-dependency-resolver"
+version = "0.1.0"
+edition = "2021"
+description = "Offline ELF dynamic dependency and loader path analyzer"
+license = "Apache-2.0"
+
+[[bin]]
+name = "elf-dependency-resolver"
+path = "src/main.rs"
