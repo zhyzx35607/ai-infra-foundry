@@ -1,0 +1,16 @@
+[package]
+name = "scalar-equality-saturation"
+version = "0.1.0"
+edition = "2021"
+description = "A bounded equality-saturation optimizer for wrapping i64 arithmetic"
+license = "MIT"
+
+[lib]
+name = "scalar_equality_saturation"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scalar-equality-saturation"
+path = "src/main.rs"
+
+[dependencies]
