@@ -1,1 +1,1 @@
-{"tensors":[{"name":"huge","storage":{"id":"s0","bytes":64},"view":{"offset":0,"shape":[18446744073709551615,2],"strides":[9223372036854775807,1],"element_bits":64,"writable":false}}]}
+{"tensors":[{"name":"huge","storage":{"id":"s0","bytes":64},"view":{"offset":0,"shape":[18446744073709551615,18446744073709551615,2],"strides":[9223372036854775807,9223372036854775807,0],"element_bits":64,"writable":false}}]}
