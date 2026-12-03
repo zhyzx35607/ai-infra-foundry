@@ -56,13 +56,26 @@ fn main() -> ExitCode {
         match parse_json_program(&input) {
             Ok(bytes) => bytes,
             Err(e) => {
-                println!("{{\"accepted\":false,\"instruction_count\":0,\"explored_states\":0,\"max_steps\":0,\"pc\":{},\"message\":\"{}\"}}",e.pc.map_or("null".into(),|pc|pc.to_string()),escape(&e.reason));
+                let pc = e.pc.map_or("null".into(), |pc| pc.to_string());
+                let message = escape(&e.reason);
+                println!("{{\"accepted\":false,\"instruction_count\":0,\"explored_states\":0,\"max_steps\":0,\"pc\":{pc},\"message\":\"{message}\",\"diagnostics\":[{{\"pc\":{pc},\"message\":\"{message}\"}}]}}");
                 return ExitCode::from(1);
             }
         }
     };
     let r = verify_with_limit(&bytes, max_states);
-    let diagnostics = r.diagnostics.iter().map(|d| format!("{{\"pc\":{},\"message\":\"{}\"}}", d.pc.map_or("null".into(), |pc| pc.to_string()), escape(&d.message))).collect::<Vec<_>>().join(",");
+    let diagnostics = r
+        .diagnostics
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"pc\":{},\"message\":\"{}\"}}",
+                d.pc.map_or("null".into(), |pc| pc.to_string()),
+                escape(&d.message)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     println!("{{\"accepted\":{},\"instruction_count\":{},\"explored_states\":{},\"max_steps\":{},\"pc\":{},\"message\":\"{}\",\"diagnostics\":[{}]}}",r.accepted,r.instruction_count,r.explored_states,r.max_steps,r.pc.map_or("null".into(),|pc|pc.to_string()),escape(&r.message),diagnostics);
     if r.accepted {
         ExitCode::SUCCESS
