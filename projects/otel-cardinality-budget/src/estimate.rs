@@ -265,6 +265,37 @@ mod tests {
     use super::*;
     use crate::otlp::{DataPoint, Metric, ScopeMetrics};
 
+    fn attribute(key: &str, value: &str) -> Attribute {
+        Attribute {
+            key: key.to_owned(),
+            value: serde_json::to_string(value).unwrap(),
+        }
+    }
+
+    fn metric_with_points(points: Vec<DataPoint>) -> Metric {
+        Metric {
+            name: "requests".to_owned(),
+            data_points: points,
+        }
+    }
+
+    fn data_point(attributes: Vec<Attribute>) -> DataPoint {
+        DataPoint { attributes }
+    }
+
+    fn resources_with_metric(
+        resource_attributes: Vec<Attribute>,
+        points: Vec<DataPoint>,
+    ) -> Vec<ResourceMetrics> {
+        vec![ResourceMetrics {
+            resource_attributes,
+            scopes: vec![ScopeMetrics {
+                scope_name: Some("instrumentation".to_owned()),
+                metrics: vec![metric_with_points(points)],
+            }],
+        }]
+    }
+
     #[test]
     fn attributes_explain_series_growth_and_bucketing_is_deterministic() {
         let points = ["\"a\"", "\"a\"", "\"b\"", "\"b\"", "\"c\"", "\"c\""]
@@ -309,5 +340,98 @@ mod tests {
         assert_eq!(user_id.series_after_bucketing, 2);
         assert_eq!(user_id.reduction_after_bucketing, 1);
         assert_eq!(report, estimate(&input, &config));
+    }
+
+    #[test]
+    fn resource_and_data_point_attributes_are_attributed_independently() {
+        let input = vec![
+            ResourceMetrics {
+                resource_attributes: vec![attribute("region", "west")],
+                scopes: vec![ScopeMetrics {
+                    scope_name: Some("instrumentation".to_owned()),
+                    metrics: vec![metric_with_points(vec![
+                        data_point(vec![attribute("region", "one")]),
+                        data_point(vec![attribute("region", "two")]),
+                    ])],
+                }],
+            },
+            ResourceMetrics {
+                resource_attributes: vec![attribute("region", "east")],
+                scopes: vec![ScopeMetrics {
+                    scope_name: Some("instrumentation".to_owned()),
+                    metrics: vec![metric_with_points(vec![
+                        data_point(vec![attribute("region", "one")]),
+                        data_point(vec![attribute("region", "two")]),
+                    ])],
+                }],
+            },
+        ];
+
+        let report = estimate(&input, &EstimateConfig::default());
+
+        assert_eq!(report.series_count, 4);
+        let resource = report
+            .contributors
+            .iter()
+            .find(|item| item.source == "resource" && item.attribute == "region")
+            .unwrap();
+        let data_point = report
+            .contributors
+            .iter()
+            .find(|item| item.source == "data_point" && item.attribute == "region")
+            .unwrap();
+        assert_eq!(resource.distinct_values, 2);
+        assert_eq!(resource.series_without_attribute, 2);
+        assert_eq!(data_point.distinct_values, 2);
+        assert_eq!(data_point.series_without_attribute, 2);
+    }
+
+    #[test]
+    fn filters_resolve_include_and_exclude_before_attribution() {
+        let input = resources_with_metric(
+            Vec::new(),
+            vec![
+                data_point(vec![attribute("kept", "a"), attribute("removed", "1")]),
+                data_point(vec![attribute("kept", "b"), attribute("removed", "2")]),
+            ],
+        );
+        let config = EstimateConfig {
+            data_point_attributes: AttributeFilter {
+                include: Some(BTreeSet::from(["kept".to_owned(), "removed".to_owned()])),
+                exclude: BTreeSet::from(["removed".to_owned()]),
+            },
+            ..EstimateConfig::default()
+        };
+
+        let report = estimate(&input, &config);
+
+        assert_eq!(report.series_count, 2);
+        assert_eq!(report.contributors.len(), 1);
+        assert_eq!(report.contributors[0].attribute, "kept");
+        assert_eq!(report.contributors[0].series_without_attribute, 1);
+    }
+
+    #[test]
+    fn duplicate_keys_use_the_last_value_and_zero_bucket_limit_collapses_values() {
+        let input = resources_with_metric(
+            Vec::new(),
+            vec![
+                data_point(vec![attribute("user", "ignored"), attribute("user", "a")]),
+                data_point(vec![attribute("user", "ignored"), attribute("user", "b")]),
+            ],
+        );
+        let config = EstimateConfig {
+            bucket_limit: 0,
+            ..EstimateConfig::default()
+        };
+
+        let report = estimate(&input, &config);
+
+        assert_eq!(report.series_count, 2);
+        let user = &report.contributors[0];
+        assert_eq!(user.distinct_values, 2);
+        assert_eq!(user.series_without_attribute, 1);
+        assert_eq!(user.series_after_bucketing, 1);
+        assert_eq!(user.reduction_after_bucketing, 1);
     }
 }
