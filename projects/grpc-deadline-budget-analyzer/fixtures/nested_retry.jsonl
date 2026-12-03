@@ -1,0 +1,10 @@
+{"type":"call_start","trace_id":"trace-1","at_ns":0,"call_id":"frontend-1","parent_call_id":null,"service":"frontend","method":"/store/Get"}
+{"type":"deadline","trace_id":"trace-1","at_ns":1,"call_id":"frontend-1","deadline_ns":120}
+{"type":"call_start","trace_id":"trace-1","at_ns":10,"call_id":"inventory-1","parent_call_id":"frontend-1","service":"inventory","method":"/inventory/Lookup"}
+{"type":"deadline","trace_id":"trace-1","at_ns":11,"call_id":"inventory-1","deadline_ns":120}
+{"type":"attempt","trace_id":"trace-1","at_ns":15,"call_id":"inventory-1","number":1,"timeout_ns":80}
+{"type":"call_start","trace_id":"trace-1","at_ns":20,"call_id":"cache-1","parent_call_id":"frontend-1","service":"cache","method":"/cache/Read"}
+{"type":"attempt","trace_id":"trace-1","at_ns":80,"call_id":"inventory-1","number":2,"timeout_ns":50}
+{"type":"completion","trace_id":"trace-1","at_ns":90,"call_id":"inventory-1","status":"OK"}
+{"type":"completion","trace_id":"trace-1","at_ns":95,"call_id":"cache-1","status":"OK"}
+{"type":"completion","trace_id":"trace-1","at_ns":100,"call_id":"frontend-1","status":"OK"}
