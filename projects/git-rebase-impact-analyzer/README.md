@@ -4,6 +4,9 @@ An offline, read-only CLI that compares the commits unique to a branch and an
 upstream after their merge base. It identifies changed paths with Git rename
 detection, parses zero-context diff hunks, and reports overlapping or nearby
 line edits with the commits and paths that provide the evidence.
+The JSON report includes grouped risk counts and explicit uncertainty flags.
+History, file counts, diff output, and adjacency checks are bounded by the
+configured limits.
 
 Run from this directory with Python 3.10 or newer.
 

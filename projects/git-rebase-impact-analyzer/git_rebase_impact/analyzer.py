@@ -66,6 +66,8 @@ def _paths(repo: Path, base: str, revision: str, limits: Limits) -> list[dict[st
             entries.append({"status": status, "path": path})
         if len(entries) > limits.files:
             raise AnalysisError(f"file limit exceeded ({limits.files})")
+    if len(result.stdout) > limits.diff_bytes:
+        raise AnalysisError(f"diff byte limit exceeded ({limits.diff_bytes})")
     return entries
 
 
@@ -104,9 +106,27 @@ def _old_line_span(hunk: dict[str, int]) -> tuple[int, int]:
 
 def _changed_paths(repo: Path, base: str, revision: str, limits: Limits) -> list[dict[str, Any]]:
     paths = _paths(repo, base, revision, limits)
+    total_bytes = 0
     for item in paths:
-        item["hunks"] = _hunks(repo, base, revision, item["path"], limits)
+        result = _git(repo, "diff", "--no-ext-diff", "--unified=0", "-M",
+                      base, revision, "--", item["path"])
+        total_bytes += len(result.stdout)
+        if total_bytes > limits.diff_bytes:
+            raise AnalysisError(f"diff byte limit exceeded ({limits.diff_bytes})")
+        item["hunks"] = _parse_hunks(result.stdout)
     return paths
+
+
+def _parse_hunks(data: bytes) -> list[dict[str, int]]:
+    hunks: list[dict[str, int]] = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        match = _HUNK_HEADER.match(line)
+        if match:
+            old_start, old_count = _range(match.group(1))
+            new_start, new_count = _range(match.group(2))
+            hunks.append({"old_start": old_start, "old_count": old_count,
+                          "new_start": new_start, "new_count": new_count})
+    return hunks
 
 
 def _commit(repo: Path, base: str, revision: str, limits: Limits) -> dict[str, Any]:
@@ -118,8 +138,14 @@ def _commit(repo: Path, base: str, revision: str, limits: Limits) -> dict[str, A
     # below separately compares cumulative changes from the merge base.
     commit_base = fields[1].split()[0] if fields[1] else base
     paths = _paths(repo, commit_base, fields[0], limits)
+    total_bytes = 0
     for item in paths:
-        item["hunks"] = _hunks(repo, commit_base, fields[0], item["path"], limits)
+        result = _git(repo, "diff", "--no-ext-diff", "--unified=0", "-M",
+                      commit_base, fields[0], "--", item["path"])
+        total_bytes += len(result.stdout)
+        if total_bytes > limits.diff_bytes:
+            raise AnalysisError(f"diff byte limit exceeded ({limits.diff_bytes})")
+        item["hunks"] = _parse_hunks(result.stdout)
     return {"hash": fields[0], "parents": fields[1].split() if fields[1] else [],
             "subject": fields[2], "paths": paths}
 
@@ -139,11 +165,16 @@ def analyze(repo: str | Path, branch: str, upstream: str, limits: Limits | None 
                 "upstream": upstream, "merge_base": None, "shallow": shallow,
                 "complete": False, "limitations": ["No merge base is available; ranges cannot be compared.",
                 *(["Repository is shallow, so reachable history may be incomplete."] if shallow else [])],
+                "summary": {"risk_groups": 0, "high": 0, "possible": 0, "interactions": 0,
+                            "uncertainty": {"heuristic": True, "shallow_history": shallow,
+                                            "binary_files_analyzed": False,
+                                            "semantic_interactions_analyzed": False}},
                 "branch_commits": [], "upstream_commits": [], "risks": []}
     base = base_result.stdout.decode().strip()
     ranges: dict[str, list[dict[str, Any]]] = {}
     for key, ref in (("branch", branch), ("upstream", upstream)):
-        ids = _git(root, "rev-list", "--reverse", f"{base}..{ref}").stdout.decode().splitlines()
+        ids = _git(root, "rev-list", "--reverse", f"--max-count={bounds.commits + 1}",
+                   f"{base}..{ref}").stdout.decode().splitlines()
         if len(ids) > bounds.commits:
             raise AnalysisError(f"commit limit exceeded ({bounds.commits}) for {key} range")
         ranges[key] = [_commit(root, base, oid, bounds) for oid in ids]
@@ -168,8 +199,8 @@ def analyze(repo: str | Path, branch: str, upstream: str, limits: Limits | None 
                 for b in other_path["hunks"]:
                     a0, a1 = _old_line_span(a)
                     b0, b1 = _old_line_span(b)
-                    overlap = (a0 < b1 and b0 < a1) or (a0 == a1 == b0 == b1)
-                    distance = max(b0 - a1, a0 - b1, 0)
+                    overlap = _spans_interact(a0, a1, b0, b1)
+                    distance = _span_distance(a0, a1, b0, b1)
                     if overlap:
                         relation = "overlap"
                     elif 0 < distance <= bounds.adjacency:
@@ -198,15 +229,43 @@ def analyze(repo: str | Path, branch: str, upstream: str, limits: Limits | None 
 
     limitations = ["Risk is heuristic evidence, not a prediction that Git will conflict.",
                    "Hunk analysis uses zero-context diffs and common ancestor line numbers.",
-                   "Binary files and submodule content are not analyzed."]
+                   "Binary files and submodule content are not analyzed.",
+                   "Path identity uses Git rename detection; copy detection and semantic code interactions are not inferred."]
     if shallow:
         limitations.append("Repository is shallow, so reachable history may be incomplete.")
+    summary = {"risk_groups": len(risks),
+               "high": sum(risk["risk"] == "high" for risk in risks),
+               "possible": sum(risk["risk"] == "possible" for risk in risks),
+               "interactions": sum(len(match["hunk_interactions"])
+                                   for risk in risks for match in risk["matches"]),
+               "uncertainty": {"heuristic": True, "shallow_history": shallow,
+                               "binary_files_analyzed": False,
+                               "semantic_interactions_analyzed": False}}
     return {"schema_version": 1, "repository": str(root), "branch": branch, "upstream": upstream,
             "merge_base": base, "shallow": shallow, "complete": not shallow,
-            "limitations": limitations, "branch_commits": ranges["branch"],
+            "limitations": limitations, "summary": summary, "branch_commits": ranges["branch"],
             "upstream_commits": ranges["upstream"], "risks": risks}
 
 
 def dumps(report: dict[str, Any]) -> str:
     """Serialize with deterministic key ordering and indentation."""
     return json.dumps(report, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
+
+
+def _spans_interact(a0: int, a1: int, b0: int, b1: int) -> bool:
+    a_point, b_point = a0 == a1, b0 == b1
+    if a_point and b_point:
+        return a0 == b0
+    if a_point:
+        return b0 <= a0 <= b1
+    if b_point:
+        return a0 <= b0 <= a1
+    return a0 < b1 and b0 < a1
+
+
+def _span_distance(a0: int, a1: int, b0: int, b1: int) -> int:
+    if a1 < b0:
+        return b0 - a1
+    if b1 < a0:
+        return a0 - b1
+    return 0

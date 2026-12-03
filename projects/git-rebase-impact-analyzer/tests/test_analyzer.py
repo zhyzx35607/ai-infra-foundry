@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from git_rebase_impact.analyzer import analyze, dumps
+from git_rebase_impact.analyzer import Limits, _spans_interact, analyze, dumps
 
 
 def git(repo: Path, *args: str) -> str:
@@ -64,6 +64,29 @@ def test_insertions_at_same_boundary_overlap(repo: Path) -> None:
     assert report["risks"][0]["matches"][0]["hunk_interactions"][0]["relation"] == "overlap"
 
 
+def test_insertion_inside_changed_span_and_grouped_summary(repo: Path) -> None:
+    assert _spans_interact(2, 2, 1, 4)
+    branches(repo, ["one", "TWO", "three", "four", "five"],
+             ["one", "two", "three", "FOUR", "five"])
+    report = analyze(repo, "branch", "upstream")
+    assert report["risks"][0]["risk"] == "possible"
+    assert report["summary"] == {
+        "risk_groups": 1, "high": 0, "possible": 1, "interactions": 1,
+        "uncertainty": {"heuristic": True, "shallow_history": False,
+                        "binary_files_analyzed": False,
+                        "semantic_interactions_analyzed": False},
+    }
+
+
+def test_commit_limit_is_enforced(repo: Path) -> None:
+    (repo / "file.txt").write_text("ONE\ntwo\nthree\nfour\nfive\n")
+    commit(repo, "first branch edit")
+    (repo / "file.txt").write_text("ONE\ntwo\nthree\nfour\nFIVE\n")
+    commit(repo, "second branch edit")
+    with pytest.raises(RuntimeError, match="commit limit exceeded"):
+        analyze(repo, "branch", "upstream", Limits(commits=1))
+
+
 def test_rename_identity(repo: Path) -> None:
     (repo / "file.txt").rename(repo / "renamed.txt")
     (repo / "renamed.txt").write_text("one\ntwo\nTHREE\nfour\nfive\n")
@@ -85,6 +108,7 @@ def test_missing_merge_base(repo: Path) -> None:
     report = analyze(repo, "unrelated", "upstream")
     assert report["merge_base"] is None
     assert report["complete"] is False
+    assert report["summary"]["risk_groups"] == 0
 
 
 def test_cli_is_deterministic_and_read_only(repo: Path, tmp_path: Path) -> None:
