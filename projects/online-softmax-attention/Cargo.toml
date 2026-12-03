@@ -1,0 +1,16 @@
+[package]
+name = "online-softmax-attention"
+version = "0.1.0"
+edition = "2021"
+description = "Memory-bounded tiled CPU scaled dot-product attention reference"
+license = "MIT"
+
+[lib]
+name = "online_softmax_attention"
+path = "src/lib.rs"
+
+[[bin]]
+name = "online-softmax-attention"
+path = "src/main.rs"
+
+[dependencies]
