@@ -1,30 +1,55 @@
 use dns_cache_policy_engine::{replay_jsonl, Config};
-use std::{
-    env, fs,
-    io::{self, Read},
-};
+use std::{env, fs, io, io::Read, process};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let value = |flag: &str, default: &str| -> Result<String, Box<dyn std::error::Error>> {
-        Ok(args
-            .windows(2)
-            .find(|pair| pair[0] == flag)
-            .map(|pair| pair[1].clone())
-            .unwrap_or_else(|| default.into()))
-    };
-    let input = if let Some(path) = args.windows(2).find(|pair| pair[0] == "--input") {
-        fs::read_to_string(&path[1])?
-    } else {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        text
-    };
-    let config = Config {
-        capacity: value("--capacity", "1024")?.parse()?,
-        max_ttl: value("--max-ttl", "86400")?.parse()?,
-        max_negative_ttl: value("--max-negative-ttl", "3600")?.parse()?,
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Option<String>, Config), String> {
+    let mut input = None;
+    let mut config = Config::default();
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--input" if input.is_none() => input = Some(value),
+            "--capacity" => {
+                config.capacity = value
+                    .parse()
+                    .map_err(|error| format!("invalid --capacity: {error}"))?;
+            }
+            "--max-ttl" => {
+                config.max_ttl = value
+                    .parse()
+                    .map_err(|error| format!("invalid --max-ttl: {error}"))?;
+            }
+            "--max-negative-ttl" => {
+                config.max_negative_ttl = value
+                    .parse()
+                    .map_err(|error| format!("invalid --max-negative-ttl: {error}"))?;
+            }
+            "--input" => return Err("--input may only be supplied once".into()),
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    Ok((input, config))
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let (input_path, config) = parse_args(env::args().skip(1))?;
+    let input = match input_path.as_deref() {
+        Some(path) if path != "-" => fs::read_to_string(path)?,
+        _ => {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input)?;
+            input
+        }
     };
     println!("{}", replay_jsonl(&input, config)?);
     Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        process::exit(2);
+    }
 }

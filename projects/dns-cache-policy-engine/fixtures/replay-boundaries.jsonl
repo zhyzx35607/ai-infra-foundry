@@ -1,0 +1,12 @@
+{"op":"insert","key":{"name":"A.example.","rr_type":"a","class":"in"},"value":{"kind":"positive","records":["192.0.2.1"],"ttl":2}}
+{"op":"insert","key":{"name":"b.example","rr_type":"A","class":"IN"},"value":{"kind":"positive","records":["192.0.2.2"],"ttl":20}}
+{"op":"lookup","key":{"name":"a.EXAMPLE","rr_type":"A","class":"IN"}}
+{"op":"advance","by":2}
+{"op":"lookup","key":{"name":"a.example","rr_type":"A","class":"IN"}}
+{"op":"insert","key":{"name":"c.example","rr_type":"A","class":"IN"},"value":{"kind":"negative","rcode":"nxdomain","soa_ttl":12,"soa_minimum":6}}
+{"op":"advance","by":4}
+{"op":"lookup","key":{"name":"c.example","rr_type":"A","class":"IN"}}
+{"op":"lookup","key":{"name":"b.example","rr_type":"A","class":"IN"}}
+{"op":"insert","key":{"name":"d.example","rr_type":"A","class":"IN"},"value":{"kind":"positive","records":["192.0.2.4"],"ttl":20}}
+{"op":"insert","key":{"name":"e.example","rr_type":"A","class":"IN"},"value":{"kind":"positive","records":["192.0.2.5"],"ttl":20}}
+{"op":"lookup","key":{"name":"b.example","rr_type":"A","class":"IN"}}
