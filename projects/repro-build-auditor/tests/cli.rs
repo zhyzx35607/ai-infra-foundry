@@ -22,13 +22,44 @@ fn tar_file_with_owner(path: &std::path::Path, items: &[(&str, &[u8], u64)], uid
     builder.finish().unwrap();
 }
 
+fn tar_with_root_directory(path: &std::path::Path) {
+    let file = File::create(path).unwrap();
+    let mut builder = tar::Builder::new(file);
+    let mut directory = tar::Header::new_gnu();
+    directory.set_entry_type(tar::EntryType::Directory);
+    directory.set_size(0);
+    directory.set_mode(0o755);
+    directory.set_mtime(10);
+    directory.set_uid(0);
+    directory.set_gid(0);
+    directory.set_cksum();
+    builder
+        .append_data(&mut directory, "./", std::io::empty())
+        .unwrap();
+    let mut regular = tar::Header::new_gnu();
+    regular.set_size(4);
+    regular.set_mode(0o644);
+    regular.set_mtime(10);
+    regular.set_uid(0);
+    regular.set_gid(0);
+    regular.set_cksum();
+    builder
+        .append_data(&mut regular, "./file", &b"same"[..])
+        .unwrap();
+    builder.finish().unwrap();
+}
+
 fn zip_file(path: &std::path::Path, items: &[(&str, &[u8], u8)]) {
     let mut archive = zip::ZipWriter::new(File::create(path).unwrap());
     for (name, bytes, day) in items {
         let timestamp = zip::DateTime::from_date_and_time(2024, 1, *day, 0, 0, 0).unwrap();
         let options = zip::write::SimpleFileOptions::default().last_modified_time(timestamp);
-        archive.start_file(*name, options).unwrap();
-        archive.write_all(bytes).unwrap();
+        if name.ends_with('/') {
+            archive.add_directory(*name, options).unwrap();
+        } else {
+            archive.start_file(*name, options).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
     }
     archive.finish().unwrap();
 }
@@ -74,6 +105,7 @@ fn cli_reports_order_timestamp_content_and_rejects_traversal() {
 
     let ordered = run(&before, &reordered, &[]);
     assert!(ordered.status.success());
+    assert_eq!(String::from_utf8_lossy(&ordered.stdout).lines().count(), 1);
     let ordered_report: serde_json::Value = serde_json::from_slice(&ordered.stdout).unwrap();
     assert_eq!(ordered_report["status"], "normalized-identical");
     assert_eq!(ordered_report["entries"][0]["before_order"], 0);
@@ -104,10 +136,16 @@ fn cli_reports_order_timestamp_content_and_rejects_traversal() {
     );
     let content = run(&before, &changed_content, &["--normalize-timestamps"]);
     assert!(content.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&content.stdout).unwrap()["status"],
-        "differing"
-    );
+    let content_report: serde_json::Value = serde_json::from_slice(&content.stdout).unwrap();
+    assert_eq!(content_report["status"], "differing");
+    assert_eq!(content_report["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(content_report["entries"][0]["path"], "a.txt");
+    assert!(content_report["entries"][0]["raw_different"]
+        .as_bool()
+        .unwrap());
+    assert!(content_report["entries"][0]["normalized_different"]
+        .as_bool()
+        .unwrap());
 
     let traversal = temp.path().join("traversal.tar");
     let mut raw = File::create(&traversal).unwrap();
@@ -151,7 +189,95 @@ fn directory_comparison_is_streamed_and_entry_limit_is_enforced() {
         serde_json::from_slice::<serde_json::Value>(&equal.stdout).unwrap()["status"],
         "identical"
     );
+    assert!(run(&left, &right, &["--max-entries", "1"]).status.success());
     assert!(!run(&left, &right, &["--max-entries", "0"]).status.success());
+    assert!(run(&left, &right, &["--max-expanded-bytes", "4"])
+        .status
+        .success());
+    assert!(!run(&left, &right, &["--max-expanded-bytes", "3"])
+        .status
+        .success());
+}
+
+#[test]
+fn changed_directory_entries_are_reported_as_one_jsonl_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let before = temp.path().join("before");
+    let after = temp.path().join("after");
+    fs::create_dir_all(&before).unwrap();
+    fs::create_dir_all(&after).unwrap();
+    File::create(before.join("change"))
+        .unwrap()
+        .write_all(b"old")
+        .unwrap();
+    File::create(before.join("removed"))
+        .unwrap()
+        .write_all(b"gone")
+        .unwrap();
+    File::create(after.join("change"))
+        .unwrap()
+        .write_all(b"new")
+        .unwrap();
+    File::create(after.join("added"))
+        .unwrap()
+        .write_all(b"new")
+        .unwrap();
+
+    let output = run(&before, &after, &[]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "differing");
+    assert_eq!(
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["added", "change", "removed"]
+    );
+    assert!(report["entries"][0]["before"].is_null());
+    assert!(report["entries"][0]["after"].is_object());
+    assert!(report["entries"][1]["before"].is_object());
+    assert!(report["entries"][1]["after"].is_object());
+    assert!(report["entries"][2]["before"].is_object());
+    assert!(report["entries"][2]["after"].is_null());
+}
+
+#[test]
+fn directory_and_archive_inputs_compare_after_metadata_normalization() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    let tar_archive = temp.path().join("archive.tar");
+    let zip_archive = temp.path().join("archive.zip");
+    fs::create_dir(&directory).unwrap();
+    File::create(directory.join("file"))
+        .unwrap()
+        .write_all(b"same")
+        .unwrap();
+    tar_with_root_directory(&tar_archive);
+    zip_file(&zip_archive, &[("./", b"", 1), ("./file", b"same", 1)]);
+
+    for archive in [&tar_archive, &zip_archive] {
+        let output = run(
+            &directory,
+            archive,
+            &["--normalize-timestamps", "--normalize-ownership"],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "normalized-identical");
+        assert_eq!(report["entries"].as_array().unwrap().len(), 1);
+        assert!(report["entries"][0]["raw_different"].as_bool().unwrap());
+        assert!(!report["entries"][0]["normalized_different"]
+            .as_bool()
+            .unwrap());
+    }
 }
 
 #[test]
@@ -166,6 +292,9 @@ fn cli_rejects_malformed_archives_and_expanded_size_overflow() {
         .unwrap();
 
     assert!(!run(&valid, &malformed, &[]).status.success());
+    assert!(run(&valid, &valid, &["--max-expanded-bytes", "7"])
+        .status
+        .success());
     assert!(!run(&valid, &valid, &["--max-expanded-bytes", "6"])
         .status
         .success());
@@ -194,8 +323,17 @@ fn zip_entries_report_normalized_metadata_and_enforce_archive_limits() {
             ["timestamp"],
         1704067200
     );
+    assert!(run(&before, &before, &["--max-expanded-bytes", "4"])
+        .status
+        .success());
+    assert!(!run(&before, &before, &["--max-expanded-bytes", "3"])
+        .status
+        .success());
     assert!(!run(&before, &traversal, &[]).status.success());
     assert!(!run(&many_entries, &before, &["--max-entries", "1"])
+        .status
+        .success());
+    assert!(run(&many_entries, &before, &["--max-entries", "2"])
         .status
         .success());
 }

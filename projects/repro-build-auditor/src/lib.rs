@@ -173,13 +173,19 @@ fn load_archive(path: &Path, limits: &Limits) -> io::Result<Artifact> {
 
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(zip_error)?;
-            let name = safe_name(entry.name(), limits.max_path_bytes)?;
+            let is_dir = entry.is_dir();
+            let name = if is_dir {
+                safe_name_allow_root(entry.name(), limits.max_path_bytes)?
+            } else {
+                Some(safe_name(entry.name(), limits.max_path_bytes)?)
+            };
             if entry.is_symlink() {
                 return Err(invalid("archive contains a non-regular file"));
             }
-            if entry.is_dir() {
+            if is_dir {
                 continue;
             }
+            let name = name.expect("regular file paths cannot be archive roots");
             let mode = entry.unix_mode().unwrap_or_default() & 0o170000;
             if !entry.is_file() || (mode != 0 && mode != 0o100000) {
                 return Err(invalid("archive contains a non-regular file"));
@@ -233,10 +239,16 @@ fn load_archive(path: &Path, limits: &Limits) -> io::Result<Artifact> {
                 .to_str()
                 .ok_or_else(|| invalid("archive path is not valid UTF-8"))?
                 .to_owned();
-            let name = safe_name(&raw_path, limits.max_path_bytes)?;
-            if entry.header().entry_type().is_dir() {
+            let is_dir = entry.header().entry_type().is_dir();
+            let name = if is_dir {
+                safe_name_allow_root(&raw_path, limits.max_path_bytes)?
+            } else {
+                Some(safe_name(&raw_path, limits.max_path_bytes)?)
+            };
+            if is_dir {
                 continue;
             }
+            let name = name.expect("regular file paths cannot be archive roots");
             if !entry.header().entry_type().is_file() {
                 return Err(invalid("archive contains a non-regular file"));
             }
@@ -451,6 +463,10 @@ fn digest_reader(
 }
 
 fn safe_name(name: &str, max_bytes: usize) -> io::Result<String> {
+    safe_name_allow_root(name, max_bytes)?.ok_or_else(|| invalid("empty entry path"))
+}
+
+fn safe_name_allow_root(name: &str, max_bytes: usize) -> io::Result<Option<String>> {
     if name.len() > max_bytes {
         return Err(invalid("path length limit exceeded"));
     }
@@ -471,9 +487,16 @@ fn safe_name(name: &str, max_bytes: usize) -> io::Result<String> {
         }
     }
     if components.is_empty() {
+        if !portable.is_empty()
+            && portable
+                .split('/')
+                .all(|part| part.is_empty() || part == ".")
+        {
+            return Ok(None);
+        }
         return Err(invalid("empty entry path"));
     }
-    Ok(components.join("/"))
+    Ok(Some(components.join("/")))
 }
 
 fn insert_unique(artifact: &mut Artifact, entry: Entry) -> io::Result<()> {

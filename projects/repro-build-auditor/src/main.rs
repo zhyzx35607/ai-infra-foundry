@@ -22,7 +22,7 @@ struct Args {
     #[arg(
         long,
         default_value_t = 100_000,
-        help = "Maximum number of archive entries or directory files per input"
+        help = "Maximum number of archive entries or directory entries per input"
     )]
     max_entries: usize,
     #[arg(
