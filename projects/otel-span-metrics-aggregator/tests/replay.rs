@@ -108,3 +108,36 @@ fn update_policy_accepts_late_spans_in_still_open_windows() {
         2
     );
 }
+
+#[test]
+fn update_policy_reports_late_spans_that_arrive_after_all_target_windows_closed() {
+    let mut engine = SpanMetricsEngine::new(EngineConfig {
+        window: WindowConfig {
+            size_nanos: 10,
+            slide_nanos: 10,
+            allowed_lateness_nanos: 5,
+            late_policy: LatePolicy::Update,
+        },
+        ..EngineConfig::default()
+    })
+    .expect("window configuration is valid");
+    let mut decoder = SpanDecoder::new(DecoderLimits::default());
+    let spans = decoder.feed(
+        br#"{"traceId":"t1","spanId":"s1","name":"current","serviceName":"api","startTimeUnixNano":"24","endTimeUnixNano":"25"}
+{"traceId":"t2","spanId":"s2","name":"expired","serviceName":"api","startTimeUnixNano":"5","endTimeUnixNano":"6"}"#,
+    );
+    for result in spans {
+        engine
+            .process_span(result.expect("span is valid"))
+            .expect("engine is open");
+    }
+    engine.finish();
+
+    let report = engine.report();
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "late_span_dropped"));
+    assert_eq!(report.windows.len(), 1);
+    assert_eq!(report.windows[0].metrics.series[0].metrics.requests, 1);
+}

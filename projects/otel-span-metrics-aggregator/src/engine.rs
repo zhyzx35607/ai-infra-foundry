@@ -134,8 +134,14 @@ impl SpanMetricsEngine {
             .windows
             .observe(event_time_nanos)
             .map_err(|_| EngineError::Finished)?;
+        let assigned_windows = if update.accepted {
+            self.windows.assign(event_time_nanos)
+        } else {
+            Vec::new()
+        };
         if update.late {
-            let code = if update.accepted {
+            let applied = !assigned_windows.is_empty();
+            let code = if applied {
                 "late_span_updated"
             } else {
                 "late_span_dropped"
@@ -143,10 +149,11 @@ impl SpanMetricsEngine {
             self.diagnostics.push(EngineDiagnostic {
                 line: None,
                 code: code.to_owned(),
-                message: if update.accepted {
+                message: if applied {
                     "late span was applied to windows that remain open".to_owned()
                 } else {
-                    "late span was rejected by the configured policy".to_owned()
+                    "late span was rejected by policy or no longer belongs to an open window"
+                        .to_owned()
                 },
                 span_id: Some(span.span_id.clone()),
                 event_time_nanos: Some(event_time_nanos),
@@ -154,24 +161,21 @@ impl SpanMetricsEngine {
             });
         }
 
-        if update.accepted {
-            let bounds = self.windows.assign(event_time_nanos);
-            for window in bounds {
-                let accumulator = self.accumulators.entry(window).or_insert_with(|| {
-                    MetricAccumulator::new(
-                        self.config.max_series_per_window,
-                        self.config.histogram_bounds_seconds.clone(),
-                    )
-                });
-                accumulator.record_span(&span);
-                Self::record_dependency(
-                    &mut self.dependency_state,
-                    self.dependency_capacity,
-                    window,
-                    accumulator,
-                    &span,
-                );
-            }
+        for window in assigned_windows {
+            let accumulator = self.accumulators.entry(window).or_insert_with(|| {
+                MetricAccumulator::new(
+                    self.config.max_series_per_window,
+                    self.config.histogram_bounds_seconds.clone(),
+                )
+            });
+            accumulator.record_span(&span);
+            Self::record_dependency(
+                &mut self.dependency_state,
+                self.dependency_capacity,
+                window,
+                accumulator,
+                &span,
+            );
         }
 
         self.finalize_ready_windows();

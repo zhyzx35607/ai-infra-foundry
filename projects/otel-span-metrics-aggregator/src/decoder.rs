@@ -53,6 +53,10 @@ pub struct SpanDecoder {
     buffer: Vec<u8>,
     current_line: usize,
     discarding_oversize_frame: bool,
+    discarding_json: bool,
+    discard_depth: usize,
+    discard_in_string: bool,
+    discard_escape: bool,
 }
 
 impl SpanDecoder {
@@ -64,6 +68,10 @@ impl SpanDecoder {
             buffer: Vec::new(),
             current_line: 1,
             discarding_oversize_frame: false,
+            discarding_json: false,
+            discard_depth: 0,
+            discard_in_string: false,
+            discard_escape: false,
         }
     }
 
@@ -74,16 +82,27 @@ impl SpanDecoder {
 
         while offset < bytes.len() {
             if self.discarding_oversize_frame {
-                if let Some(newline) = bytes[offset..].iter().position(|byte| *byte == b'\n') {
-                    self.current_line += 1;
-                    offset += newline + 1;
-                    self.discarding_oversize_frame = false;
+                if self.discarding_json {
+                    while offset < bytes.len() && self.discarding_oversize_frame {
+                        let byte = bytes[offset];
+                        offset += 1;
+                        self.current_line += usize::from(byte == b'\n');
+                        if self.consume_discarded_json_byte(byte) {
+                            self.discarding_json = false;
+                            self.discarding_oversize_frame = false;
+                        }
+                    }
+                    if self.discarding_oversize_frame {
+                        return output;
+                    }
                 } else {
-                    self.current_line += bytes[offset..]
-                        .iter()
-                        .filter(|byte| **byte == b'\n')
-                        .count();
-                    return output;
+                    if let Some(newline) = bytes[offset..].iter().position(|byte| *byte == b'\n') {
+                        self.current_line += 1;
+                        offset += newline + 1;
+                        self.discarding_oversize_frame = false;
+                    } else {
+                        return output;
+                    }
                 }
                 continue;
             }
@@ -94,8 +113,7 @@ impl SpanDecoder {
                 .saturating_sub(self.buffer.len());
             if available == 0 {
                 output.push(Err(self.oversize_diagnostic()));
-                self.discard_buffer();
-                self.discarding_oversize_frame = true;
+                self.begin_oversize_discard();
                 continue;
             }
 
@@ -107,8 +125,7 @@ impl SpanDecoder {
 
             if self.buffer.len() == self.limits.max_frame_bytes && offset < bytes.len() {
                 output.push(Err(self.oversize_diagnostic()));
-                self.discard_buffer();
-                self.discarding_oversize_frame = true;
+                self.begin_oversize_discard();
             }
         }
 
@@ -120,14 +137,20 @@ impl SpanDecoder {
         let mut output = self.consume_complete_documents();
         self.consume_leading_whitespace();
         if !self.buffer.is_empty() {
-            output.push(Err(DecoderDiagnostic::new(
-                self.current_line,
-                "incomplete_json",
-                "input ended before the JSON document was complete",
-            )));
-            self.buffer.clear();
+            if self.buffer.len() == self.limits.max_frame_bytes {
+                output.push(Err(self.oversize_diagnostic()));
+                self.discard_buffer();
+            } else {
+                output.push(Err(DecoderDiagnostic::new(
+                    self.current_line,
+                    "incomplete_json",
+                    "input ended before the JSON document was complete",
+                )));
+                self.buffer.clear();
+            }
         }
         self.discarding_oversize_frame = false;
+        self.discarding_json = false;
         output
     }
 
@@ -136,10 +159,63 @@ impl SpanDecoder {
             self.current_line,
             "frame_too_large",
             format!(
-                "JSON document exceeds the {} byte limit",
+                "JSON document reached or exceeded the {} byte limit",
                 self.limits.max_frame_bytes
             ),
         )
+    }
+
+    fn begin_oversize_discard(&mut self) {
+        self.discarding_oversize_frame = true;
+        self.discarding_json = false;
+        self.discard_depth = 0;
+        self.discard_in_string = false;
+        self.discard_escape = false;
+
+        let mut started = false;
+        for index in 0..self.buffer.len() {
+            let byte = self.buffer[index];
+            if !started {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                if !matches!(byte, b'{' | b'[') {
+                    break;
+                }
+                started = true;
+                self.discarding_json = true;
+            }
+            if self.consume_discarded_json_byte(byte) {
+                self.discarding_json = false;
+                self.discarding_oversize_frame = false;
+                break;
+            }
+        }
+        self.discard_buffer();
+    }
+
+    fn consume_discarded_json_byte(&mut self, byte: u8) -> bool {
+        if self.discard_in_string {
+            if self.discard_escape {
+                self.discard_escape = false;
+            } else if byte == b'\\' {
+                self.discard_escape = true;
+            } else if byte == b'"' {
+                self.discard_in_string = false;
+            }
+            return false;
+        }
+
+        match byte {
+            b'"' => self.discard_in_string = true,
+            b'{' | b'[' => self.discard_depth += 1,
+            b'}' | b']' => {
+                self.discard_depth = self.discard_depth.saturating_sub(1);
+                return self.discard_depth == 0;
+            }
+            _ => {}
+        }
+        false
     }
 
     fn consume_complete_documents(&mut self) -> Vec<Result<Span, DecoderDiagnostic>> {
@@ -888,5 +964,22 @@ mod tests {
         let mut decoder = decoder();
         let bad = decoder.feed(br#"{"traceId":"t","spanId":"s","name":"x","startTimeUnixNano":"20","endTimeUnixNano":"10"}"#);
         assert_eq!(bad[0].as_ref().unwrap_err().code, "negative_duration");
+    }
+
+    #[test]
+    fn skips_an_oversized_multiline_document_without_losing_the_next_record() {
+        let mut decoder = SpanDecoder::new(DecoderLimits {
+            max_frame_bytes: 128,
+            ..DecoderLimits::default()
+        });
+        let input = format!(
+            "{{\n  \"large\": \"{}\",\n  \"nested\": [{{\"value\": 1}}]\n}}\n{{\"traceId\":\"t\",\"spanId\":\"s\",\"name\":\"x\",\"startTimeUnixNano\":\"1\",\"endTimeUnixNano\":\"2\"}}\n",
+            "x".repeat(200)
+        );
+
+        let output = decoder.feed(input.as_bytes());
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].as_ref().unwrap_err().code, "frame_too_large");
+        assert_eq!(output[1].as_ref().unwrap().span_id, "s");
     }
 }
