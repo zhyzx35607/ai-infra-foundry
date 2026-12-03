@@ -1,25 +1,35 @@
-# Regex Automaton Analyzer
+# Regular-Expression Automaton Analyzer
 
-This bounded analyzer estimates Thompson NFA size and reachable subset-construction DFA states before deployment. It does not match input strings.
+This bounded analyzer parses a documented regular-expression subset, builds a Thompson NFA, and explores reachable DFA subsets before a pattern is deployed. It reports exact NFA state and transition counts and either an exact DFA subset count or a lower bound when a configured limit stops expansion.
 
 ## Supported syntax
 
-The parser accepts UTF-8 literals, concatenation, `|`, capturing groups, character classes, escaped metacharacters, `\d`, `\w`, `\s` and their uppercase complements, `\n`, `\r`, `\t`, and `*`, `+`, `?`, `{m}`, `{m,n}`, `{m,}`. Repetition bounds are limited to 1,000 and patterns to 16 KiB. Dot, anchors, lookaround, backreferences, and other escapes produce unsupported-syntax diagnostics with UTF-8 byte offsets.
+The parser accepts UTF-8 literals, concatenation, alternation with `|`, capturing groups, and character classes. Groups affect the recognized language only. Capture values are not modeled. Character classes support ranges and a leading `^` for complement, as in `[a-z]` and `[^0-9]`.
 
-The DFA estimator treats all character-consuming transitions as one alphabet class. This yields a bounded structural estimate for the accepted grammar, rather than character-by-character language equivalence for overlapping classes.
+Quantifiers are `*`, `+`, `?`, `{m}`, `{m,n}`, and `{m,}`. A backslash before a non-alphanumeric character makes that character literal. The supported control escapes are `\n`, `\r`, `\t`, `\0`, and `\xHH` with two hexadecimal digits. Other alphanumeric escapes, dot, anchors, lookaround, inline flags, backreferences, and lazy or possessive quantifier modifiers are reported as unsupported syntax with zero-based UTF-8 byte offsets.
+
+Malformed expressions include a parse-error byte offset. Unsupported constructs produce a report without automaton counts, because their semantics are outside the documented subset.
+
+## Bounds and estimates
+
+Patterns are limited to 16 KiB, group nesting to 256, each repetition bound to 256, and Thompson NFAs to 50,000 states. Character partitioning and subset expansion also have fixed work budgets. These limits keep parsing and analysis bounded even when a pattern requests large repetition expansions.
+
+The DFA estimator partitions Unicode scalar values by the NFA character-edge signatures, so overlapping and negated character classes retain their exact symbolic behavior. It includes the empty subset when a character can transition to no NFA state. `states` is the number of subsets retained. When expansion discovers a new subset beyond `--state-cap`, it stops immediately and reports `lower_bound` as at least one more than the cap. A complete result has an exact count.
+
+The subset estimate measures automaton state growth. It does not predict backtracking-engine runtime on a particular input.
 
 ## Run
 
-```text
-cargo run --offline -- '(a|b)*a(a|b){8}'
-cargo run --offline -- --state-cap 16 '(a|b)*a(a|b){12}'
+```sh
+cargo run --offline --manifest-path projects/regex-automaton-analyzer/Cargo.toml -- '(a|b)*a(a|b){7}'
+cargo run --offline --manifest-path projects/regex-automaton-analyzer/Cargo.toml -- --state-cap 16 '(a|b)*a(a|b){7}'
 ```
 
-The CLI emits one deterministic JSON report. `dfa_states` is the number of discovered subsets. `cap_reached` indicates expansion stopped at the cap. Unsupported patterns have null NFA counts and list each unsupported construct and its source offset.
+The CLI emits one deterministic JSON object on stdout. Use `--pattern REGEX` when an option-like pattern needs an explicit value, or `--` before a positional pattern beginning with `-`. The default DFA state cap is 4,096. The accepted range is 1 through 1,000,000.
 
 ## Verify
 
-```text
-cargo test --offline
-cargo clippy --offline --all-targets -- -D warnings
+```sh
+cargo test --manifest-path projects/regex-automaton-analyzer/Cargo.toml --offline
+cargo clippy --manifest-path projects/regex-automaton-analyzer/Cargo.toml --offline --all-targets --all-features -- -D warnings
 ```

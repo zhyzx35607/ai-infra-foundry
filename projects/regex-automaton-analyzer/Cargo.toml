@@ -2,6 +2,13 @@
 name = "regex-automaton-analyzer"
 version = "0.1.0"
 edition = "2021"
+description = "Bounded Thompson-NFA and subset-DFA growth analyzer for regular expressions"
+license = "MIT"
 
-[dependencies]
+[lib]
+name = "regex_automaton_analyzer"
+
+[[bin]]
+name = "regex-automaton-analyzer"
+path = "src/main.rs"
 
