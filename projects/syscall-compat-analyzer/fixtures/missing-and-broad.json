@@ -1,0 +1,10 @@
+{
+  "application": "demo-service",
+  "requirements": ["read", "write"],
+  "targets": [{
+    "name": "linux-x86_64",
+    "architecture": "x86_64",
+    "kernel_profile": "linux-6.8",
+    "rules": ["read", "ptrace"]
+  }]
+}

@@ -1,0 +1,18 @@
+{
+  "application": "image-worker",
+  "requirements": ["read", "write", "openat2", "fstatat64", "sendmsg"],
+  "targets": [
+    {
+      "name": "debian-amd64",
+      "architecture": "x86_64",
+      "kernel_profile": "linux-6.8",
+      "rules": ["read", "write", "newfstatat", "sendmsg", "openat"]
+    },
+    {
+      "name": "alpine-arm64",
+      "architecture": "aarch64",
+      "kernel_profile": "linux-6.4",
+      "rules": ["63", "64", "79", "211", "openat2"]
+    }
+  ]
+}
