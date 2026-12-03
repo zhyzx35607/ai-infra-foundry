@@ -74,7 +74,7 @@ fn print_report(report: http2_flow_control_sim::Report) {
     }
     println!(
         "{}",
-        serde_json::to_string(&report).expect("report is serializable")
+        serde_json::to_string(&report.summary()).expect("summary is serializable")
     );
 }
 
@@ -87,6 +87,7 @@ fn run_sweep() -> Result<(), Box<dyn std::error::Error>> {
                 stream_window,
                 chunk_size: 2_000,
                 starvation_after: 20,
+                horizon_ticks: None,
                 seed: 0,
                 sender_policy: SenderPolicy::default(),
                 receiver_policy: ReceiverPolicy::default(),
@@ -118,7 +119,7 @@ fn run_sweep() -> Result<(), Box<dyn std::error::Error>> {
             let report = workload.simulate()?;
             println!(
                 "{connection_window},{stream_window},{},{:.6},{}",
-                report.bytes_sent, report.utilization, report.starvation_detected
+                report.sent_bytes, report.utilization, report.starvation_detected
             );
         }
     }

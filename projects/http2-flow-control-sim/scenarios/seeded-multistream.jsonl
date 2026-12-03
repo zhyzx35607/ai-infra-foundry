@@ -1,1 +1,1 @@
-{"connection_window":12000,"stream_window":6000,"chunk_size":1500,"starvation_after":6,"seed":20270105,"generated":{"stream_count":3,"min_bytes":12000,"max_bytes":18000,"max_arrival_tick":2,"stall_count":2,"max_stall_tick":8,"update_increment":3000}}
+{"connection_window":12000,"stream_window":6000,"chunk_size":1500,"starvation_after":6,"horizon_ticks":40,"seed":20270105,"receiver_policy":"immediate","generated":{"stream_count":3,"min_bytes":12000,"max_bytes":18000,"max_arrival_tick":2,"stall_count":2,"max_stall_tick":8}}
