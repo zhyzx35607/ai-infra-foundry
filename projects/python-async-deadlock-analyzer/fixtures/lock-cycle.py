@@ -1,17 +1,15 @@
 import asyncio
 
-lock = asyncio.Lock()
+first_lock = asyncio.Lock()
+second_lock = asyncio.Lock()
 
+async def alpha(first, second):
+    async with first:
+        await second.acquire()
 
-async def alpha():
-    async with lock:
-        await beta_task
+async def beta(first, second):
+    async with second:
+        await first.acquire()
 
-
-async def beta():
-    async with lock:
-        await alpha_task
-
-
-alpha_task = asyncio.create_task(alpha())
-beta_task = asyncio.create_task(beta())
+alpha_task = asyncio.create_task(alpha(first_lock, second_lock))
+beta_task = asyncio.create_task(beta(first_lock, second_lock))
