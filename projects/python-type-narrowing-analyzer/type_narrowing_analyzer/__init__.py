@@ -1,5 +1,4 @@
-"""Focused static analysis of Python union type narrowing."""
+"""Conservative Python narrowing analyzer."""
+from .analyzer import analyze_source, scan_paths
 
-from .analyzer import analyze
-
-__all__ = ["analyze"]
+__all__ = ["analyze_source", "scan_paths"]

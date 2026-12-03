@@ -1,50 +1,37 @@
-from type_narrowing_analyzer import analyze
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from type_narrowing_analyzer import analyze_source
 
 
-def test_isinstance_narrowing_makes_branch_access_safe():
-    source = """
-class Cat:
-    meow: str
-class Dog:
-    bark: str
-def speak(pet: Cat | Dog):
-    if isinstance(pet, Cat):
-        pet.meow
-    else:
-        pet.bark
-"""
-    assert analyze(source) == []
+def rules(source: str) -> list[str]:
+    return [item["rule_id"] for item in analyze_source(source)["findings"]]
 
 
-def test_join_and_match_report_unsafe_access_and_uncovered_member():
-    source = """
-class Cat:
-    meow: str
-class Dog:
-    bark: str
-class Bird:
-    chirp: str
-def inspect(pet: Cat | Dog | Bird, flag: bool):
-    if flag:
-        pet = Cat()
-    pet.meow
-    match pet:
-        case Cat():
-            pet.meow
-        case Dog():
-            pet.bark
-"""
-    diagnostics = analyze(source)
-    assert [(item.code, item.line) for item in diagnostics] == [
-        ("unsafe-member-access", 11),
-        ("non-exhaustive-match", 12),
-    ]
-    assert diagnostics[0].inferred_type == "Bird | Cat | Dog"
-    assert diagnostics[1].inferred_type == "Bird"
+def test_proves_type_literal_and_termination_contradictions():
+    source = (Path(__file__).parent / "fixtures" / "proven.py").read_text()
+    result = analyze_source(source, "proven.py")
+    found = result["findings"]
+    assert {"TN100", "TN101", "TN102"} <= {item["rule_id"] for item in found}
+    assert all(item["file"] == "proven.py" and item["line"] > 0 and item["column"] >= 0 for item in found)
 
 
-def test_unsupported_loop_is_reported_and_syntax_errors_are_located():
-    diagnostics = analyze("while True:\n    pass\n")
-    assert diagnostics[0].code == "unsupported-syntax"
-    syntax = analyze("if:\n")
-    assert (syntax[0].code, syntax[0].line, syntax[0].column) == ("syntax-error", 1, 3)
+def test_dynamic_calls_and_unsupported_flow_suppress_unsound_claims():
+    source = (Path(__file__).parent / "fixtures" / "uncertain.py").read_text()
+    result = analyze_source(source)
+    assert not any(item["rule_id"] == "TN101" for item in result["findings"])
+    assert {item["kind"] for item in result["diagnostics"]} == {"unknown-flow"}
+
+
+def test_boolean_composition_and_none_narrowing():
+    source = '''\ndef f(x):\n    if x is None or isinstance(x, int):\n        if x is not None and not isinstance(x, (str, float, bool, bytes, list, dict, tuple, set, complex, type, object)):\n            return 1\n    if x is None:\n        if x is not None:\n            return 2\n'''
+    result = analyze_source(source)
+    assert "TN101" in [f["rule_id"] for f in result["findings"]]
+
+
+def test_source_size_limit_is_explicit():
+    result = analyze_source("x = 1\n" * 200_000)
+    assert result["findings"] == []
+    assert result["diagnostics"][0]["kind"] == "unknown-flow"
