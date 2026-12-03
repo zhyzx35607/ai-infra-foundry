@@ -329,6 +329,12 @@ fn zip_entries_report_normalized_metadata_and_enforce_archive_limits() {
     assert!(!run(&before, &before, &["--max-expanded-bytes", "3"])
         .status
         .success());
+    assert!(run(&before, &before, &["--max-path-bytes", "8"])
+        .status
+        .success());
+    assert!(!run(&before, &before, &["--max-path-bytes", "7"])
+        .status
+        .success());
     assert!(!run(&before, &traversal, &[]).status.success());
     assert!(!run(&many_entries, &before, &["--max-entries", "1"])
         .status
