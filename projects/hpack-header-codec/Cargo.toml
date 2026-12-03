@@ -1,0 +1,14 @@
+[package]
+name = "hpack-header-codec"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "hpack_header_codec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hpack-header-codec"
+path = "src/main.rs"
+
+[dependencies]
