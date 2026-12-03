@@ -1,0 +1,16 @@
+[package]
+name = "rolling-delta-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Streaming rsync-inspired binary delta synchronizer"
+
+[lib]
+name = "rdsync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rolling-delta-sync"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
