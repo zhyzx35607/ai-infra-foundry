@@ -1,0 +1,4 @@
+{"type":"config","workers":1,"quantum":2,"capacity":4,"per_tenant_capacity":4,"drop_if_deadline_missed":false}
+{"type":"tenant","tenant":"deadline","weight":1}
+{"type":"arrival","at":0,"id":"on-time","tenant":"deadline","cost":2,"deadline":2}
+{"type":"arrival","at":0,"id":"late","tenant":"deadline","cost":3,"deadline":4}

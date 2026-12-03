@@ -22,9 +22,12 @@ Run the simulator with:
 ```sh
 cargo run --manifest-path projects/raft-snapshot-installer/Cargo.toml -- \
   simulate projects/raft-snapshot-installer/fixtures/snapshot.json \
-  --interrupt-after 3 --resume --json
+  --interrupt-after 3 --json
+cargo run --manifest-path projects/raft-snapshot-installer/Cargo.toml -- \
+  simulate projects/raft-snapshot-installer/fixtures/snapshot.json \
+  --resume --json
 ```
 
 The fixture contains `last_included_index`, `last_included_term`, optional `chunk_size`, and a
-JSON `state` value. The simulator writes its durable transfer state next to the fixture in
-`.snapshot-installer-state/` so a run without `--resume` can be continued later.
+JSON `state` value. The first command leaves a durable partial transfer. The second resumes it
+from `.snapshot-installer-state/` next to the fixture and publishes the completed snapshot.

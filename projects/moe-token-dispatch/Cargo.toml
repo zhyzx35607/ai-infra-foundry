@@ -1,0 +1,16 @@
+[package]
+name = "moe-token-dispatch"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic, capacity-aware mixture-of-experts token dispatch"
+license = "MIT"
+
+[lib]
+name = "moe_token_dispatch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moe-token-dispatch"
+path = "src/main.rs"
+
+[dependencies]

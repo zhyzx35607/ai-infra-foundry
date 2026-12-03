@@ -83,21 +83,27 @@ impl SnapshotReceiver {
                     self.quarantine_stage(&stage, "unsafe-stage-path")?;
                     return Err(error);
                 }
-                let existing = match read_manifest(&stage.join(MANIFEST_FILE)) {
-                    Ok(existing) => existing,
-                    Err(error) => {
-                        self.quarantine_stage(&stage, "invalid-manifest")?;
-                        return Err(error);
+                let manifest_path = stage.join(MANIFEST_FILE);
+                if !exists_nofollow(&manifest_path)? {
+                    // A crash before the manifest's atomic rename leaves no acknowledged state.
+                    self.quarantine_stage(&stage, "incomplete-initialization")?;
+                } else {
+                    let existing = match read_manifest(&manifest_path) {
+                        Ok(existing) => existing,
+                        Err(error) => {
+                            self.quarantine_stage(&stage, "invalid-manifest")?;
+                            return Err(error);
+                        }
+                    };
+                    if existing != *manifest {
+                        self.quarantine_stage(&stage, "manifest-conflict")?;
+                        return Err(ReceiverError::invalid(
+                            "staged snapshot ID is already bound to a different manifest",
+                        ));
                     }
-                };
-                if existing != *manifest {
-                    self.quarantine_stage(&stage, "manifest-conflict")?;
-                    return Err(ReceiverError::invalid(
-                        "staged snapshot ID is already bound to a different manifest",
-                    ));
+                    self.recover_stage(manifest, &stage)?;
+                    return Ok(true);
                 }
-                self.recover_stage(manifest, &stage)?;
-                return Ok(true);
             }
 
             fs::create_dir(&stage)?;
@@ -966,5 +972,55 @@ mod tests {
         assert!(receiver.begin(&manifest).is_err());
         let quarantine_count = fs::read_dir(temp.0.join("quarantine")).unwrap().count();
         assert_eq!(quarantine_count, 1);
+    }
+
+    #[test]
+    fn incomplete_stage_initialization_is_restarted() {
+        let temp = TempRoot::new();
+        let receiver = SnapshotReceiver::open(&temp.0).unwrap();
+        let (manifest, _) = chunks_from_bytes(b"restart initialization", 4, 2, 5).unwrap();
+        fs::create_dir(receiver.stage_path(&manifest.snapshot_id)).unwrap();
+        drop(receiver);
+
+        let receiver = SnapshotReceiver::open(&temp.0).unwrap();
+        assert!(!receiver.begin(&manifest).unwrap());
+        assert_eq!(receiver.received_count(&manifest.snapshot_id).unwrap(), 0);
+        assert_eq!(fs::read_dir(temp.0.join("quarantine")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publishes_a_durable_snapshot_directory_after_restart() {
+        let temp = TempRoot::new();
+        let receiver = SnapshotReceiver::open(&temp.0).unwrap();
+        let payload = b"complete directory survived before pointer commit";
+        let (manifest, chunks) = chunks_from_bytes(payload, 8, 3, 9).unwrap();
+        receiver.begin(&manifest).unwrap();
+        for chunk in &chunks {
+            receiver.receive_chunk(chunk).unwrap();
+        }
+
+        let published = temp.0.join("published");
+        let candidate = unique_temp_path(&published, "candidate");
+        fs::create_dir(&candidate).unwrap();
+        receiver
+            .assemble_candidate(
+                &manifest,
+                &receiver.stage_path(&manifest.snapshot_id),
+                &candidate,
+            )
+            .unwrap();
+        fs::rename(&candidate, published.join(&manifest.snapshot_id)).unwrap();
+        sync_dir(&published).unwrap();
+        drop(receiver);
+
+        let receiver = SnapshotReceiver::open(&temp.0).unwrap();
+        assert_eq!(
+            receiver.install(&manifest.snapshot_id).unwrap(),
+            InstallOutcome::Installed
+        );
+        assert_eq!(
+            receiver.installed_status().unwrap(),
+            Some((8, 3, manifest.digest))
+        );
     }
 }

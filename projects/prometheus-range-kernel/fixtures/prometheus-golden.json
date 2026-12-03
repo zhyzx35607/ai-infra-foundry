@@ -1,0 +1,122 @@
+{
+  "prometheus_version": "2.55.0",
+  "prometheus_source": "https://github.com/prometheus/prometheus/blob/v2.55.0/promql/functions.go",
+  "generation": "Expected values use the v2.55.0 float extrapolatedRate, instantValue, and last_over_time equations. Mixed stale markers are omitted from float samples. A stale-only window's absent PromQL vector element is represented as stale_series.",
+  "absolute_tolerance": 1e-12,
+  "relative_tolerance": 1e-12,
+  "cases": [
+    {
+      "name": "counter-reset-rate",
+      "function": "rate",
+      "range_ms": 3000,
+      "evaluation_ms": 3000,
+      "labels": {"__name__": "requests_total", "case": "reset"},
+      "samples": [
+        {"timestamp_ms": 0, "value": 10.0},
+        {"timestamp_ms": 1000, "value": 15.0},
+        {"timestamp_ms": 2000, "value": 3.0},
+        {"timestamp_ms": 3000, "value": 8.0}
+      ],
+      "expected": {"value": 4.0}
+    },
+    {
+      "name": "counter-reset-increase",
+      "function": "increase",
+      "range_ms": 3000,
+      "evaluation_ms": 3000,
+      "labels": {"__name__": "requests_total", "case": "reset"},
+      "samples": [
+        {"timestamp_ms": 0, "value": 10.0},
+        {"timestamp_ms": 1000, "value": 15.0},
+        {"timestamp_ms": 2000, "value": 3.0},
+        {"timestamp_ms": 3000, "value": 8.0}
+      ],
+      "expected": {"value": 12.0}
+    },
+    {
+      "name": "scrape-gap-rate",
+      "function": "rate",
+      "range_ms": 61000,
+      "evaluation_ms": 60000,
+      "labels": {"__name__": "queue_depth", "case": "scrape-gap"},
+      "samples": [
+        {"timestamp_ms": 0, "value": 3.0},
+        {"timestamp_ms": 15000, "value": 6.0},
+        {"timestamp_ms": 45000, "value": 12.0}
+      ],
+      "expected": {"value": 0.2}
+    },
+    {
+      "name": "left-open-boundary-delta",
+      "function": "delta",
+      "range_ms": 10000,
+      "evaluation_ms": 10000,
+      "labels": {"__name__": "temperature", "case": "boundary"},
+      "samples": [
+        {"timestamp_ms": 0, "value": 100.0},
+        {"timestamp_ms": 5000, "value": 5.0},
+        {"timestamp_ms": 10000, "value": 10.0}
+      ],
+      "expected": {"value": 10.0}
+    },
+    {
+      "name": "irate-counter-reset",
+      "function": "irate",
+      "range_ms": 2000,
+      "evaluation_ms": 2000,
+      "labels": {"__name__": "requests_total", "case": "irate-reset"},
+      "samples": [
+        {"timestamp_ms": 1000, "value": 100.0},
+        {"timestamp_ms": 2000, "value": 3.0}
+      ],
+      "expected": {"value": 3.0}
+    },
+    {
+      "name": "last-over-time",
+      "function": "last_over_time",
+      "range_ms": 10000,
+      "evaluation_ms": 10000,
+      "labels": {"__name__": "temperature", "case": "last"},
+      "samples": [
+        {"timestamp_ms": 1000, "value": 4.0},
+        {"timestamp_ms": 8000, "value": 9.0}
+      ],
+      "expected": {"value": 9.0}
+    },
+    {
+      "name": "stale-marker",
+      "function": "last_over_time",
+      "range_ms": 10000,
+      "evaluation_ms": 10000,
+      "labels": {"__name__": "temperature", "case": "stale"},
+      "samples": [
+        {"timestamp_ms": 10000, "stale": true}
+      ],
+      "expected": {"status": "stale_series"}
+    },
+    {
+      "name": "stale-marker-with-floats",
+      "function": "last_over_time",
+      "range_ms": 10000,
+      "evaluation_ms": 10000,
+      "labels": {"__name__": "temperature", "case": "stale-with-floats"},
+      "samples": [
+        {"timestamp_ms": 1000, "value": 4.0},
+        {"timestamp_ms": 8000, "value": 9.0},
+        {"timestamp_ms": 10000, "stale": true}
+      ],
+      "expected": {"value": 9.0}
+    },
+    {
+      "name": "insufficient-samples",
+      "function": "rate",
+      "range_ms": 10000,
+      "evaluation_ms": 10000,
+      "labels": {"__name__": "requests_total", "case": "one-sample"},
+      "samples": [
+        {"timestamp_ms": 9000, "value": 5.0}
+      ],
+      "expected": {"status": "insufficient_samples"}
+    }
+  ]
+}

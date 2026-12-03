@@ -1,0 +1,56 @@
+{
+  "ir_version": 1,
+  "name": "dynamic_transformer_attention",
+  "inputs": [
+    {
+      "name": "query",
+      "tensor": {
+        "dtype": "f32",
+        "shape": ["query_batch", "query_sequence", "hidden"],
+        "layout": null
+      }
+    },
+    {
+      "name": "key",
+      "tensor": {
+        "dtype": "f32",
+        "shape": ["key_batch", "key_sequence", "hidden"],
+        "layout": null
+      }
+    },
+    {
+      "name": "value",
+      "tensor": {
+        "dtype": "f32",
+        "shape": ["key_batch", "key_sequence", "hidden"],
+        "layout": null
+      }
+    }
+  ],
+  "outputs": ["context"],
+  "nodes": [
+    {
+      "name": "transpose_key_for_scores",
+      "op": "transpose",
+      "inputs": ["key"],
+      "outputs": ["key_transposed"],
+      "attributes": { "perm": [0, 2, 1] }
+    },
+    {
+      "name": "attention_scores",
+      "op": "matmul",
+      "inputs": ["query", "key_transposed"],
+      "outputs": ["scores"],
+      "attributes": {}
+    },
+    {
+      "name": "attention_context",
+      "op": "matmul",
+      "inputs": ["scores", "value"],
+      "outputs": ["context"],
+      "attributes": {}
+    }
+  ],
+  "initializers": {},
+  "value_info": {}
+}

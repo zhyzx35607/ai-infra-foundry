@@ -1,0 +1,16 @@
+{"type":"config","workers":2,"quantum":2,"capacity":9,"per_tenant_capacity":4,"aging_interval":5,"drop_if_deadline_missed":true}
+{"type":"tenant","tenant":"alpha","weight":2}
+{"type":"tenant","tenant":"beta","weight":1}
+{"type":"tenant","tenant":"gamma","weight":1}
+{"type":"arrival","at":0,"id":"a0","tenant":"alpha","cost":4,"priority":0,"deadline":2}
+{"type":"arrival","at":0,"id":"a1","tenant":"alpha","cost":1,"priority":3,"deadline":2}
+{"type":"arrival","at":0,"id":"a2","tenant":"alpha","cost":2,"priority":0}
+{"type":"arrival","at":0,"id":"a3","tenant":"alpha","cost":3,"priority":1}
+{"type":"arrival","at":0,"id":"b0","tenant":"beta","cost":1,"priority":1}
+{"type":"arrival","at":0,"id":"b1","tenant":"beta","cost":2,"priority":0,"deadline":8}
+{"type":"arrival","at":0,"id":"b2","tenant":"beta","cost":3,"priority":0}
+{"type":"arrival","at":0,"id":"b3","tenant":"beta","cost":2,"priority":2,"cancel_at":0}
+{"type":"arrival","at":0,"id":"g0","tenant":"gamma","cost":2,"priority":0}
+{"type":"arrival","at":0,"id":"g1","tenant":"gamma","cost":1,"priority":0,"deadline":1}
+{"type":"arrival","at":0,"id":"g2","tenant":"gamma","cost":2,"priority":1}
+{"type":"arrival","at":0,"id":"g3","tenant":"gamma","cost":3,"priority":0}
