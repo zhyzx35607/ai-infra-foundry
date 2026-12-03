@@ -1,0 +1,14 @@
+[package]
+name = "adaptive-bitmap-core"
+version = "0.1.0"
+edition = "2021"
+description = "Adaptive compressed integer-set execution core"
+license = "MIT"
+
+[lib]
+name = "adaptive_bitmap_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "adaptive-bitmap-core"
+path = "src/main.rs"
