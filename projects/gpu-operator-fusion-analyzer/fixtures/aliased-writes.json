@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "values": [
+    {"id":"input", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}, "alias_set":"storage-0"},
+    {"id":"middle", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}, "alias_set":"storage-0"},
+    {"id":"output", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}}
+  ],
+  "operators": [
+    {"id":"producer", "kind":{"op":"pointwise"}, "inputs":[{"value":"input"}], "output":"middle"},
+    {"id":"in_place_consumer", "kind":{"op":"pointwise"}, "inputs":[{"value":"middle", "access":"read_write"}], "output":"output", "side_effect":"writes_state"}
+  ]
+}

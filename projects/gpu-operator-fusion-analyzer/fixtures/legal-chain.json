@@ -1,12 +1,15 @@
 {
-  "schema_version": 1,
-  "tensors": [
-    {"id":"input", "shape":[8,1], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}},
-    {"id":"expanded", "shape":[8,4], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}},
-    {"id":"output", "shape":[8,4], "dtype_bytes":4, "layout":{"kind":"contiguous", "order":[0,1]}}
+  "version": 1,
+  "values": [
+    {"id":"input", "shape":{"dimensions":[8,4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[4,1]}},
+    {"id":"bias", "shape":{"dimensions":[1,4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[4,1]}},
+    {"id":"sum", "shape":{"dimensions":[8,4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[4,1]}},
+    {"id":"activated", "shape":{"dimensions":[8,4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[4,1]}},
+    {"id":"output", "shape":{"dimensions":[8,4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[4,1]}}
   ],
   "operators": [
-    {"id":"broadcast", "kind":{"kind":"pointwise"}, "inputs":["input"], "outputs":["expanded"], "live_values_per_element":2},
-    {"id":"activation", "kind":{"kind":"pointwise"}, "inputs":["expanded"], "outputs":["output"], "live_values_per_element":3}
+    {"id":"add_bias", "kind":{"op":"pointwise"}, "inputs":[{"value":"input"}, {"value":"bias"}], "output":"sum"},
+    {"id":"activation", "kind":{"op":"pointwise"}, "inputs":[{"value":"sum"}], "output":"activated"},
+    {"id":"scale", "kind":{"op":"pointwise"}, "inputs":[{"value":"activated"}], "output":"output"}
   ]
 }

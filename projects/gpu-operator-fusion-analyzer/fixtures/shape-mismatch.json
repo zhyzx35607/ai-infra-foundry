@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "values": [
+    {"id":"left", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}},
+    {"id":"right", "shape":{"dimensions":[2]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}},
+    {"id":"middle", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}},
+    {"id":"output", "shape":{"dimensions":[4]}, "element_bytes":4, "layout":{"kind":"contiguous", "strides":[1]}}
+  ],
+  "operators": [
+    {"id":"invalid_broadcast", "kind":{"op":"pointwise"}, "inputs":[{"value":"left"}, {"value":"right"}], "output":"middle"},
+    {"id":"consumer", "kind":{"op":"pointwise"}, "inputs":[{"value":"middle"}], "output":"output"}
+  ]
+}
