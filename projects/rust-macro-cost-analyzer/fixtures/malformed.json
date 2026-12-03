@@ -1,1 +1,11 @@
-{"schema_version":1,"unexpected":true}
+{
+  "schema_version": 1,
+  "cargo_metadata": {
+    "workspace_root": ".",
+    "packages": []
+  },
+  "call_sites": [],
+  "expansion_stats": [],
+  "unsupported": [],
+  "unexpected": true
+}

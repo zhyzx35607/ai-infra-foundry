@@ -1,1 +1,103 @@
-{"schema_version":1,"crate_name":"demo","call_sites":[{"id":"vec-main","crate_name":"demo","macro_name":"vec!","file":"src/main.rs","line":8,"column":14},{"id":"derive-model","crate_name":"demo","macro_name":"derive(Clone)","file":"src/model.rs","line":3,"column":1},{"id":"unknown","crate_name":"demo","macro_name":"include!","file":"src/data.rs","line":1,"column":1}],"expansion_stats":[{"call_site_id":"vec-main","expanded_tokens":80,"expanded_bytes":320,"nesting_depth":1,"invocations":1,"duration_ms":0.8},{"call_site_id":"derive-model","expanded_tokens":140,"expanded_bytes":560,"nesting_depth":2,"invocations":1}],"diagnostics":["compiler expansion artifact unavailable for include! call site"]}
+{
+  "schema_version": 1,
+  "cargo_metadata": {
+    "workspace_root": ".",
+    "packages": [
+      {
+        "id": "demo@0.1.0",
+        "name": "demo",
+        "version": "0.1.0",
+        "manifest_path": "Cargo.toml"
+      }
+    ]
+  },
+  "call_sites": [
+    {
+      "id": "vec-main",
+      "package_id": "demo@0.1.0",
+      "macro_path": "std::vec",
+      "kind": "bang",
+      "source_file": "src/main.rs",
+      "line": 8,
+      "column": 14,
+      "parent_call_site_id": null
+    },
+    {
+      "id": "derive-model",
+      "package_id": "demo@0.1.0",
+      "macro_path": "Clone",
+      "kind": "derive",
+      "source_file": "src/model.rs",
+      "line": 3,
+      "column": 1
+    },
+    {
+      "id": "repeat-first",
+      "package_id": "demo@0.1.0",
+      "macro_path": "demo_macros::repeat",
+      "kind": "bang",
+      "source_file": "src/main.rs",
+      "line": 15,
+      "column": 5
+    },
+    {
+      "id": "repeat-second",
+      "package_id": "demo@0.1.0",
+      "macro_path": "demo_macros::repeat",
+      "kind": "bang",
+      "source_file": "src/main.rs",
+      "line": 16,
+      "column": 5
+    },
+    {
+      "id": "unavailable-include",
+      "package_id": "demo@0.1.0",
+      "macro_path": "include",
+      "kind": "bang",
+      "source_file": "src/data.rs",
+      "line": 1,
+      "column": 1
+    }
+  ],
+  "expansion_stats": [
+    {
+      "call_site_id": "vec-main",
+      "provenance": "measured",
+      "expanded_tokens": 80,
+      "expanded_nodes": 42,
+      "max_expansion_depth": 1,
+      "duration_us": 800
+    },
+    {
+      "call_site_id": "derive-model",
+      "provenance": "measured",
+      "expanded_tokens": 140,
+      "expanded_nodes": 72,
+      "max_expansion_depth": 2
+    },
+    {
+      "call_site_id": "repeat-first",
+      "provenance": "estimated",
+      "expanded_tokens": 40,
+      "expanded_nodes": 20,
+      "max_expansion_depth": 2
+    },
+    {
+      "call_site_id": "repeat-second",
+      "provenance": "estimated",
+      "expanded_tokens": 40,
+      "expanded_nodes": 20,
+      "max_expansion_depth": 2
+    }
+  ],
+  "unsupported": [
+    {
+      "code": "expansion_artifact_unavailable",
+      "message": "No compiler expansion record was available for include!.",
+      "source_file": "src/data.rs",
+      "line": 1,
+      "column": 1
+    }
+  ],
+  "diagnostics": []
+}
