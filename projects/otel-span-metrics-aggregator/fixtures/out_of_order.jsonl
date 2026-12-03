@@ -1,0 +1,4 @@
+{"traceId":"trace-a","spanId":"root-a","name":"GET /health","serviceName":"frontend","startTimeUnixNano":"4000000","endTimeUnixNano":"5000000","status":"OK","attributes":{"http.route":"/health"}}
+{"traceId":"trace-b","spanId":"child-b","parentSpanId":"parent-b","name":"GET /widgets/42","serviceName":"frontend","startTimeUnixNano":"22000000","endTimeUnixNano":"24000000","status":"ERROR","attributes":{"http.route":"/widgets/{id}"}}
+{"traceId":"trace-b","spanId":"parent-b","name":"GET /widgets","serviceName":"catalog","startTimeUnixNano":"21000000","endTimeUnixNano":"23000000","status":"OK","attributes":{"http.route":"/widgets"}}
+{"traceId":"trace-c","spanId":"late-c","name":"GET /late","serviceName":"frontend","startTimeUnixNano":"7000000","endTimeUnixNano":"8000000","status":"OK","attributes":{"http.route":"/late"}}
