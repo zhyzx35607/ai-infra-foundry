@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::BufRead;
+use std::io::{self, BufRead};
 
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 pub const MAX_QUERIES: usize = 10_000;
@@ -55,10 +55,15 @@ fn default_limit() -> usize {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct Contribution {
-    pub source: String,
+pub struct SourceEvidence {
     pub rank: u32,
     pub score: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Contribution {
+    pub source: String,
+    pub evidence: Vec<SourceEvidence>,
     pub normalized_value: f64,
     pub weight: f64,
     pub contribution: f64,
@@ -92,11 +97,14 @@ pub fn read_queries<R: BufRead>(reader: R, maximum: usize) -> Result<Vec<Query>,
         return Err(format!("query limit exceeds maximum {MAX_QUERIES}"));
     }
     let mut queries = Vec::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line = line.map_err(|error| format!("line {}: {error}", index + 1))?;
-        if line.len() > MAX_LINE_BYTES {
-            return Err(format!("line {} exceeds {MAX_LINE_BYTES} bytes", index + 1));
-        }
+    let mut reader = reader;
+    let mut line_number = 0;
+    while let Some(bytes) = read_bounded_line(&mut reader)
+        .map_err(|error| format!("line {}: {error}", line_number + 1))?
+    {
+        line_number += 1;
+        let line = String::from_utf8(bytes)
+            .map_err(|error| format!("line {line_number}: input is not UTF-8: {error}"))?;
         if line.trim().is_empty() {
             continue;
         }
@@ -104,11 +112,55 @@ pub fn read_queries<R: BufRead>(reader: R, maximum: usize) -> Result<Vec<Query>,
             return Err(format!("input exceeds query limit {maximum}"));
         }
         let query: Query =
-            serde_json::from_str(&line).map_err(|error| format!("line {}: {error}", index + 1))?;
-        validate(&query).map_err(|error| format!("line {}: {error}", index + 1))?;
+            serde_json::from_str(&line).map_err(|error| format!("line {line_number}: {error}"))?;
+        validate(&query).map_err(|error| format!("line {line_number}: {error}"))?;
         queries.push(query);
     }
     Ok(queries)
+}
+
+// Read at most MAX_LINE_BYTES + 1 bytes of content, then drain the remainder
+// of an oversized record without allocating it. The newline is not part of the
+// content limit, matching the JSONL record boundary.
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            if line.is_empty() && !oversized {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let content_len = newline.unwrap_or(buffer.len());
+        let record_len = if newline.is_some() && content_len > 0 && buffer[content_len - 1] == b'\r'
+        {
+            content_len - 1
+        } else {
+            content_len
+        };
+        if !oversized {
+            let remaining = MAX_LINE_BYTES.saturating_add(1).saturating_sub(line.len());
+            let copy_len = record_len.min(remaining);
+            line.extend_from_slice(&buffer[..copy_len]);
+            oversized = line.len() > MAX_LINE_BYTES;
+        }
+        let consumed = content_len + usize::from(newline.is_some());
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if oversized {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("record exceeds {MAX_LINE_BYTES} bytes"),
+        ))
+    } else {
+        Ok(Some(line))
+    }
 }
 
 pub fn validate(query: &Query) -> Result<(), String> {
@@ -184,20 +236,10 @@ pub fn validate(query: &Query) -> Result<(), String> {
 
 pub fn fuse(query: &Query) -> Result<QueryResult, String> {
     validate(query)?;
-    let mut rows: BTreeMap<String, Vec<Contribution>> = BTreeMap::new();
+    let mut rows: BTreeMap<String, BTreeMap<String, Vec<SourceEvidence>>> = BTreeMap::new();
+    let mut score_bounds = BTreeMap::new();
     for source in &query.sources {
-        let best_ranks =
-            source
-                .candidates
-                .iter()
-                .fold(BTreeMap::<&str, u32>::new(), |mut ranks, row| {
-                    ranks
-                        .entry(row.id.as_str())
-                        .and_modify(|rank| *rank = (*rank).min(row.rank))
-                        .or_insert(row.rank);
-                    ranks
-                });
-        let score_bounds = source.candidates.iter().filter_map(|row| row.score).fold(
+        let bounds = source.candidates.iter().filter_map(|row| row.score).fold(
             None,
             |bounds: Option<(f64, f64)>, score| {
                 Some(bounds.map_or((score, score), |(min, max)| {
@@ -205,50 +247,65 @@ pub fn fuse(query: &Query) -> Result<QueryResult, String> {
                 }))
             },
         );
+        score_bounds.insert(source.name.as_str(), bounds);
         for row in &source.candidates {
-            let best_rank = best_ranks[row.id.as_str()];
-            let (normalized_value, weight) = match &query.strategy {
-                Strategy::ReciprocalRank { k } => (1.0 / (k + f64::from(best_rank)), 1.0),
-                Strategy::NormalizedScore { weights } => {
-                    let value = match (row.score, score_bounds) {
-                        (Some(score), Some((min, max))) if max > min => (score - min) / (max - min),
-                        (Some(_), Some(_)) => 1.0,
-                        _ => 0.0,
-                    };
-                    (value, weights[&source.name])
-                }
-            };
-            rows.entry(row.id.clone()).or_default().push(Contribution {
-                source: source.name.clone(),
-                rank: row.rank,
-                score: row.score,
-                normalized_value,
-                weight,
-                contribution: normalized_value * weight,
-            });
+            rows.entry(row.id.clone())
+                .or_default()
+                .entry(source.name.clone())
+                .or_default()
+                .push(SourceEvidence {
+                    rank: row.rank,
+                    score: row.score,
+                });
         }
     }
     let mut candidates: Vec<_> = rows
         .into_iter()
-        .map(|(candidate, mut contributions)| {
-            contributions.sort_by(|a, b| {
-                a.source.cmp(&b.source).then(a.rank.cmp(&b.rank)).then(
-                    a.score
-                        .unwrap_or(f64::NEG_INFINITY)
-                        .total_cmp(&b.score.unwrap_or(f64::NEG_INFINITY)),
-                )
-            });
-            let source_votes = contributions.iter().fold(
-                BTreeMap::<&str, f64>::new(),
-                |mut votes, contribution| {
-                    votes
-                        .entry(&contribution.source)
-                        .and_modify(|vote| *vote = vote.max(contribution.contribution))
-                        .or_insert(contribution.contribution);
-                    votes
-                },
-            );
-            let fused_score = source_votes.values().sum();
+        .map(|(candidate, source_evidence)| {
+            let contributions: Vec<_> = source_evidence
+                .into_iter()
+                .map(|(source, mut evidence)| {
+                    evidence.sort_by(|a, b| {
+                        a.rank.cmp(&b.rank).then_with(|| match (a.score, b.score) {
+                            (Some(left), Some(right)) => left.total_cmp(&right),
+                            (None, Some(_)) => std::cmp::Ordering::Less,
+                            (Some(_), None) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                    });
+                    let normalized_value = match &query.strategy {
+                        Strategy::ReciprocalRank { k } => {
+                            let best_rank = evidence.iter().map(|row| row.rank).min().unwrap_or(1);
+                            1.0 / (k + f64::from(best_rank))
+                        }
+                        Strategy::NormalizedScore { .. } => {
+                            let source_bounds = score_bounds[source.as_str()];
+                            evidence
+                                .iter()
+                                .map(|row| match (row.score, source_bounds) {
+                                    (Some(score), Some((min, max))) if max > min => {
+                                        normalize_score(score, min, max)
+                                    }
+                                    (Some(_), Some(_)) => 1.0,
+                                    _ => 0.0,
+                                })
+                                .fold(0.0, f64::max)
+                        }
+                    };
+                    let weight = match &query.strategy {
+                        Strategy::ReciprocalRank { .. } => 1.0,
+                        Strategy::NormalizedScore { weights } => weights[&source],
+                    };
+                    Contribution {
+                        source,
+                        evidence,
+                        normalized_value,
+                        weight,
+                        contribution: normalized_value * weight,
+                    }
+                })
+                .collect();
+            let fused_score = contributions.iter().map(|item| item.contribution).sum();
             RankedCandidate {
                 candidate,
                 fused_score,
@@ -273,6 +330,16 @@ pub fn fuse(query: &Query) -> Result<QueryResult, String> {
         candidates,
         metrics,
     })
+}
+
+fn normalize_score(score: f64, min: f64, max: f64) -> f64 {
+    if min < 0.0 && max > 0.0 {
+        // Scaling first avoids overflow in max - min for opposite-sign extremes.
+        let scale = min.abs().max(max.abs());
+        ((score / scale - min / scale) / (max / scale - min / scale)).clamp(0.0, 1.0)
+    } else {
+        ((score - min) / (max - min)).clamp(0.0, 1.0)
+    }
 }
 
 pub fn evaluate(ranked: &[RankedCandidate], judgments: &[Judgment], k: usize) -> Metrics {
@@ -302,6 +369,14 @@ pub fn evaluate(ranked: &[RankedCandidate], judgments: &[Judgment], k: usize) ->
                 .is_some_and(|grade| *grade > 0)
         })
         .map_or(0.0, |index| 1.0 / (index + 1) as f64);
+    let max_relevance = judgments
+        .iter()
+        .map(|judgment| judgment.relevance)
+        .max()
+        .unwrap_or(0);
+    let minimum_gain = 2.0_f64.powf(-f64::from(max_relevance));
+    let scaled_gain =
+        |grade: u32| 2.0_f64.powf(f64::from(grade) - f64::from(max_relevance)) - minimum_gain;
     let dcg: f64 = ranked
         .iter()
         .take(cutoff)
@@ -311,7 +386,7 @@ pub fn evaluate(ranked: &[RankedCandidate], judgments: &[Judgment], k: usize) ->
                 .get(candidate.candidate.as_str())
                 .copied()
                 .unwrap_or(0);
-            (2_f64.powf(f64::from(grade)) - 1.0) / ((index + 2) as f64).log2()
+            scaled_gain(grade) / ((index + 2) as f64).log2()
         })
         .sum();
     let mut ideal: Vec<_> = judgments
@@ -323,7 +398,7 @@ pub fn evaluate(ranked: &[RankedCandidate], judgments: &[Judgment], k: usize) ->
         .iter()
         .take(k)
         .enumerate()
-        .map(|(index, grade)| (2_f64.powf(f64::from(*grade)) - 1.0) / ((index + 2) as f64).log2())
+        .map(|(index, grade)| scaled_gain(*grade) / ((index + 2) as f64).log2())
         .sum();
     Metrics {
         recall_at_k: if relevant_count == 0 {
@@ -340,6 +415,7 @@ pub fn evaluate(ranked: &[RankedCandidate], judgments: &[Judgment], k: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn query() -> Query {
         Query {
@@ -400,7 +476,8 @@ mod tests {
     fn merges_duplicates_and_breaks_equal_scores_lexically() {
         let result = fuse(&query()).unwrap();
         assert_eq!(result.candidates[0].candidate, "b");
-        assert_eq!(result.candidates[0].contributions.len(), 3);
+        assert_eq!(result.candidates[0].contributions.len(), 2);
+        assert_eq!(result.candidates[0].contributions[0].evidence.len(), 2);
         assert_eq!(result.candidates[0].fused_score, 1.0);
         assert_eq!(result.candidates[1].candidate, "a");
         assert_eq!(result.candidates[2].candidate, "c");
@@ -441,5 +518,52 @@ mod tests {
         assert_eq!(result.candidates[0].candidate, "b");
         assert!((result.candidates[0].fused_score - 2.0).abs() < 1e-12);
         assert!((result.metrics.as_ref().unwrap().mrr - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn score_normalization_handles_extreme_ranges_and_ndcg_handles_large_grades() {
+        let mut input = query();
+        input.strategy = Strategy::NormalizedScore {
+            weights: [("lexical".into(), 1.0)].into(),
+        };
+        input.sources = vec![Source {
+            name: "lexical".into(),
+            candidates: vec![
+                Candidate {
+                    id: "max".into(),
+                    rank: 1,
+                    score: Some(f64::MAX),
+                },
+                Candidate {
+                    id: "mid".into(),
+                    rank: 2,
+                    score: Some(0.0),
+                },
+                Candidate {
+                    id: "min".into(),
+                    rank: 3,
+                    score: Some(-f64::MAX),
+                },
+            ],
+        }];
+        input.judgments = vec![Judgment {
+            candidate: "max".into(),
+            relevance: u32::MAX,
+        }];
+
+        let result = fuse(&input).unwrap();
+        assert_eq!(result.candidates[0].candidate, "max");
+        assert_eq!(result.candidates[0].fused_score, 1.0);
+        assert_eq!(result.candidates[1].candidate, "mid");
+        assert_eq!(result.candidates[1].fused_score, 0.5);
+        assert!(result.metrics.as_ref().unwrap().ndcg_at_k.is_finite());
+        assert_eq!(result.metrics.as_ref().unwrap().ndcg_at_k, 1.0);
+    }
+
+    #[test]
+    fn rejects_oversized_jsonl_records() {
+        let line = vec![b' '; MAX_LINE_BYTES + 1];
+        let error = read_queries(Cursor::new(line), 1).unwrap_err();
+        assert!(error.contains("record exceeds"));
     }
 }
