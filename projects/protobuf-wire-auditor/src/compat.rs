@@ -146,8 +146,11 @@ pub fn audit_wire(
         entry.0 += 1;
         *entry.1.entry(observed.wire_type).or_default() += 1;
         let expected = wire_family(&declared.kind);
-        let packed_ok =
-            declared.cardinality == "repeated" && expected == 0 && observed.wire_type == 2;
+        // Protobuf parsers accept the packed (wire type 2) representation for
+        // every repeated packable scalar, including fixed32/fixed64 families.
+        let packed_ok = declared.cardinality == "repeated"
+            && matches!(expected, 0 | 1 | 5)
+            && observed.wire_type == 2;
         if observed.wire_type != expected && !packed_ok {
             findings.push(WireFinding {
                 code: "wire_type_mismatch".into(),
@@ -217,6 +220,7 @@ pub fn parse_descriptor(input: &[u8]) -> Result<Descriptor, AuditError> {
     {
         Some(json) => json,
         None => {
+            crate::descriptor::validate_binary_descriptor(input).map_err(err)?;
             let binary = prost_types::FileDescriptorSet::decode(input).map_err(|e| {
                 err(format!(
                     "parse error: invalid JSON or binary FileDescriptorSet: {e}"
@@ -269,6 +273,7 @@ fn binary_descriptor_json(set: prost_types::FileDescriptorSet) -> Value {
             "name": value.name.unwrap_or_default(),
             "field": value.field.into_iter().map(field_json).collect::<Vec<_>>(),
             "reservedRange": value.reserved_range.into_iter().map(|range| serde_json::json!({"start": range.start.unwrap_or_default(), "end": range.end.unwrap_or_default()})).collect::<Vec<_>>(),
+            "oneofDecl": value.oneof_decl.into_iter().map(|decl| serde_json::json!({"name": decl.name.unwrap_or_default()})).collect::<Vec<_>>(),
             "nestedType": value.nested_type.into_iter().map(message_json).collect::<Vec<_>>(),
             "enumType": value.enum_type.into_iter().map(enum_json).collect::<Vec<_>>()
         })
@@ -278,12 +283,14 @@ fn binary_descriptor_json(set: prost_types::FileDescriptorSet) -> Value {
         let label = field
             .label
             .unwrap_or(prost_types::field_descriptor_proto::Label::Optional as i32);
+        let packed = field.options.and_then(|options| options.packed);
         serde_json::json!({
             "name": field.name.unwrap_or_default(),
             "number": field.number.unwrap_or_default(),
             "type": kind,
             "label": label,
-            "oneofIndex": field.oneof_index
+            "oneofIndex": field.oneof_index,
+            "packed": packed
         })
     }
     fn file_json(file: FileDescriptorProto) -> Value {
@@ -397,6 +404,20 @@ fn parse_declarations(
             let name = qualify(prefix, raw_name);
             let mut fields = BTreeMap::new();
             let mut reserved_ranges = Vec::new();
+            let oneof_names: Vec<&str> = if proto {
+                m.get("oneofDecl")
+                    .or_else(|| m.get("oneof_decl"))
+                    .and_then(Value::as_array)
+                    .map(|declarations| {
+                        declarations
+                            .iter()
+                            .map(|declaration| strv(declaration, "name"))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if let Some(ranges) = m
                 .get(if proto {
                     "reservedRange"
@@ -447,7 +468,7 @@ fn parse_declarations(
                     } else {
                         strv(f, "wire_type").to_owned()
                     };
-                    if kind.is_empty() {
+                    if kind.is_empty() || (!proto && !valid_normalized_kind(&kind)) {
                         return Err(err(format!(
                             "parse error: unsupported field type in {name}.{fname}"
                         )));
@@ -483,10 +504,30 @@ fn parse_declarations(
                         }
                     };
                     let oneof = if proto {
-                        f.get("oneofIndex")
+                        let index = f
+                            .get("oneofIndex")
                             .or_else(|| f.get("oneof_index"))
-                            .and_then(Value::as_i64)
-                            .map(|i| format!("oneof#{i}"))
+                            .and_then(Value::as_i64);
+                        match index {
+                            Some(index) => {
+                                let slot = usize::try_from(index).map_err(|_| {
+                                    err(format!(
+                                        "parse error: invalid oneof index {index} in {name}.{fname}"
+                                    ))
+                                })?;
+                                let declared = oneof_names.get(slot).ok_or_else(|| {
+                                    err(format!(
+                                        "parse error: oneof index {index} is out of range in {name}.{fname}"
+                                    ))
+                                })?;
+                                Some(if declared.is_empty() {
+                                    format!("oneof#{index}")
+                                } else {
+                                    (*declared).to_owned()
+                                })
+                            }
+                            None => None,
+                        }
                     } else {
                         f.get("oneof").and_then(Value::as_str).map(str::to_owned)
                     };
@@ -682,6 +723,31 @@ fn proto_kind_name(s: &str) -> Option<i64> {
         _ => return None,
     })
 }
+fn valid_normalized_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "double"
+            | "float"
+            | "int64"
+            | "uint64"
+            | "int32"
+            | "fixed64"
+            | "fixed32"
+            | "bool"
+            | "string"
+            | "group"
+            | "message"
+            | "bytes"
+            | "uint32"
+            | "enum"
+            | "sfixed32"
+            | "sfixed64"
+            | "sint32"
+            | "sint64"
+            | "varint"
+            | "length_delimited"
+    )
+}
 fn proto_label_name(s: &str) -> Option<i64> {
     Some(match s {
         "LABEL_OPTIONAL" => 1,
@@ -833,6 +899,23 @@ pub fn analyze(old: &Descriptor, new: &Descriptor) -> Vec<Finding> {
                 if !om.fields.contains_key(num) {
                     if let Some(of) = old_names.get(nf.name.as_str()) {
                         finding(&mut out,"field_number_reused","breaking",format!("message.{mn}.field.{num}"),format!("field '{}' moved from number {} to {num}; old number should be reserved",nf.name,of.number),Some(of),Some(nf));
+                    } else if om
+                        .reserved_ranges
+                        .iter()
+                        .any(|range| *num >= range.start && *num < range.end)
+                    {
+                        finding(
+                            &mut out,
+                            "reserved_field_reused",
+                            "breaking",
+                            format!("message.{mn}.field.{num}"),
+                            format!(
+                                "field '{}' reuses a number reserved by the previous schema",
+                                nf.name
+                            ),
+                            None,
+                            Some(nf),
+                        );
                     } else if nf.cardinality == "required" {
                         finding(&mut out,"required_field_added","breaking",format!("message.{mn}.field.{num}"),"adding a required field prevents old writers from producing valid messages".into(),None,Some(nf));
                     } else {
@@ -1137,5 +1220,98 @@ mod tests {
             1
         );
         assert!(result.findings.iter().any(|f| f.code == "unknown_field"));
+    }
+
+    #[test]
+    fn repeated_packable_fixed_fields_accept_packed_wire_values() {
+        let descriptor = parse(
+            r#"{"messages":[{"name":"M","fields":[{"name":"f32","number":1,"wire_type":"fixed32","cardinality":"repeated"},{"name":"f64","number":2,"wire_type":"double","cardinality":"repeated"},{"name":"text","number":3,"wire_type":"string","cardinality":"repeated"}]}]}"#,
+        );
+        let wire = crate::inspect(
+            &[10, 4, 1, 2, 3, 4, 18, 8, 1, 2, 3, 4, 5, 6, 7, 8, 24, 1],
+            crate::Limits::default(),
+        )
+        .unwrap();
+        let audit = audit_wire(&descriptor, "M", &wire.fields).unwrap();
+        assert_eq!(audit.findings.len(), 1);
+        assert_eq!(audit.findings[0].field_number, 3);
+    }
+
+    #[test]
+    fn reserved_field_reuse_and_unknown_normalized_types_are_rejected() {
+        let reserved = parse(
+            r#"{"messages":[{"name":"M","fields":[],"reserved_ranges":[{"start":4,"end":5}]}]}"#,
+        );
+        let reuse = parse(
+            r#"{"messages":[{"name":"M","fields":[{"name":"x","number":4,"wire_type":"varint","cardinality":"optional"}]}]}"#,
+        );
+        assert!(analyze(&reserved, &reuse)
+            .iter()
+            .any(|finding| finding.code == "reserved_field_reused"));
+
+        let invalid = r#"{"messages":[{"name":"M","fields":[{"name":"x","number":1,"wire_type":"not_a_type","cardinality":"optional"}]}]}"#;
+        assert!(parse_descriptor(invalid.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn binary_descriptor_preserves_packed_and_oneof_names() {
+        let descriptor = prost_types::FileDescriptorSet {
+            file: vec![prost_types::FileDescriptorProto {
+                package: Some("p".into()),
+                message_type: vec![prost_types::DescriptorProto {
+                    name: Some("M".into()),
+                    oneof_decl: vec![prost_types::OneofDescriptorProto {
+                        name: Some("choice".into()),
+                        ..Default::default()
+                    }],
+                    field: vec![
+                        prost_types::FieldDescriptorProto {
+                            name: Some("values".into()),
+                            number: Some(1),
+                            label: Some(
+                                prost_types::field_descriptor_proto::Label::Repeated as i32,
+                            ),
+                            r#type: Some(prost_types::field_descriptor_proto::Type::Fixed32 as i32),
+                            options: Some(prost_types::FieldOptions {
+                                packed: Some(false),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        prost_types::FieldDescriptorProto {
+                            name: Some("selected".into()),
+                            number: Some(2),
+                            label: Some(
+                                prost_types::field_descriptor_proto::Label::Optional as i32,
+                            ),
+                            r#type: Some(prost_types::field_descriptor_proto::Type::Int32 as i32),
+                            oneof_index: Some(0),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let parsed = parse_descriptor(&descriptor).unwrap();
+        let field = &parsed.messages["p.M"].fields[&1];
+        assert_eq!(field.packed, Some(false));
+        let selected = &parsed.messages["p.M"].fields[&2];
+        assert_eq!(selected.oneof.as_deref(), Some("choice"));
+    }
+
+    #[test]
+    fn oneof_declaration_reordering_does_not_change_membership() {
+        let old = parse(
+            r#"{"file":[{"package":"p","messageType":[{"name":"M","oneofDecl":[{"name":"first"},{"name":"second"}],"field":[{"name":"x","number":1,"type":5,"label":1,"oneofIndex":0}]}]}]}"#,
+        );
+        let new = parse(
+            r#"{"file":[{"package":"p","messageType":[{"name":"M","oneofDecl":[{"name":"new"},{"name":"first"},{"name":"second"}],"field":[{"name":"x","number":1,"type":5,"label":1,"oneofIndex":1}]}]}]}"#,
+        );
+        assert!(!analyze(&old, &new)
+            .iter()
+            .any(|finding| finding.code == "oneof_changed"));
     }
 }

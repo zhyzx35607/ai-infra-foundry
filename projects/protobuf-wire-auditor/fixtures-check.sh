@@ -41,10 +41,9 @@ python3 - "$tmp" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 (root / "wire.bin").write_bytes(bytes([8, 1, 16, 2, 24, 3]))
-(root / "truncated.bin").write_bytes(bytes([10, 3, 1]))
 PY
 cargo run --quiet -- audit fixtures/baseline.json --message example.v1.Record --input "$tmp/wire.bin" > "$tmp/audit.json"
-if cargo run --quiet -- --input "$tmp/truncated.bin" > "$tmp/truncated.json"; then exit 1; else test "$?" -eq 1; fi
+if cargo run --quiet -- --hex --input fixtures/truncated-length.hex > "$tmp/truncated.json"; then exit 1; else test "$?" -eq 1; fi
 python3 - "$tmp" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])

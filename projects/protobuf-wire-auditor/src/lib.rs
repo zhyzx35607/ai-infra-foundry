@@ -1,8 +1,11 @@
 use serde::Serialize;
 
 pub mod compat;
+pub mod descriptor;
 
 const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+/// Absolute recursion limit for wire inspection, even when callers request a larger limit.
+pub const MAX_INSPECTION_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -258,19 +261,26 @@ impl Parser<'_> {
                     }
                     let nested = if length > 0 && depth < self.limits.max_depth {
                         let saved = self.pos;
+                        let saved_count = self.count;
                         self.pos = payload_start;
                         let result = self.fields(end, depth + 1, None);
                         let fully_consumed = self.pos == end;
                         self.pos = saved;
                         match result {
                             Ok((nested_fields, None)) if fully_consumed => Some(nested_fields),
-                            Ok(_) => None,
+                            Ok(_) => {
+                                self.count = saved_count;
+                                None
+                            }
                             Err(error)
                                 if error.kind == "field_limit" || error.kind == "depth_limit" =>
                             {
                                 return Err(error)
                             }
-                            Err(_) => None,
+                            Err(_) => {
+                                self.count = saved_count;
+                                None
+                            }
                         }
                     } else {
                         None
@@ -341,6 +351,10 @@ pub fn inspect(data: &[u8], limits: Limits) -> Result<Inspection, Error> {
             message: "input exceeds configured byte limit".into(),
         });
     }
+    let limits = Limits {
+        max_depth: limits.max_depth.min(MAX_INSPECTION_DEPTH),
+        ..limits
+    };
     let mut parser = Parser {
         data,
         pos: 0,
@@ -483,5 +497,40 @@ mod tests {
             .kind,
             "depth_limit"
         );
+    }
+
+    #[test]
+    fn caps_caller_requested_depth() {
+        let mut wire = vec![11; MAX_INSPECTION_DEPTH + 1];
+        wire.extend(std::iter::repeat_n(12, MAX_INSPECTION_DEPTH + 1));
+        assert_eq!(
+            inspect(
+                &wire,
+                Limits {
+                    max_depth: usize::MAX,
+                    ..limits()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            "depth_limit"
+        );
+    }
+
+    #[test]
+    fn discarded_nested_candidate_does_not_consume_outer_field_budget() {
+        // The length-delimited payload begins with a valid nested field, then has an invalid
+        // tag. It is opaque data, so its speculative partial field must not count toward the
+        // two real top-level fields in the stream.
+        let wire = [10, 3, 8, 1, 0, 16, 1];
+        let result = inspect(
+            &wire,
+            Limits {
+                max_fields: 2,
+                ..limits()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.fields.len(), 2);
     }
 }
