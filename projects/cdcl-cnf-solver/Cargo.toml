@@ -1,0 +1,16 @@
+[package]
+name = "cdcl-cnf-solver"
+version = "0.1.0"
+edition = "2021"
+description = "A bounded DIMACS CDCL solver with independently checkable results"
+license = "MIT"
+
+[lib]
+name = "cdcl_cnf_solver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cdcl-cnf-solver"
+path = "src/main.rs"
+
+[dependencies]
