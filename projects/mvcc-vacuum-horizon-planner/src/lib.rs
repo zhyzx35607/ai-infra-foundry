@@ -110,11 +110,15 @@ impl Input {
         if self.oldest_unassigned == 0 {
             return Err("oldest_unassigned must be positive".into());
         }
-        if self.policy.retain_from > self.oldest_unassigned {
-            return Err("policy retain_from exceeds oldest_unassigned".into());
+        if self.policy.retain_from == 0 || self.policy.retain_from > self.oldest_unassigned {
+            return Err(
+                "policy retain_from must be positive and not exceed oldest_unassigned".into(),
+            );
         }
+        let mut snapshot_ids = std::collections::BTreeSet::new();
         for snapshot in &self.active_snapshots {
             if snapshot.id.is_empty()
+                || !snapshot_ids.insert(&snapshot.id)
                 || snapshot.visible.start == 0
                 || snapshot.visible.start >= snapshot.visible.end
                 || snapshot.visible.end > self.oldest_unassigned
@@ -125,16 +129,27 @@ impl Input {
                 ));
             }
         }
+        let mut consumer_ids = std::collections::BTreeSet::new();
         for consumer in &self.replication_consumers {
-            if consumer.id.is_empty() || consumer.acknowledged_through >= self.oldest_unassigned {
+            if consumer.id.is_empty()
+                || !consumer_ids.insert(&consumer.id)
+                || consumer.acknowledged_through >= self.oldest_unassigned
+            {
                 return Err(format!(
                     "invalid acknowledgement for consumer {}",
                     consumer.id
                 ));
             }
         }
+        let mut prepared_ids = std::collections::BTreeSet::new();
+        let mut prepared_xids = std::collections::BTreeSet::new();
         for p in &self.prepared_transactions {
-            if p.id.is_empty() || p.xid == 0 || p.xid >= self.oldest_unassigned {
+            if p.id.is_empty()
+                || !prepared_ids.insert(&p.id)
+                || !prepared_xids.insert(p.xid)
+                || p.xid == 0
+                || p.xid >= self.oldest_unassigned
+            {
                 return Err(format!("invalid prepared transaction {}", p.id));
             }
         }
@@ -157,6 +172,12 @@ impl Input {
                         ));
                     }
                 }
+            }
+        }
+        let mut scenario_names = std::collections::BTreeSet::new();
+        for scenario in &self.growth {
+            if scenario.name.is_empty() || !scenario_names.insert(&scenario.name) {
+                return Err("growth scenario names must be nonempty and unique".into());
             }
         }
         Ok(())
@@ -193,6 +214,11 @@ impl Input {
                 cutoff: p.xid,
             });
         }
+        constraints.push(Constraint {
+            kind: "transaction_frontier".into(),
+            id: "oldest_unassigned".into(),
+            cutoff: self.oldest_unassigned,
+        });
         constraints.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
         let cutoff = constraints
             .iter()
@@ -225,7 +251,9 @@ impl Input {
                         retained_bytes = retained_bytes
                             .checked_add(version.bytes)
                             .ok_or("retained byte total overflow")?;
-                        retained_versions += 1;
+                        retained_versions = retained_versions
+                            .checked_add(1)
+                            .ok_or("retained version count overflow")?;
                     } else {
                         reclaimable_bytes = reclaimable_bytes
                             .checked_add(version.bytes)
@@ -331,6 +359,21 @@ mod tests {
             .unwrap_err()
             .contains("invalid transaction range"));
         let mut input: Input = serde_json::from_str(FIXTURE).unwrap();
+        input.prepared_transactions = vec![
+            Prepared {
+                id: "one".into(),
+                xid: 4,
+            },
+            Prepared {
+                id: "two".into(),
+                xid: 4,
+            },
+        ];
+        assert!(input
+            .plan()
+            .unwrap_err()
+            .contains("invalid prepared transaction"));
+        let mut input: Input = serde_json::from_str(FIXTURE).unwrap();
         input.growth.push(GrowthScenario {
             name: "overflow".into(),
             bytes_per_tx: u64::MAX,
@@ -341,5 +384,54 @@ mod tests {
             .plan()
             .unwrap_err()
             .contains("growth arithmetic overflow"));
+
+        let overflowing_range = FIXTURE.replace("\"end\":9", "\"end\":18446744073709551616");
+        assert!(parse_and_plan(&overflowing_range)
+            .unwrap_err()
+            .contains("invalid input JSON"));
+    }
+
+    #[test]
+    fn reports_every_constraint_tied_at_the_horizon() {
+        let mut input: Input = serde_json::from_str(FIXTURE).unwrap();
+        input.policy.retain_from = 3;
+        input.active_snapshots[0].visible = TxRange { start: 3, end: 4 };
+        input.prepared_transactions.push(Prepared {
+            id: "prepared".into(),
+            xid: 3,
+        });
+        let report = input.plan().unwrap();
+        assert_eq!(report.effective_cutoff, 3);
+        assert_eq!(
+            report.limiting_constraints,
+            vec![
+                "policy:retention_floor",
+                "prepared_transaction:prepared",
+                "replication_consumer:stale",
+                "snapshot:dashboard",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_retained_byte_total_overflow() {
+        let mut input: Input = serde_json::from_str(FIXTURE).unwrap();
+        input.tables[0].groups.extend([
+            KeyGroup {
+                key: "large-a".into(),
+                versions: vec![Version {
+                    xid: 1,
+                    bytes: u64::MAX,
+                }],
+            },
+            KeyGroup {
+                key: "large-b".into(),
+                versions: vec![Version { xid: 1, bytes: 1 }],
+            },
+        ]);
+        assert!(input
+            .plan()
+            .unwrap_err()
+            .contains("table byte total overflow"));
     }
 }
