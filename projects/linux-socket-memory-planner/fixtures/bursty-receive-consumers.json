@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "bursty-receive-consumers",
+  "observation_window_ms": 1000,
+  "budgets": {
+    "socket_memory_bytes": 8388608,
+    "send_queue_bytes": 1048576,
+    "receive_queue_bytes": 1048576
+  },
+  "accounting": {
+    "tcp": {
+      "per_socket_bytes": 1024,
+      "skb_overhead_bytes": 320,
+      "segment_payload_bytes": 4096
+    },
+    "udp": {
+      "per_socket_bytes": 768,
+      "skb_overhead_bytes": 256,
+      "segment_payload_bytes": 1200
+    }
+  },
+  "classes": [
+    {
+      "name": "slow-reading-api-clients",
+      "protocol": "tcp",
+      "connections": 128,
+      "send_buffer_bytes": 16384,
+      "receive_buffer_bytes": 32768,
+      "send_rate_bytes_per_second": 512,
+      "receive_rate_bytes_per_second": 2048,
+      "send_service_bytes_per_second": 512,
+      "receive_service_bytes_per_second": 1536,
+      "burst_window_ms": 200,
+      "send_burst_bytes": 0,
+      "receive_burst_bytes": 8192
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "many-idle-connections",
+  "observation_window_ms": 1000,
+  "budgets": {
+    "socket_memory_bytes": 100000000,
+    "send_queue_bytes": 67108864,
+    "receive_queue_bytes": 67108864
+  },
+  "accounting": {
+    "tcp": {
+      "per_socket_bytes": 1024,
+      "skb_overhead_bytes": 320,
+      "segment_payload_bytes": 4096
+    },
+    "udp": {
+      "per_socket_bytes": 768,
+      "skb_overhead_bytes": 256,
+      "segment_payload_bytes": 1200
+    }
+  },
+  "classes": [
+    {
+      "name": "idle-tcp-clients",
+      "protocol": "tcp",
+      "connections": 100000,
+      "send_buffer_bytes": 65536,
+      "receive_buffer_bytes": 65536,
+      "send_rate_bytes_per_second": 0,
+      "receive_rate_bytes_per_second": 0,
+      "send_service_bytes_per_second": 0,
+      "receive_service_bytes_per_second": 0,
+      "burst_window_ms": 100,
+      "send_burst_bytes": 0,
+      "receive_burst_bytes": 0
+    }
+  ]
+}
