@@ -6,6 +6,7 @@ description = "Streaming exact and near-duplicate JSONL corpus detection"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+serde = "1"
 serde_json = "1"
 sha2 = "0.10"
 

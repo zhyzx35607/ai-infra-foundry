@@ -1,5 +1,6 @@
 //! Bounded-memory JSONL deduplication using deterministic shingling, MinHash and LSH.
-use serde_json::Value;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -50,7 +51,8 @@ pub struct Stats {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchEvidence {
-    pub record_id: u64,
+    pub left_record_id: u64,
+    pub right_record_id: u64,
     pub similarity: f64,
     pub exact: bool,
 }
@@ -100,10 +102,16 @@ struct Meta {
     offset: u64,
     length: u32,
     shingles: BTreeSet<String>,
+    shingle_bytes: u64,
 }
 fn validate(o: &Options) -> Result<(), DedupError> {
     if o.shingle_size == 0 {
         return Err(DedupError::Invalid("shingle size must be positive".into()));
+    }
+    if o.text_field.is_empty() || o.text_field.split('.').any(str::is_empty) {
+        return Err(DedupError::Invalid(
+            "text field path must contain non-empty path segments".into(),
+        ));
     }
     if o.min_hashes == 0 || o.bands == 0 || !o.min_hashes.is_multiple_of(o.bands) {
         return Err(DedupError::Invalid(
@@ -115,53 +123,110 @@ fn validate(o: &Options) -> Result<(), DedupError> {
             "similarity must be between 0 and 1".into(),
         ));
     }
-    if o.max_record_bytes == 0 || o.memory_limit_bytes < 1024 {
+    if o.max_record_bytes == 0
+        || o.max_record_bytes > u32::MAX as usize
+        || o.memory_limit_bytes < 1024
+    {
         return Err(DedupError::Invalid(
-            "record and memory limits are too small (minimum memory limit is 1024 bytes)".into(),
+            "record limit must fit storage and memory limit must be at least 1024 bytes".into(),
         ));
     }
-    // The in-memory index is explicitly bounded. A single record plus its transient shingle/signature
-    // work must fit; otherwise fail before accepting input rather than silently exceed the limit.
-    let working_floor = o
-        .max_record_bytes
-        .min(4096)
-        .saturating_add(o.min_hashes.saturating_mul(8))
-        .saturating_add(512);
-    if working_floor > o.memory_limit_bytes {
+    // Check the bounded input line and its parsed, canonicalized, shingle, and signature workspace
+    // before allocating record buffers.
+    if working_floor(o) > o.memory_limit_bytes {
         return Err(DedupError::Invalid(
             "memory limit cannot accommodate configured record and signature buffers".into(),
         ));
     }
     Ok(())
 }
-fn canonical(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+fn working_floor(o: &Options) -> usize {
+    // Leave room for the bounded line, extracted/canonical string copies, worst-case token
+    // references, one shingle temp, the reader buffer, and the MinHash signature.
+    o.max_record_bytes
+        .saturating_mul(16)
+        .saturating_add(o.min_hashes.saturating_mul(16))
+        .saturating_add(12_288)
 }
-fn shingles(text: &str, o: &Options) -> BTreeSet<String> {
+fn canonical(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+fn shingles(
+    text: &str,
+    o: &Options,
+    max_bytes: usize,
+) -> Result<(BTreeSet<String>, usize), DedupError> {
     match o.shingle_mode {
         ShingleMode::Tokens => {
             let v: Vec<_> = text.split_whitespace().collect();
             if v.len() < o.shingle_size {
-                return if v.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    [v.join(" ")].into_iter().collect()
-                };
+                if v.is_empty() {
+                    return Ok((BTreeSet::new(), 0));
+                }
+                let item = v.join(" ");
+                let cost = item.len().saturating_add(96);
+                if cost > max_bytes {
+                    return Err(DedupError::Invalid(
+                        "record shingles exceed configured memory limit".into(),
+                    ));
+                }
+                return Ok(([item].into_iter().collect(), cost));
             }
-            v.windows(o.shingle_size).map(|w| w.join(" ")).collect()
+            let mut out = BTreeSet::new();
+            let mut used = 0usize;
+            for window in v.windows(o.shingle_size) {
+                let item = window.join(" ");
+                if !out.contains(&item) {
+                    let cost = item.len().saturating_add(96);
+                    if used.saturating_add(cost) > max_bytes {
+                        return Err(DedupError::Invalid(
+                            "record shingles exceed configured memory limit".into(),
+                        ));
+                    }
+                    used += cost;
+                    out.insert(item);
+                }
+            }
+            Ok((out, used))
         }
         ShingleMode::Characters => {
             let v: Vec<_> = text.chars().collect();
             if v.len() < o.shingle_size {
-                return if v.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    [text.to_owned()].into_iter().collect()
-                };
+                if v.is_empty() {
+                    return Ok((BTreeSet::new(), 0));
+                }
+                let item = text.to_owned();
+                let cost = item.len().saturating_add(96);
+                if cost > max_bytes {
+                    return Err(DedupError::Invalid(
+                        "record shingles exceed configured memory limit".into(),
+                    ));
+                }
+                return Ok(([item].into_iter().collect(), cost));
             }
-            v.windows(o.shingle_size)
-                .map(|w| w.iter().collect())
-                .collect()
+            let mut out = BTreeSet::new();
+            let mut used = 0usize;
+            for window in v.windows(o.shingle_size) {
+                let item: String = window.iter().collect();
+                if !out.contains(&item) {
+                    let cost = item.len().saturating_add(96);
+                    if used.saturating_add(cost) > max_bytes {
+                        return Err(DedupError::Invalid(
+                            "record shingles exceed configured memory limit".into(),
+                        ));
+                    }
+                    used += cost;
+                    out.insert(item);
+                }
+            }
+            Ok((out, used))
         }
     }
 }
@@ -188,12 +253,55 @@ fn similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     let n = a.intersection(b).count();
     n as f64 / (a.len() + b.len() - n) as f64
 }
-fn field<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
-    let mut cur = v;
-    for p in path.split('.') {
-        cur = cur.get(p)?;
+struct FieldSeed<'a> {
+    path: &'a [&'a str],
+}
+impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if let Some((key, rest)) = self.path.split_first() {
+            deserializer.deserialize_map(FieldVisitor { key, rest })
+        } else {
+            String::deserialize(deserializer).map(Some)
+        }
     }
-    cur.as_str()
+}
+struct FieldVisitor<'a> {
+    key: &'a str,
+    rest: &'a [&'a str],
+}
+impl<'de> Visitor<'de> for FieldVisitor<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object containing the configured text field")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut found = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.key {
+                found = map.next_value_seed(FieldSeed { path: self.rest })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+}
+fn extract_text(line: &[u8], field: &str) -> Result<Option<String>, DedupError> {
+    let path = field.split('.').collect::<Vec<_>>();
+    let mut deserializer = serde_json::Deserializer::from_slice(line);
+    let text = FieldSeed { path: &path }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(text)
 }
 fn temp_path(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!(
@@ -211,6 +319,27 @@ fn create_temp(dir: &Path, tag: &str) -> io::Result<(PathBuf, File)> {
         .write(true)
         .open(&p)?;
     Ok((p, f))
+}
+#[derive(Default)]
+struct TempFiles(Vec<PathBuf>);
+impl TempFiles {
+    fn create(&mut self, dir: &Path, tag: &str) -> io::Result<File> {
+        let (path, file) = create_temp(dir, tag)?;
+        self.0.push(path);
+        Ok(file)
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let _ = std::fs::remove_file(path);
+        self.0.retain(|registered| registered != path);
+    }
+}
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 fn bounded_line<R: BufRead>(r: &mut R, out: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
     loop {
@@ -235,6 +364,7 @@ fn write_meta(f: &mut File, m: &Meta) -> io::Result<u64> {
     let pos = f.seek(SeekFrom::End(0))?;
     f.write_all(&m.offset.to_le_bytes())?;
     f.write_all(&m.length.to_le_bytes())?;
+    f.write_all(&m.shingle_bytes.to_le_bytes())?;
     let n = m.shingles.len() as u32;
     f.write_all(&n.to_le_bytes())?;
     for s in &m.shingles {
@@ -254,6 +384,9 @@ fn read_meta(f: &mut File, offsets: &mut File, id: u64) -> io::Result<Meta> {
     let offset = u64::from_le_bytes(b);
     f.read_exact(&mut b[..4])?;
     let length = u32::from_le_bytes(b[..4].try_into().unwrap());
+    let mut shingle_buf = [0; 8];
+    f.read_exact(&mut shingle_buf)?;
+    let shingle_bytes = u64::from_le_bytes(shingle_buf);
     f.read_exact(&mut b[..4])?;
     let n = u32::from_le_bytes(b[..4].try_into().unwrap());
     let mut sh = BTreeSet::new();
@@ -262,54 +395,175 @@ fn read_meta(f: &mut File, offsets: &mut File, id: u64) -> io::Result<Meta> {
         let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
         let mut s = vec![0; len];
         f.read_exact(&mut s)?;
-        sh.insert(String::from_utf8_lossy(&s).into_owned());
+        let shingle = String::from_utf8(s)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stored shingle"))?;
+        sh.insert(shingle);
     }
     Ok(Meta {
         offset,
         length,
         shingles: sh,
+        shingle_bytes,
     })
+}
+fn read_meta_shingle_bytes(f: &mut File, offsets: &mut File, id: u64) -> io::Result<u64> {
+    offsets.seek(SeekFrom::Start(id * 8))?;
+    let mut b = [0; 8];
+    offsets.read_exact(&mut b)?;
+    f.seek(SeekFrom::Start(u64::from_le_bytes(b) + 12))?;
+    let mut bytes = [0; 8];
+    f.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 fn read_edge(f: &mut File) -> io::Result<Option<(u64, u64, bool)>> {
     let mut e = [0u8; 17];
-    match f.read_exact(&mut e) {
-        Ok(()) => Ok(Some((
-            u64::from_le_bytes(e[..8].try_into().unwrap()),
-            u64::from_le_bytes(e[8..16].try_into().unwrap()),
-            e[16] == 1,
-        ))),
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(err) => Err(err),
+    match f.read(&mut e[..1])? {
+        0 => Ok(None),
+        1 => {
+            f.read_exact(&mut e[1..])?;
+            Ok(Some((
+                u64::from_le_bytes(e[..8].try_into().unwrap()),
+                u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                e[16] == 1,
+            )))
+        }
+        _ => unreachable!(),
+    }
+}
+fn write_edge(f: &mut File, a: u64, b: u64, exact: bool) -> io::Result<()> {
+    f.write_all(&a.to_le_bytes())?;
+    f.write_all(&b.to_le_bytes())?;
+    f.write_all(&[u8::from(exact)])
+}
+
+/// Merges sorted edge runs while keeping at most `fan_in` readers open.
+fn merge_edge_runs(
+    paths: &[PathBuf],
+    temp_dir: &Path,
+    temps: &mut TempFiles,
+) -> io::Result<PathBuf> {
+    let mut readers: Vec<File> = paths.iter().map(File::open).collect::<io::Result<_>>()?;
+    let mut heads: Vec<Option<(u64, u64, bool)>> = readers
+        .iter_mut()
+        .map(read_edge)
+        .collect::<io::Result<_>>()?;
+    let mut output = temps.create(temp_dir, "merge")?;
+    let output_path = temps.0.last().expect("created output path").clone();
+    let mut previous: Option<(u64, u64, bool)> = None;
+    loop {
+        let next = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, edge)| edge.map(|e| (i, e)))
+            .min_by_key(|(_, e)| (e.0, e.1));
+        let Some((run_id, edge)) = next else { break };
+        heads[run_id] = read_edge(&mut readers[run_id])?;
+        match previous {
+            Some((a, b, exact)) if a == edge.0 && b == edge.1 => {
+                previous = Some((a, b, exact || edge.2));
+            }
+            Some((a, b, exact)) => {
+                write_edge(&mut output, a, b, exact)?;
+                previous = Some(edge);
+            }
+            None => previous = Some(edge),
+        }
+    }
+    if let Some((a, b, exact)) = previous {
+        write_edge(&mut output, a, b, exact)?;
+    }
+    output.flush()?;
+    drop(output);
+    drop(readers);
+    for path in paths {
+        temps.remove(path);
+    }
+    Ok(output_path)
+}
+
+const EDGE_FAN_IN: usize = 16;
+
+fn add_edge_run(
+    path: PathBuf,
+    level: usize,
+    levels: &mut Vec<Vec<PathBuf>>,
+    temp_dir: &Path,
+    temps: &mut TempFiles,
+) -> io::Result<()> {
+    if levels.len() <= level {
+        levels.resize_with(level + 1, Vec::new);
+    }
+    levels[level].push(path);
+    if levels[level].len() == EDGE_FAN_IN {
+        let batch = std::mem::take(&mut levels[level]);
+        let merged = merge_edge_runs(&batch, temp_dir, temps)?;
+        add_edge_run(merged, level + 1, levels, temp_dir, temps)?;
+    }
+    Ok(())
+}
+
+fn read_record_location(
+    meta_file: &mut File,
+    offsets_file: &mut File,
+    id: u64,
+) -> io::Result<(u64, u32)> {
+    offsets_file.seek(SeekFrom::Start(id * 8))?;
+    let mut b = [0; 8];
+    offsets_file.read_exact(&mut b)?;
+    meta_file.seek(SeekFrom::Start(u64::from_le_bytes(b)))?;
+    meta_file.read_exact(&mut b)?;
+    let offset = u64::from_le_bytes(b);
+    meta_file.read_exact(&mut b[..4])?;
+    Ok((offset, u32::from_le_bytes(b[..4].try_into().unwrap())))
+}
+
+fn read_verified_edge(f: &mut File) -> io::Result<Option<(u64, u64, f64, bool)>> {
+    let mut e = [0u8; 25];
+    match f.read(&mut e[..1])? {
+        0 => Ok(None),
+        1 => {
+            f.read_exact(&mut e[1..])?;
+            Ok(Some((
+                u64::from_le_bytes(e[..8].try_into().unwrap()),
+                u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                f64::from_bits(u64::from_le_bytes(e[16..24].try_into().unwrap())),
+                e[24] == 1,
+            )))
+        }
+        _ => unreachable!(),
     }
 }
 
-/// Ingests bounded JSONL records. Text is spooled to disk; exact and LSH indexes are bounded by
-/// `memory_limit_bytes`, and candidate edges spill to disk. Results are ordered by input ID.
+/// Ingests bounded JSONL records. Text and candidate edges are spooled to disk; the active exact
+/// and LSH indexes are charged against `memory_limit_bytes`. Candidate edges are externally sorted
+/// with bounded merge fan-in before similarity verification.
 pub fn deduplicate<R: Read>(input: R, o: &Options) -> Result<ResultSet, DedupError> {
     validate(o)?;
     std::fs::create_dir_all(&o.temp_dir)?;
-    let (text_path, mut text_file) = create_temp(&o.temp_dir, "text")?;
-    let (meta_path, mut meta_file) = create_temp(&o.temp_dir, "meta")?;
-    let (offsets_path, mut offsets_file) = create_temp(&o.temp_dir, "offsets")?;
-    let (edge_path, mut edge_file) = create_temp(&o.temp_dir, "edges")?;
-    let mut paths = vec![
-        text_path.clone(),
-        meta_path.clone(),
-        offsets_path.clone(),
-        edge_path.clone(),
-    ];
+    let mut temps = TempFiles::default();
     let result = (|| {
-        let mut reader = BufReader::new(input);
+        let mut text_file = temps.create(&o.temp_dir, "text")?;
+        let mut meta_file = temps.create(&o.temp_dir, "meta")?;
+        let mut offsets_file = temps.create(&o.temp_dir, "offsets")?;
+        let mut edge_file = temps.create(&o.temp_dir, "edges")?;
         let mut stats = Stats::default();
+        let mut reader = BufReader::with_capacity(8192, input);
         let mut line = Vec::new();
         let mut line_no = 0u64;
-        // Buckets retain only bounded recent IDs. Disk edge records preserve candidate evidence.
+        let floor = working_floor(o);
+        let mut index_bytes = 0usize;
         let mut buckets: HashMap<(usize, u64), Vec<u64>> = HashMap::new();
         let mut exact: HashMap<[u8; 32], u64> = HashMap::new();
-        let mut estimate = 0usize;
+
         loop {
+            if index_bytes.saturating_add(floor) > o.memory_limit_bytes {
+                return Err(DedupError::Invalid(format!(
+                    "exact and LSH indexes exceed configured memory limit {} bytes",
+                    o.memory_limit_bytes
+                )));
+            }
             line.clear();
-            let n = bounded_line(&mut reader, &mut line, o.max_record_bytes + 1)?;
+            let n = bounded_line(&mut reader, &mut line, o.max_record_bytes + 2)?;
             if n == 0 {
                 break;
             }
@@ -326,283 +580,339 @@ pub fn deduplicate<R: Read>(input: R, o: &Options) -> Result<ResultSet, DedupErr
                     limit: o.max_record_bytes,
                 });
             }
-            estimate = estimate.saturating_sub(line.capacity().min(o.max_record_bytes));
             stats.input_records += 1;
-            let v: Value = serde_json::from_slice(&line)?;
-            let raw = field(&v, &o.text_field).ok_or_else(|| {
+            let raw = extract_text(&line, &o.text_field)?.ok_or_else(|| {
                 DedupError::Invalid(format!(
                     "record {line_no} lacks string field {}",
                     o.text_field
                 ))
             })?;
-            let text = canonical(raw);
-            let sh = shingles(&text, o);
-            let sig = signature(&sh, o);
+            let text = canonical(&raw);
+            let shingle_budget = o
+                .memory_limit_bytes
+                .saturating_sub(index_bytes.saturating_add(floor));
+            let (shingle_set, shingle_bytes) = shingles(&text, o, shingle_budget)?;
             let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+            let signature = signature(&shingle_set, o);
             let id = stats.input_records - 1;
-            let shingle_mem = sh.iter().map(|s| s.len().saturating_add(32)).sum::<usize>();
-            let record_work = line
-                .len()
-                .saturating_mul(3)
-                .saturating_add(shingle_mem)
-                .saturating_add(sig.len() * 8)
-                .saturating_add(512);
-            if estimate.saturating_add(record_work) > o.memory_limit_bytes {
-                return Err(DedupError::Invalid(format!(
-                    "record working set exceeds configured memory limit {} bytes",
-                    o.memory_limit_bytes
-                )));
-            }
             let offset = text_file.seek(SeekFrom::End(0))?;
-            let bytes = text.as_bytes();
-            if bytes.len() > u32::MAX as usize {
+            if text.len() > u32::MAX as usize {
                 return Err(DedupError::Invalid(
                     "canonical record exceeds storage format".into(),
                 ));
             }
-            text_file.write_all(bytes)?;
-            let dup = exact.get(&digest).copied();
-            if let Some(prev) = dup {
-                edge_file.write_all(&prev.to_le_bytes())?;
-                edge_file.write_all(&id.to_le_bytes())?;
-                edge_file.write_all(&1u8.to_le_bytes())?;
+            text_file.write_all(text.as_bytes())?;
+
+            let duplicate_of = exact.get(&digest).copied();
+            if let Some(previous) = duplicate_of {
+                write_edge(&mut edge_file, previous, id, true)?;
             } else {
-                stats.unique_records += 1;
-                exact.insert(digest, id);
-            }
-            let bucket_width = o.min_hashes / o.bands;
-            for (band, chunk) in sig.chunks(bucket_width).enumerate() {
-                let mut bytes = Vec::with_capacity(chunk.len() * 8);
-                for x in chunk {
-                    bytes.extend_from_slice(&x.to_le_bytes());
-                }
-                let key = hash64(o.seed.wrapping_add(band as u64), &bytes);
-                let k = (band, key);
-                if let Some(ids) = buckets.get(&k) {
-                    for old in ids {
-                        if dup != Some(*old) {
-                            edge_file.write_all(&old.to_le_bytes())?;
-                            edge_file.write_all(&id.to_le_bytes())?;
-                            edge_file.write_all(&0u8.to_le_bytes())?;
-                        }
-                    }
-                }
-                let add = std::mem::size_of::<(usize, u64)>() + std::mem::size_of::<u64>();
-                let bucket = buckets.entry(k).or_default();
-                if estimate.saturating_add(add) < o.memory_limit_bytes / 2 {
-                    bucket.push(id);
-                    estimate += add;
-                } else {
+                let cost = 160usize;
+                if index_bytes
+                    .saturating_add(cost)
+                    .saturating_add(floor)
+                    .saturating_add(shingle_bytes)
+                    > o.memory_limit_bytes
+                {
                     return Err(DedupError::Invalid(format!(
                         "exact and LSH indexes exceed configured memory limit {} bytes",
                         o.memory_limit_bytes
                     )));
                 }
+                exact.insert(digest, id);
+                index_bytes = index_bytes.saturating_add(cost);
+                stats.unique_records += 1;
             }
-            let meta_pos = write_meta(
+
+            if duplicate_of.is_none() {
+                let bucket_width = o.min_hashes / o.bands;
+                for (band, values) in signature.chunks(bucket_width).enumerate() {
+                    let mut bytes = Vec::with_capacity(values.len() * 8);
+                    for value in values {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    let key = hash64(o.seed.wrapping_add(band as u64), &bytes);
+                    let bucket_key = (band, key);
+                    if let Some(ids) = buckets.get(&bucket_key) {
+                        for previous in ids {
+                            write_edge(&mut edge_file, *previous, id, false)?;
+                        }
+                    }
+                    let cost = if buckets.contains_key(&bucket_key) {
+                        32
+                    } else {
+                        192
+                    };
+                    if index_bytes
+                        .saturating_add(cost)
+                        .saturating_add(floor)
+                        .saturating_add(shingle_bytes)
+                        > o.memory_limit_bytes
+                    {
+                        return Err(DedupError::Invalid(format!(
+                            "exact and LSH indexes exceed configured memory limit {} bytes",
+                            o.memory_limit_bytes
+                        )));
+                    }
+                    buckets.entry(bucket_key).or_default().push(id);
+                    index_bytes = index_bytes.saturating_add(cost);
+                }
+            }
+
+            let metadata_offset = write_meta(
                 &mut meta_file,
                 &Meta {
                     offset,
-                    length: bytes.len() as u32,
-                    shingles: sh.clone(),
+                    length: text.len() as u32,
+                    shingles: shingle_set,
+                    shingle_bytes: shingle_bytes as u64,
                 },
             )?;
-            offsets_file.write_all(&meta_pos.to_le_bytes())?;
-            estimate = estimate.saturating_add(record_work);
-            stats.peak_buffered_bytes = stats
-                .peak_buffered_bytes
-                .max(estimate.min(o.memory_limit_bytes));
-            if estimate > o.memory_limit_bytes {
-                return Err(DedupError::Invalid(format!(
-                    "working index exceeds configured memory limit {} bytes",
-                    o.memory_limit_bytes
-                )));
-            }
+            offsets_file.write_all(&metadata_offset.to_le_bytes())?;
+            stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(
+                index_bytes
+                    .saturating_add(floor)
+                    .saturating_add(shingle_bytes),
+            );
         }
+
+        drop(reader);
+        drop(line);
         edge_file.flush()?;
         meta_file.flush()?;
         offsets_file.flush()?;
         text_file.flush()?;
         stats.duplicate_records = stats.input_records - stats.unique_records;
-        let mut parent: Vec<u64> = (0..stats.input_records).collect();
-        let mut links: BTreeMap<u64, Vec<MatchEvidence>> = BTreeMap::new();
-        let base_cluster_bytes = stats.input_records.saturating_mul(8);
-        if base_cluster_bytes > o.memory_limit_bytes as u64 {
-            return Err(DedupError::Invalid(format!(
-                "cluster index exceeds configured memory limit {} bytes",
-                o.memory_limit_bytes
-            )));
+        drop(exact);
+        drop(buckets);
+
+        // Sort candidate edges in bounded chunks and compact runs incrementally. No phase opens
+        // more than EDGE_FAN_IN run files, even when a large corpus produces many candidates.
+        let run_capacity = (o.memory_limit_bytes / 256).clamp(1, 1_000_000);
+        let run_buffer_bytes = run_capacity.saturating_mul(std::mem::size_of::<(u64, u64, bool)>());
+        if run_buffer_bytes > o.memory_limit_bytes {
+            return Err(DedupError::Invalid(
+                "candidate sort buffer exceeds configured memory limit".into(),
+            ));
         }
-        // Keep candidate sorting bounded by the configured memory limit.
-        let run_capacity = (o.memory_limit_bytes / 64).max(1);
-        let mut runs = Vec::new();
+        stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(run_buffer_bytes);
+        let mut levels: Vec<Vec<PathBuf>> = Vec::new();
         edge_file.seek(SeekFrom::Start(0))?;
         loop {
             let mut chunk = Vec::with_capacity(run_capacity);
-            for _ in 0..run_capacity {
-                let mut e = [0u8; 17];
-                match edge_file.read_exact(&mut e) {
-                    Ok(()) => chunk.push((
-                        u64::from_le_bytes(e[..8].try_into().unwrap()),
-                        u64::from_le_bytes(e[8..16].try_into().unwrap()),
-                        e[16] == 1,
-                    )),
-                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(err) => return Err(err.into()),
-                }
+            while chunk.len() < run_capacity {
+                let Some(edge) = read_edge(&mut edge_file)? else {
+                    break;
+                };
+                chunk.push(edge);
             }
             if chunk.is_empty() {
                 break;
             }
-            chunk.sort_unstable_by_key(|x| (x.0, x.1));
-            let (path, mut run) = create_temp(&o.temp_dir, "run")?;
-            paths.push(path);
-            for (a, b, exact) in chunk {
-                run.write_all(&a.to_le_bytes())?;
-                run.write_all(&b.to_le_bytes())?;
-                run.write_all(&[u8::from(exact)])?;
+            chunk.sort_unstable_by_key(|edge| (edge.0, edge.1));
+            let mut run = temps.create(&o.temp_dir, "run")?;
+            let run_path = temps.0.last().expect("created run path").clone();
+            for (a, b, is_exact) in chunk {
+                write_edge(&mut run, a, b, is_exact)?;
             }
             run.flush()?;
-            runs.push(run);
-        }
-        let mut heads = Vec::with_capacity(runs.len());
-        for run in &mut runs {
-            run.seek(SeekFrom::Start(0))?;
-            heads.push(read_edge(run)?);
-        }
-        let mut previous = None;
-        loop {
-            let next = heads
-                .iter()
-                .enumerate()
-                .filter_map(|(i, edge)| edge.map(|e| (i, e)))
-                .min_by_key(|(_, e)| (e.0, e.1));
-            let Some((run_id, (a, b, is_exact))) = next else {
-                break;
-            };
-            heads[run_id] = read_edge(&mut runs[run_id])?;
-            if previous == Some((a, b)) {
-                continue;
-            }
-            previous = Some((a, b));
-            stats.candidate_pairs += 1;
-            if stats
-                .candidate_pairs
-                .saturating_mul(48)
-                .saturating_add(stats.input_records.saturating_mul(8))
-                > o.memory_limit_bytes as u64
-            {
+            drop(run);
+            let pending_runs = levels.iter().map(Vec::len).sum::<usize>().saturating_add(1);
+            let merge_bytes = pending_runs
+                .saturating_mul(std::mem::size_of::<PathBuf>().saturating_mul(2))
+                .saturating_add(EDGE_FAN_IN.saturating_mul(128))
+                .saturating_add(1024);
+            let sort_work = run_buffer_bytes.saturating_add(merge_bytes);
+            if sort_work > o.memory_limit_bytes {
                 return Err(DedupError::Invalid(format!(
-                    "candidate verification and clustering exceed configured memory limit {} bytes",
+                    "candidate run metadata exceeds configured memory limit {} bytes",
                     o.memory_limit_bytes
                 )));
             }
-            let ma = read_meta(&mut meta_file, &mut offsets_file, a)?;
-            let mb = read_meta(&mut meta_file, &mut offsets_file, b)?;
-            let score = similarity(&ma.shingles, &mb.shingles);
-            let exact = is_exact;
-            if score >= o.min_similarity || exact {
-                let next_evidence_bytes = links
-                    .values()
-                    .map(|v| v.len() as u64)
-                    .sum::<u64>()
-                    .saturating_add(2)
-                    .saturating_mul(40);
-                if base_cluster_bytes.saturating_add(next_evidence_bytes)
+            stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(sort_work);
+            add_edge_run(run_path, 0, &mut levels, &o.temp_dir, &mut temps)?;
+        }
+        let mut runs: Vec<PathBuf> = levels.into_iter().flatten().collect();
+        while runs.len() > 1 {
+            let mut next = Vec::new();
+            for batch in runs.chunks(EDGE_FAN_IN) {
+                if batch.len() == 1 {
+                    next.push(batch[0].clone());
+                } else {
+                    next.push(merge_edge_runs(batch, &o.temp_dir, &mut temps)?);
+                }
+            }
+            runs = next;
+        }
+
+        let record_count = usize::try_from(stats.input_records)
+            .map_err(|_| DedupError::Invalid("record count exceeds addressable memory".into()))?;
+        let parent_bytes = record_count.saturating_mul(std::mem::size_of::<u64>());
+        if (record_count as u64).saturating_mul(96) > o.memory_limit_bytes as u64 {
+            return Err(DedupError::Invalid(format!(
+                "clustering structures exceed configured memory limit {} bytes",
+                o.memory_limit_bytes
+            )));
+        }
+        let mut parent: Vec<u64> = (0..stats.input_records).collect();
+        let mut verified_file = temps.create(&o.temp_dir, "verified")?;
+        if let Some(run_path) = runs.first() {
+            let mut candidates = File::open(run_path)?;
+            while let Some((a, b, is_exact)) = read_edge(&mut candidates)? {
+                stats.candidate_pairs = stats.candidate_pairs.saturating_add(1);
+                let shingle_bytes =
+                    read_meta_shingle_bytes(&mut meta_file, &mut offsets_file, a)?.saturating_add(
+                        read_meta_shingle_bytes(&mut meta_file, &mut offsets_file, b)?,
+                    );
+                if (parent_bytes as u64)
+                    .saturating_add(shingle_bytes)
+                    .saturating_add(4096)
                     > o.memory_limit_bytes as u64
                 {
                     return Err(DedupError::Invalid(format!(
-                        "verified match evidence exceeds configured memory limit {} bytes",
+                        "candidate verification exceeds configured memory limit {} bytes",
                         o.memory_limit_bytes
                     )));
                 }
-                let ra = root(&mut parent, a);
-                let rb = root(&mut parent, b);
-                if ra != rb {
-                    parent[rb as usize] = ra.min(rb);
+                stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(
+                    parent_bytes
+                        .saturating_add(shingle_bytes as usize)
+                        .saturating_add(4096),
+                );
+                let left = read_meta(&mut meta_file, &mut offsets_file, a)?;
+                let right = read_meta(&mut meta_file, &mut offsets_file, b)?;
+                let score = similarity(&left.shingles, &right.shingles);
+                if score >= o.min_similarity || is_exact {
+                    let left_root = root(&mut parent, a);
+                    let right_root = root(&mut parent, b);
+                    if left_root != right_root {
+                        let low = left_root.min(right_root);
+                        let high = left_root.max(right_root);
+                        parent[high as usize] = low;
+                    }
+                    verified_file.write_all(&a.to_le_bytes())?;
+                    verified_file.write_all(&b.to_le_bytes())?;
+                    verified_file.write_all(&score.to_bits().to_le_bytes())?;
+                    verified_file.write_all(&[u8::from(is_exact)])?;
                 }
-                links.entry(a).or_default().push(MatchEvidence {
-                    record_id: b,
-                    similarity: score,
-                    exact,
-                });
-                links.entry(b).or_default().push(MatchEvidence {
-                    record_id: a,
-                    similarity: score,
-                    exact,
-                });
             }
         }
+        verified_file.flush()?;
+
+        // Grouping and the final result are materialized only after ingestion indexes are dropped.
+        // A conservative per-record allowance covers union-find plus the temporary grouping map.
         let mut groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        let mut group_bytes = base_cluster_bytes;
         for id in 0..stats.input_records {
-            let r = root(&mut parent, id);
-            groups.entry(r).or_default().push(id);
-            group_bytes = group_bytes.saturating_add(16);
-            if group_bytes > o.memory_limit_bytes as u64 {
-                return Err(DedupError::Invalid(format!(
-                    "cluster output exceeds configured memory limit {} bytes",
-                    o.memory_limit_bytes
-                )));
-            }
+            let representative = root(&mut parent, id);
+            groups.entry(representative).or_default().push(id);
         }
-        let mut clusters = Vec::new();
-        let mut output_bytes = group_bytes;
-        for (_, members) in groups {
+        drop(parent);
+        let cluster_count = groups.values().filter(|members| members.len() > 1).count();
+        let clustered_members = groups
+            .values()
+            .filter(|members| members.len() > 1)
+            .map(|members| members.len() as u64)
+            .sum::<u64>();
+        let evidence_count = verified_file.metadata()?.len() / 25;
+        let mut output_bytes = (record_count as u64)
+            .saturating_mul(8)
+            .saturating_add(clustered_members.saturating_mul(8))
+            .saturating_add((cluster_count as u64).saturating_mul(128))
+            .saturating_add(evidence_count.saturating_mul(64));
+        let grouping_bytes = (record_count as u64)
+            .saturating_mul(96)
+            .saturating_add((cluster_count as u64).saturating_mul(64))
+            .saturating_add(evidence_count.saturating_mul(64));
+        if grouping_bytes > o.memory_limit_bytes as u64 {
+            return Err(DedupError::Invalid(format!(
+                "cluster output exceeds configured memory limit {} bytes",
+                o.memory_limit_bytes
+            )));
+        }
+        let representative_text_bytes = groups
+            .iter()
+            .filter(|(_, members)| members.len() > 1)
+            .try_fold(0u64, |total, (representative, _)| {
+                read_record_location(&mut meta_file, &mut offsets_file, *representative)
+                    .map(|(_, length)| total.saturating_add(length as u64))
+            })?;
+        let construction_bytes = grouping_bytes.saturating_add(representative_text_bytes);
+        if construction_bytes > o.memory_limit_bytes as u64 {
+            return Err(DedupError::Invalid(format!(
+                "materialized clusters exceed configured memory limit {} bytes",
+                o.memory_limit_bytes
+            )));
+        }
+        stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(construction_bytes as usize);
+        let mut record_representatives = vec![u64::MAX; record_count];
+        let mut clusters = Vec::with_capacity(cluster_count);
+        for (representative, members) in groups {
             if members.len() < 2 {
                 continue;
             }
-            let rep = members[0];
-            let mut evidence = Vec::new();
-            for member in members.iter().skip(1) {
-                let found = links
-                    .get(&rep)
-                    .and_then(|v| v.iter().find(|x| x.record_id == *member));
-                if let Some(item) = found {
-                    evidence.push(item.clone());
-                } else {
-                    evidence.push(MatchEvidence {
-                        record_id: *member,
-                        similarity: 0.0,
-                        exact: false,
-                    });
-                }
-            }
-            let m = read_meta(&mut meta_file, &mut offsets_file, rep)?;
-            text_file.seek(SeekFrom::Start(m.offset))?;
-            let mut t = vec![0; m.length as usize];
-            text_file.read_exact(&mut t)?;
-            output_bytes = output_bytes
-                .saturating_add((members.len() as u64).saturating_mul(16))
-                .saturating_add(t.len() as u64);
+            let (offset, length) =
+                read_record_location(&mut meta_file, &mut offsets_file, representative)?;
+            output_bytes = output_bytes.saturating_add(length as u64);
             if output_bytes > o.memory_limit_bytes as u64 {
                 return Err(DedupError::Invalid(format!(
                     "materialized clusters exceed configured memory limit {} bytes",
                     o.memory_limit_bytes
                 )));
             }
+            text_file.seek(SeekFrom::Start(offset))?;
+            let mut text = vec![0; length as usize];
+            text_file.read_exact(&mut text)?;
+            for member in &members {
+                record_representatives[*member as usize] = representative;
+            }
+            let representative_text = String::from_utf8(text).map_err(|_| {
+                DedupError::Invalid("canonical record contains invalid UTF-8".into())
+            })?;
             clusters.push(Cluster {
-                representative_id: rep,
-                representative_text: String::from_utf8_lossy(&t).into_owned(),
+                representative_id: representative,
+                representative_text,
                 members,
-                evidence,
+                evidence: Vec::new(),
             });
+        }
+        verified_file.seek(SeekFrom::Start(0))?;
+        while let Some((left, right, score, is_exact)) = read_verified_edge(&mut verified_file)? {
+            let representative = record_representatives[left as usize];
+            let cluster_index = clusters
+                .binary_search_by_key(&representative, |cluster| cluster.representative_id)
+                .map_err(|_| {
+                    DedupError::Invalid("verified edge is missing its output cluster".into())
+                })?;
+            clusters[cluster_index].evidence.push(MatchEvidence {
+                left_record_id: left,
+                right_record_id: right,
+                similarity: score,
+                exact: is_exact,
+            });
+        }
+        stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(output_bytes as usize);
+        if stats.peak_buffered_bytes > o.memory_limit_bytes {
+            return Err(DedupError::Invalid(format!(
+                "materialized result exceeds configured memory limit {} bytes",
+                o.memory_limit_bytes
+            )));
         }
         Ok(ResultSet { stats, clusters })
     })();
-    drop(text_file);
-    drop(meta_file);
-    drop(offsets_file);
-    drop(edge_file);
-    for p in paths.drain(..) {
-        let _ = std::fs::remove_file(p);
-    }
+    drop(temps);
     result
 }
+
 fn root(parent: &mut [u64], i: u64) -> u64 {
-    if parent[i as usize] != i {
-        let r = root(parent, parent[i as usize]);
-        parent[i as usize] = r;
+    let mut representative = i;
+    while parent[representative as usize] != representative {
+        representative = parent[representative as usize];
     }
-    parent[i as usize]
+    let mut current = i;
+    while parent[current as usize] != current {
+        let next = parent[current as usize];
+        parent[current as usize] = representative;
+        current = next;
+    }
+    representative
 }
