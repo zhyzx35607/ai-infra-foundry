@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,9 @@ class Limits:
     adjacency: int = 2
 
 
+_HUNK_HEADER = re.compile(r"^@@\s+-(\d+(?:,\d+)?)\s+\+(\d+(?:,\d+)?)\s+@@")
+
+
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     try:
         result = subprocess.run(
@@ -37,9 +41,8 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     return result
 
 
-def _paths(repo: Path, revision: str, limits: Limits) -> list[dict[str, Any]]:
-    result = _git(repo, "diff-tree", "--root", "-r", "-M", "--no-commit-id",
-                  "--name-status", "-z", revision)
+def _paths(repo: Path, base: str, revision: str, limits: Limits) -> list[dict[str, Any]]:
+    result = _git(repo, "diff", "--name-status", "-z", "-M", base, revision)
     fields = result.stdout.decode("utf-8", "surrogateescape").split("\0")
     entries: list[dict[str, Any]] = []
     index = 0
@@ -66,45 +69,57 @@ def _paths(repo: Path, revision: str, limits: Limits) -> list[dict[str, Any]]:
     return entries
 
 
-def _hunks(repo: Path, revision: str, path: str, limits: Limits) -> list[dict[str, int]]:
+def _hunks(repo: Path, base: str, revision: str, path: str, limits: Limits) -> list[dict[str, int]]:
     result = _git(repo, "diff", "--no-ext-diff", "--unified=0", "-M",
-                  f"{revision}^", revision, "--", path, check=False)
-    if result.returncode:
-        result = _git(repo, "show", "--root", "--format=", "--no-ext-diff",
-                      "--unified=0", "-M", revision, "--", path)
+                  base, revision, "--", path)
+    # Comparing each side to the common ancestor puts hunk locations in the
+    # same coordinate space, which makes cross-branch overlap meaningful.
     if len(result.stdout) > limits.diff_bytes:
         raise AnalysisError(f"diff byte limit exceeded ({limits.diff_bytes})")
     hunks: list[dict[str, int]] = []
     for line in result.stdout.decode("utf-8", "replace").splitlines():
-        if not line.startswith("@@ "):
-            continue
-        try:
-            old, new = line.split("@@", 2)[1].strip().split()[:2]
-            old_start, old_count = _range(old)
-            new_start, new_count = _range(new)
+        match = _HUNK_HEADER.match(line)
+        if match:
+            old_start, old_count = _range(match.group(1))
+            new_start, new_count = _range(match.group(2))
             hunks.append({"old_start": old_start, "old_count": old_count,
                           "new_start": new_start, "new_count": new_count})
-        except (ValueError, IndexError):
-            continue
     return hunks
 
 
 def _range(value: str) -> tuple[int, int]:
-    number = value[1:]
-    if "," in number:
-        start, count = number.split(",", 1)
-        return int(start), int(count)
-    return int(number), 1
+    start, separator, count = value.partition(",")
+    return int(start), int(count) if separator else 1
 
 
-def _commit(repo: Path, revision: str, limits: Limits) -> dict[str, Any]:
+def _old_line_span(hunk: dict[str, int]) -> tuple[int, int]:
+    """Return the zero-based half-open old-file span for a unified-diff hunk."""
+    start = hunk["old_start"]
+    count = hunk["old_count"]
+    # Keep an insertion as a point at its old-file boundary. Treating it as
+    # occupying a neighboring line creates false overlaps with disjoint edits.
+    point = start if count == 0 else start - 1
+    return point, point + count
+
+
+def _changed_paths(repo: Path, base: str, revision: str, limits: Limits) -> list[dict[str, Any]]:
+    paths = _paths(repo, base, revision, limits)
+    for item in paths:
+        item["hunks"] = _hunks(repo, base, revision, item["path"], limits)
+    return paths
+
+
+def _commit(repo: Path, base: str, revision: str, limits: Limits) -> dict[str, Any]:
     raw = _git(repo, "show", "-s", "--format=%H%x00%P%x00%s", revision).stdout
     fields = raw.decode("utf-8", "replace").rstrip("\n").split("\0")
     if len(fields) < 3:
         raise AnalysisError(f"cannot read commit metadata for {revision}")
-    paths = _paths(repo, fields[0], limits)
+    # Keep per-commit history details scoped to that commit. Risk matching
+    # below separately compares cumulative changes from the merge base.
+    commit_base = fields[1].split()[0] if fields[1] else base
+    paths = _paths(repo, commit_base, fields[0], limits)
     for item in paths:
-        item["hunks"] = _hunks(repo, fields[0], item["path"], limits)
+        item["hunks"] = _hunks(repo, commit_base, fields[0], item["path"], limits)
     return {"hash": fields[0], "parents": fields[1].split() if fields[1] else [],
             "subject": fields[2], "paths": paths}
 
@@ -131,50 +146,56 @@ def analyze(repo: str | Path, branch: str, upstream: str, limits: Limits | None 
         ids = _git(root, "rev-list", "--reverse", f"{base}..{ref}").stdout.decode().splitlines()
         if len(ids) > bounds.commits:
             raise AnalysisError(f"commit limit exceeded ({bounds.commits}) for {key} range")
-        ranges[key] = [_commit(root, oid, bounds) for oid in ids]
+        ranges[key] = [_commit(root, base, oid, bounds) for oid in ids]
     risks: list[dict[str, Any]] = []
-    for own in ranges["branch"]:
-        for own_path in own["paths"]:
-            matches: list[dict[str, Any]] = []
-            own_names = {name for name in (own_path["path"], own_path.get("old_path"))
-                         if name is not None}
-            for other in ranges["upstream"]:
-                for other_path in other["paths"]:
-                    other_names = {name for name in (other_path["path"], other_path.get("old_path"))
-                                   if name is not None}
-                    if not (own_names & other_names):
+    branch_changes = _changed_paths(root, base, branch, bounds)
+    upstream_changes = _changed_paths(root, base, upstream, bounds)
+    for own_path in branch_changes:
+        matches: list[dict[str, Any]] = []
+        own_names = {name for name in (own_path["path"], own_path.get("old_path")) if name}
+        own_commit = next((commit for commit in reversed(ranges["branch"])
+                           if any(own_names & {name for name in (path["path"], path.get("old_path"))
+                                               if name} for path in commit["paths"])), None)
+        for other_path in upstream_changes:
+            other_names = {name for name in (other_path["path"], other_path.get("old_path")) if name}
+            if not (own_names & other_names):
+                continue
+            other_commit = next((commit for commit in reversed(ranges["upstream"])
+                                 if any(other_names & {name for name in (path["path"], path.get("old_path"))
+                                                       if name} for path in commit["paths"])), None)
+            comparisons: list[dict[str, Any]] = []
+            for a in own_path["hunks"]:
+                for b in other_path["hunks"]:
+                    a0, a1 = _old_line_span(a)
+                    b0, b1 = _old_line_span(b)
+                    overlap = (a0 < b1 and b0 < a1) or (a0 == a1 == b0 == b1)
+                    distance = max(b0 - a1, a0 - b1, 0)
+                    if overlap:
+                        relation = "overlap"
+                    elif 0 < distance <= bounds.adjacency:
+                        relation = "adjacent"
+                    else:
                         continue
-                    comparisons: list[dict[str, Any]] = []
-                    for a in own_path["hunks"]:
-                        for b in other_path["hunks"]:
-                            a0, a1 = a["old_start"], a["old_start"] + max(a["old_count"], 1) - 1
-                            b0, b1 = b["old_start"], b["old_start"] + max(b["old_count"], 1) - 1
-                            distance = max(b0 - a1 - 1, a0 - b1 - 1, 0)
-                            if distance == 0:
-                                comparisons.append({"branch_hunk": a, "upstream_hunk": b,
-                                                    "relation": "overlap",
-                                                    "line_distance": distance})
-                            elif min(abs(a0 - b0), abs(a1 - b1)) <= bounds.adjacency:
-                                comparisons.append({"branch_hunk": a, "upstream_hunk": b,
-                                                    "relation": "adjacent",
-                                                    "line_distance": distance})
-                    reasons = []
-                    if any(x["relation"] == "overlap" for x in comparisons):
-                        reasons.append("Changed old-line ranges overlap")
-                    if any(x["relation"] == "adjacent" for x in comparisons):
-                        reasons.append("Changed ranges are within the configured adjacency window")
-                    if not comparisons:
-                        reasons.append("Both sides changed the same path, but parsed hunks do not overlap")
-                    if own_path.get("old_path") in other_names or other_path.get("old_path") in own_names:
-                        reasons.append("Rename-aware path identity matched")
-                    matches.append({"upstream_commit": other["hash"], "upstream_path": other_path["path"],
-                                    "reasons": reasons, "hunk_interactions": comparisons})
-            if matches:
-                risks.append({"branch_commit": own["hash"], "branch_subject": own["subject"],
-                              "path": own_path["path"], "matches": matches,
-                              "risk": "high" if any(m["hunk_interactions"] and any(
-                                  h["relation"] == "overlap" for h in m["hunk_interactions"])
-                                  for m in matches) else "possible"})
+                    comparisons.append({"branch_hunk": a, "upstream_hunk": b,
+                                        "relation": relation, "line_distance": distance})
+            reasons = []
+            if any(x["relation"] == "overlap" for x in comparisons):
+                reasons.append("Changed old-line ranges overlap")
+            if any(x["relation"] == "adjacent" for x in comparisons):
+                reasons.append("Changed ranges are within the configured adjacency window")
+            if own_path.get("old_path") in other_names or other_path.get("old_path") in own_names:
+                reasons.append("Rename-aware path identity matched")
+            matches.append({"upstream_commit": other_commit["hash"] if other_commit else upstream,
+                            "upstream_path": other_path["path"],
+                            "reasons": reasons, "hunk_interactions": comparisons})
+        if matches and any(m["hunk_interactions"] or m["reasons"] for m in matches):
+            risks.append({"branch_commit": own_commit["hash"] if own_commit else branch,
+                          "branch_subject": own_commit["subject"] if own_commit else branch,
+                          "path": own_path["path"],
+                          "matches": matches,
+                          "risk": "high" if any(h["relation"] == "overlap" for m in matches
+                                                 for h in m["hunk_interactions"]) else "possible"})
+
     limitations = ["Risk is heuristic evidence, not a prediction that Git will conflict.",
                    "Hunk analysis uses zero-context diffs and common ancestor line numbers.",
                    "Binary files and submodule content are not analyzed."]
