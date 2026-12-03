@@ -128,13 +128,31 @@ class Analyzer:
                             if isinstance(target, ast.Name):
                                 info.symbols[target.id] = Symbol(target.id, kind, _location(statement, self.filename))
             self.classes[node.name] = info
+        for info in self.classes.values():
+            has_get = "__get__" in info.symbols
+            has_set = "__set__" in info.symbols or "__delete__" in info.symbols
+            if has_get:
+                protocol = info.symbols["__get__"]
+                protocol.data_descriptor = has_set
+                protocol.non_data_descriptor = not has_set
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and _expr_name(node.func).rsplit(".", 1)[-1] in {"setattr", "delattr"}:
-                for info in self.classes.values():
-                    info.dynamic_mutation = True
-                self._finding(_location(node, self.filename), "unsupported_dynamic_mutation",
-                              "dynamic attribute mutation prevents a complete static lookup model",
-                              "low", [_location(node, self.filename)])
+            if isinstance(node, (ast.Call, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                dynamic = isinstance(node, ast.Call) and _expr_name(node.func).rsplit(".", 1)[-1] in {"setattr", "delattr"}
+                dynamic |= isinstance(node, ast.Assign) and any(isinstance(target, ast.Subscript) for target in node.targets)
+                dynamic |= isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Subscript)
+                dynamic |= isinstance(node, ast.Delete) and any(isinstance(target, ast.Subscript) for target in node.targets)
+                if dynamic:
+                    location = _location(node, self.filename)
+                    # Associate mutations in a class method with that class; module-level
+                    # mutations remain visible as findings without tainting unrelated classes.
+                    parent_class = next((candidate for candidate in self._class_nodes
+                                         if candidate.lineno <= getattr(node, "lineno", 0)
+                                         and getattr(node, "end_lineno", 0) <= candidate.end_lineno), None)
+                    if parent_class:
+                        self.classes[parent_class.name].dynamic_mutation = True
+                    self._finding(location, "unsupported_dynamic_mutation",
+                                  "dynamic attribute mutation prevents a complete static lookup model",
+                                  "low", [location])
 
     def _resolve_bases(self) -> None:
         for info in self.classes.values():
@@ -256,20 +274,30 @@ class Analyzer:
                 self._finding(symbol.location, "mro_override",
                               f"{name!r} overrides an attribute inherited through the class MRO", "medium",
                               [symbol.location, inherited[name][0].location])
+        for attribute in inherited:
+            direct_bases = [base for base in info.bases if attribute in self.classes[base].symbols]
+            if len(direct_bases) > 1 and attribute not in info.symbols:
+                self._finding(info.location, "ambiguous_mro_lookup",
+                              f"{attribute!r} is declared by multiple direct bases; C3 order selects {direct_bases[0]!r}",
+                              "medium", [self.classes[base].symbols[attribute].location for base in direct_bases])
         for statement in ast.walk(node):
             if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
                 for target in targets:
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
-                        descriptor = self._lookup(info.name, target.attr)
-                        if descriptor and descriptor.data_descriptor:
+                        descriptor_owner = next((owner for owner in self._mro(info.name)
+                                                 if target.attr in self.classes[owner].symbols), None)
+                        descriptor = (self._descriptor_class(descriptor_owner,
+                                      self.classes[descriptor_owner].symbols[target.attr])
+                                      if descriptor_owner else (False, False))
+                        if descriptor[0]:
                             self._finding(_location(statement, self.filename), "shadowed_descriptor",
                                           f"instance assignment to {target.attr!r} is mediated by a data descriptor",
-                                          "high", [_location(statement, self.filename), descriptor.location])
-                        elif descriptor and descriptor.non_data_descriptor:
+                                          "high", [_location(statement, self.filename), self.classes[descriptor_owner].symbols[target.attr].location])
+                        elif descriptor[1]:
                             self._finding(_location(statement, self.filename), "descriptor_shadowing",
                                           f"instance assignment to {target.attr!r} shadows a non-data descriptor",
-                                          "high", [_location(statement, self.filename), descriptor.location])
+                                          "high", [_location(statement, self.filename), self.classes[descriptor_owner].symbols[target.attr].location])
             elif isinstance(statement, ast.Call) and _expr_name(statement.func).endswith("setattr") and len(statement.args) >= 3:
                 if isinstance(statement.args[0], ast.Name) and statement.args[0].id == "self":
                     self._finding(_location(statement, self.filename), "dynamic_instance_assignment",

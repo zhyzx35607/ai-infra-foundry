@@ -71,3 +71,37 @@ class Example:
     assert data["decision"] == "data_descriptor"
     assert method["decision"] == "non_data_descriptor"
     assert method["owner"] == "Example"
+
+
+def test_index_covers_class_bases_assignments_properties_and_protocol_methods():
+    result = analyze_source("""class Descriptor:
+    def __get__(self, obj, owner): return 1
+    def __set__(self, obj, value): pass
+class Base:
+    @property
+    def value(self): return 2
+class Child(Base):
+    field = Descriptor()
+""")
+    classes = {item["name"]: item for item in result["classes"]}
+    symbols = {(item["class"], item["name"]): item for item in result["symbols"]}
+    assert classes["Child"]["bases"] == ["Base"]
+    assert symbols[("Child", "field")]["kind"] == "descriptor"
+    assert symbols[("Base", "value")]["kind"] == "property"
+    assert symbols[("Descriptor", "__get__")]["data_descriptor"] is True
+    assert symbols[("Descriptor", "__set__")]
+
+
+def test_reports_ambiguous_base_lookup_and_dynamic_mutation():
+    result = analyze_source("""class Left:
+    value = 1
+class Right:
+    value = 2
+class Child(Left, Right): pass
+def mutate(obj, name, value):
+    setattr(obj, name, value)
+""")
+    findings = {item["kind"] for item in result["findings"]}
+    assert "ambiguous_mro_lookup" in findings
+    assert "unsupported_dynamic_mutation" in findings
+    assert result["classes"][-1]["dynamic_mutation"] is False
