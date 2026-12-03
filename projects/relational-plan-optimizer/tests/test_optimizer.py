@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -16,6 +17,7 @@ from relational_optimizer.ir import (  # noqa: E402
     AggCall,
     Aggregate,
     Column,
+    Compare,
     Filter,
     Join,
     Literal,
@@ -25,7 +27,12 @@ from relational_optimizer.ir import (  # noqa: E402
     infer_schema,
     validate_plan,
 )
-from relational_optimizer.optimizer import optimize  # noqa: E402
+from relational_optimizer.optimizer import (  # noqa: E402
+    ColumnStats,
+    StatsCatalog,
+    TableStats,
+    optimize,
+)
 
 
 def row_multiset(rows):
@@ -104,10 +111,78 @@ def test_benchmark_reports_cost_reduction_for_both_fixtures():
     assert output.count("equivalent=true") == 2
 
 
+def test_explain_cli_output_is_deterministic_and_includes_costs_and_counters():
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / "cli.py"),
+        "explain",
+        "--fixture",
+        "skewed",
+        "--seed",
+        "83",
+    ]
+    runs = [
+        subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for _ in range(2)
+    ]
+
+    assert runs[0] == runs[1]
+    assert "before estimate:" in runs[0]
+    assert "after estimate:" in runs[0]
+    assert "before execution counters:" in runs[0]
+    assert "after execution counters:" in runs[0]
+    assert "equivalent: true" in runs[0]
+
+
 def test_join_above_dp_limit_uses_bounded_greedy_fallback():
     plan, stats, tables = build_fixture("balanced", seed=83)
     optimized = optimize(plan, stats, max_dp_relations=2)
     assert 0 < optimized.search_states <= 3
     assert row_multiset(execute(plan, tables).rows) == row_multiset(
         execute(optimized.plan, tables).rows
+    )
+
+
+def test_filter_pushes_through_projection_using_source_expression():
+    source = Scan("items", (Column("score", "int"), Column("label", "str")), alias="i")
+    projected = Project(
+        source,
+        (("score_alias", Ref("i.score")), ("label_alias", Ref("i.label"))),
+    )
+    plan = Filter(projected, Compare(">=", Ref("score_alias"), Literal(2, "int")))
+    stats = StatsCatalog(
+        {
+            "items": TableStats(
+                4,
+                {
+                    "score": ColumnStats(4, min_value=0, max_value=3),
+                    "label": ColumnStats(2),
+                },
+                row_width=16,
+            )
+        }
+    )
+    tables = {
+        "items": [
+            {"score": 0, "label": "low"},
+            {"score": 1, "label": "low"},
+            {"score": 2, "label": "high"},
+            {"score": 3, "label": "high"},
+        ]
+    }
+
+    optimized = optimize(plan, stats)
+
+    assert infer_schema(optimized.plan) == infer_schema(plan)
+    assert isinstance(optimized.plan, Project)
+    assert isinstance(optimized.plan.child, Filter)
+    assert isinstance(optimized.plan.child.child, Scan)
+    assert row_multiset(execute(optimized.plan, tables).rows) == row_multiset(
+        execute(plan, tables).rows
     )

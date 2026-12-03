@@ -196,6 +196,9 @@ def _comparison_selectivity(
 
     if len(left_refs) == 1 and len(right_refs) == 1 and op in ("=", "!=", "<>"):
         left_name, right_name = next(iter(left_refs)), next(iter(right_refs))
+        if left_name == right_name:
+            non_null = 1.0 - max(0.0, min(1.0, null_fraction.get(left_name, 0.0)))
+            return non_null if op == "=" else 0.0
         left_ndv = ndv.get(left_name)
         right_ndv = ndv.get(right_name)
         if op == "=":
@@ -406,6 +409,24 @@ def _combine_predicates(expressions: Iterable[Any]) -> Any:
     return _combine_and(terms)
 
 
+def _rewrite_refs(expression: Any, replacements: Mapping[str, Any]) -> Any:
+    """Substitute projected output names with their defining expressions."""
+    if isinstance(expression, Ref):
+        return replacements.get(expression.name, expression)
+    if isinstance(expression, Compare):
+        return Compare(
+            expression.op,
+            _rewrite_refs(expression.left, replacements),
+            _rewrite_refs(expression.right, replacements),
+        )
+    if isinstance(expression, BoolOp):
+        return BoolOp(
+            expression.op,
+            tuple(_rewrite_refs(term, replacements) for term in expression.terms),
+        )
+    return expression
+
+
 def _push_term(plan: Plan, expression: Any) -> Plan:
     """Place a predicate at its lowest safe point in an inner-join tree."""
     if isinstance(plan, Join):
@@ -419,7 +440,8 @@ def _push_term(plan: Plan, expression: Any) -> Plan:
         merged = Filter(plan.child, _combine_predicates((*_flatten_and(plan.predicate), expression)))
         pushed, _ = _pushdown(merged)
         return pushed
-    return Filter(plan, expression)
+    pushed, _ = _pushdown(Filter(plan, expression))
+    return pushed
 
 
 def _pushdown(plan: Plan) -> tuple[Plan, bool]:
@@ -453,10 +475,26 @@ def _pushdown(plan: Plan) -> tuple[Plan, bool]:
                 right = _push_term(right, term)
             changed |= bool(left_terms or right_terms)
             if remaining:
-                return Filter(Join(left, right, child.on), _combine_predicates(remaining)), changed
+                # For an inner join, a cross-input filter is equivalent to an
+                # additional ON conjunct. Keeping it there lets join ordering
+                # cost the predicate at the first point its inputs are present.
+                predicates = (*_flatten_and(child.on), *remaining)
+                return Join(left, right, _combine_predicates(predicates)), True
             return Join(left, right, child.on), changed
         if isinstance(child, Filter):
-            return Filter(child.child, _combine_predicates((*_flatten_and(child.predicate), *_flatten_and(plan.predicate)))), True
+            merged = Filter(
+                child.child,
+                _combine_predicates((*_flatten_and(child.predicate), *_flatten_and(plan.predicate))),
+            )
+            pushed, _ = _pushdown(merged)
+            return pushed, True
+        if isinstance(child, Project):
+            replacements = dict(child.expressions)
+            refs = _refs(plan.predicate)
+            if refs <= replacements.keys():
+                predicate = _rewrite_refs(plan.predicate, replacements)
+                pushed_child, _ = _pushdown(Filter(child.child, predicate))
+                return Project(pushed_child, child.expressions), True
         return Filter(child, plan.predicate), changed
     if isinstance(plan, Project):
         child, changed = _pushdown(plan.child)

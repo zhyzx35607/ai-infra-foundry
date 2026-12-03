@@ -131,6 +131,8 @@ def referenced_columns(expr: Expr) -> frozenset[str]:
 
 def _expr_type(expr: Expr, columns: dict[str, DataType]) -> DataType:
     if isinstance(expr, Ref):
+        if not isinstance(expr.name, str) or not expr.name:
+            raise PlanValidationError("column references must use non-empty string names")
         if expr.name not in columns:
             raise PlanValidationError(f"unknown column {expr.name!r}")
         return columns[expr.name]
@@ -168,6 +170,8 @@ def _expr_type(expr: Expr, columns: dict[str, DataType]) -> DataType:
     if isinstance(expr, BoolOp):
         if not isinstance(expr.op, str) or expr.op.lower() not in {"and", "or", "&&", "||"}:
             raise PlanValidationError(f"unsupported boolean operator {expr.op!r}")
+        if not isinstance(expr.terms, (tuple, list)):
+            raise PlanValidationError("boolean terms must be a sequence")
         if not expr.terms:
             raise PlanValidationError("boolean expression must contain at least one term")
         for term in expr.terms:
@@ -184,6 +188,21 @@ def _unique_names(names: list[str], context: str) -> None:
         raise PlanValidationError(f"{context} contains duplicate names")
 
 
+def _named_expressions(items: Any, context: str) -> tuple[tuple[str, Expr], ...]:
+    """Validate the shape of named expression lists before inspecting them."""
+    if not isinstance(items, (tuple, list)):
+        raise PlanValidationError(f"{context} must be a sequence of name/expression pairs")
+    pairs: list[tuple[str, Expr]] = []
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise PlanValidationError(f"{context} entries must be name/expression pairs")
+        name, expression = item
+        if not isinstance(name, str) or not name:
+            raise PlanValidationError(f"{context} names must be non-empty strings")
+        pairs.append((name, expression))
+    return tuple(pairs)
+
+
 def _infer_schema(plan: Plan) -> tuple[Column, ...]:
     if isinstance(plan, Scan):
         if not isinstance(plan.table, str) or not plan.table:
@@ -191,6 +210,10 @@ def _infer_schema(plan: Plan) -> tuple[Column, ...]:
         alias = plan.table if plan.alias is None else plan.alias
         if not isinstance(alias, str) or not alias or "." in alias:
             raise PlanValidationError("scan alias must be non-empty and cannot contain '.'")
+        if not isinstance(plan.columns, (tuple, list)):
+            raise PlanValidationError("scan columns must be a sequence of Column values")
+        if any(not isinstance(column, Column) for column in plan.columns):
+            raise PlanValidationError("scan columns must contain only Column values")
         local_names = [column.name for column in plan.columns]
         _unique_names(local_names, "scan schema")
         for column in plan.columns:
@@ -209,9 +232,10 @@ def _infer_schema(plan: Plan) -> tuple[Column, ...]:
     if isinstance(plan, Project):
         child = _infer_schema(plan.child)
         available = {col.name: col.dtype for col in child}
-        names = [name for name, _ in plan.expressions]
+        expressions = _named_expressions(plan.expressions, "projection")
+        names = [name for name, _ in expressions]
         _unique_names(names, "projection")
-        return tuple(Column(name, _expr_type(expr, available)) for name, expr in plan.expressions)
+        return tuple(Column(name, _expr_type(expr, available)) for name, expr in expressions)
 
     if isinstance(plan, Join):
         left = _infer_schema(plan.left)
@@ -225,15 +249,20 @@ def _infer_schema(plan: Plan) -> tuple[Column, ...]:
     if isinstance(plan, Aggregate):
         child = _infer_schema(plan.child)
         available = {col.name: col.dtype for col in child}
+        if not isinstance(plan.group_by, (tuple, list)):
+            raise PlanValidationError("group-by columns must be a sequence of names")
         _unique_names(list(plan.group_by), "group-by")
         for name in plan.group_by:
             if name not in available:
                 raise PlanValidationError(f"unknown group-by column {name!r}")
-        aggregate_names = [name for name, _ in plan.aggregates]
+        aggregate_items = _named_expressions(plan.aggregates, "aggregate")
+        aggregate_names = [name for name, _ in aggregate_items]
         _unique_names(list(plan.group_by) + aggregate_names, "aggregate output")
         output = [Column(name, available[name]) for name in plan.group_by]
-        for name, call in plan.aggregates:
-            if not isinstance(call.function, str):
+        for name, call in aggregate_items:
+            if not isinstance(call, AggCall):
+                raise PlanValidationError(f"aggregate {name!r} must contain an AggCall")
+            if not isinstance(call.function, str) or not call.function:
                 raise PlanValidationError(f"unsupported aggregate function {call.function!r}")
             function = call.function.lower()
             if function not in {"count", "sum", "min", "max"}:
