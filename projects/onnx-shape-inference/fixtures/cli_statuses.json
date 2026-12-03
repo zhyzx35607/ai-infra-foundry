@@ -1,0 +1,36 @@
+{
+  "ir_version": 1,
+  "name": "cli_statuses",
+  "inputs": [
+    { "name": "fixed", "tensor": { "dtype": "f32", "shape": [2, 3] } },
+    { "name": "left", "tensor": { "dtype": "f32", "shape": ["left_batch", 4] } },
+    { "name": "right", "tensor": { "dtype": "f32", "shape": ["right_batch", 4] } },
+    { "name": "opaque", "tensor": { "dtype": "f32", "shape": null } }
+  ],
+  "outputs": ["fixed_transpose", "sum", "unknown_transpose"],
+  "nodes": [
+    {
+      "name": "fixed_transpose_node",
+      "op": "transpose",
+      "inputs": ["fixed"],
+      "outputs": ["fixed_transpose"],
+      "attributes": { "perm": [1, 0] }
+    },
+    {
+      "name": "symbolic_add",
+      "op": "add",
+      "inputs": ["left", "right"],
+      "outputs": ["sum"],
+      "attributes": {}
+    },
+    {
+      "name": "unknown_transpose_node",
+      "op": "transpose",
+      "inputs": ["opaque"],
+      "outputs": ["unknown_transpose"],
+      "attributes": {}
+    }
+  ],
+  "initializers": {},
+  "value_info": {}
+}

@@ -59,11 +59,12 @@ pub enum DimExpr {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DType {
     F16,
     Bf16,
+    #[default]
     F32,
     F64,
     I8,
@@ -76,12 +77,6 @@ pub enum DType {
     U64,
     Bool,
     String,
-}
-
-impl Default for DType {
-    fn default() -> Self {
-        Self::F32
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

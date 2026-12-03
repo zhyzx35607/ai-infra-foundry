@@ -101,7 +101,7 @@ pub fn infer_graph(graph: &Graph) -> InferenceReport {
                         .provenance
                         .node
                         .as_deref()
-                        .map_or(true, str::is_empty)
+                        .is_none_or(str::is_empty)
                     {
                         constraint.provenance.node = Some(location.clone());
                     }
@@ -119,7 +119,7 @@ pub fn infer_graph(graph: &Graph) -> InferenceReport {
                 }
             }
             Err(mut diagnostic) => {
-                if diagnostic.node.as_deref().map_or(true, str::is_empty) {
+                if diagnostic.node.as_deref().is_none_or(str::is_empty) {
                     diagnostic.node = Some(location);
                 }
                 diagnostics.push(diagnostic);

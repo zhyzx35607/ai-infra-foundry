@@ -203,7 +203,7 @@ fn infer_reshape(
                     Dim::Known(total / denom)
                 }
                 (Some(total), Some(denom)) if denom == 0 && total == 0 => Dim::Unknown,
-                (Some(_total), Some(denom)) if denom == 0 => {
+                (Some(_total), Some(0)) => {
                     return Err(error(
                         node,
                         DiagnosticCode::ShapeMismatch,
