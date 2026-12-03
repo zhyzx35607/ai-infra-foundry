@@ -1,24 +1,55 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Model {
     pub nodes: Vec<NodeSpec>,
-    pub initial: Vec<BTreeMap<String, String>>,
+    pub initial: Vec<std::collections::BTreeMap<String, String>>,
     pub transitions: Vec<Transition>,
     pub invariants: Vec<Invariant>,
     #[serde(default = "default_message_bound")]
     pub max_messages: usize,
+    #[serde(default)]
+    pub faults: Faults,
 }
+
 fn default_message_bound() -> usize {
     8
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Faults {
+    #[serde(default = "enabled_by_default")]
+    pub loss: bool,
+    #[serde(default = "enabled_by_default")]
+    pub duplication: bool,
+    #[serde(default = "enabled_by_default")]
+    pub reordering: bool,
+    #[serde(default = "enabled_by_default")]
+    pub crash_restart: bool,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            loss: true,
+            duplication: true,
+            reordering: true,
+            crash_restart: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeSpec {
     pub id: String,
-    pub variables: BTreeMap<String, Vec<String>>,
+    pub variables: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,22 +59,25 @@ pub struct Transition {
     #[serde(default)]
     pub when: Vec<Condition>,
     #[serde(default)]
-    pub set: BTreeMap<String, String>,
+    pub set: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub send: Option<MessageTemplate>,
     #[serde(default)]
     pub receive: Option<String>,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Condition {
     pub var: String,
     pub equals: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageTemplate {
     pub to: String,
     pub kind: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Invariant {
     pub name: String,
@@ -63,9 +97,10 @@ pub struct Message {
     pub to: usize,
     pub kind: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct State {
-    pub vars: Vec<BTreeMap<String, String>>,
+    pub vars: Vec<std::collections::BTreeMap<String, String>>,
     pub crashed: Vec<bool>,
     pub messages: Vec<Message>,
 }
@@ -73,24 +108,52 @@ pub struct State {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    Transition { name: String, node: String },
-    Lose { message: Message },
-    Duplicate { message: Message },
-    Crash { node: String },
-    Restart { node: String },
+    Transition {
+        name: String,
+        node: String,
+    },
+    Deliver {
+        name: String,
+        node: String,
+        message_index: usize,
+        message: Message,
+    },
+    Lose {
+        message_index: usize,
+        message: Message,
+    },
+    Duplicate {
+        message_index: usize,
+        message: Message,
+    },
+    Reorder {
+        message_index: usize,
+        left: Message,
+        right: Message,
+    },
+    Crash {
+        node: String,
+    },
+    Restart {
+        node: String,
+    },
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Step {
     pub action: Action,
     pub state: State,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Counterexample {
     pub invariant: String,
+    pub location: Vec<String>,
     pub depth: usize,
     pub trace: Vec<Step>,
     pub failed_state: State,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Report {
     pub explored: usize,
@@ -104,6 +167,7 @@ pub struct Bounds {
     pub max_states: usize,
     pub max_depth: usize,
 }
+
 impl Default for Bounds {
     fn default() -> Self {
         Self {
@@ -115,11 +179,13 @@ impl Default for Bounds {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError(String);
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
+
 impl std::error::Error for ModelError {}
 
 impl Model {
@@ -127,56 +193,109 @@ impl Model {
         if self.nodes.is_empty() || self.initial.len() != self.nodes.len() {
             return Err(ModelError("initial state must define every node".into()));
         }
-        let mut ids = std::collections::BTreeSet::new();
-        for (i, node) in self.nodes.iter().enumerate() {
-            if !ids.insert(node.id.as_str()) {
-                return Err(ModelError(format!("duplicate node {}", node.id)));
+
+        let mut node_ids = std::collections::HashSet::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.id.is_empty() || !node_ids.insert(&node.id) {
+                return Err(ModelError(format!(
+                    "node ids must be non-empty and unique (found {})",
+                    node.id
+                )));
             }
+
             for (var, values) in &node.variables {
-                if values.is_empty()
-                    || !self.initial[i].get(var).is_some_and(|v| values.contains(v))
+                let unique_values: std::collections::HashSet<_> = values.iter().collect();
+                if var.is_empty()
+                    || values.is_empty()
+                    || unique_values.len() != values.len()
+                    || values.iter().any(String::is_empty)
                 {
                     return Err(ModelError(format!(
-                        "invalid or missing initial value for {}.{}",
-                        node.id, var
+                        "{}.{var} must have non-empty, unique domain values",
+                        node.id
+                    )));
+                }
+                if !self.initial[index]
+                    .get(var)
+                    .is_some_and(|value| values.contains(value))
+                {
+                    return Err(ModelError(format!(
+                        "invalid or missing initial value for {}.{var}",
+                        node.id
                     )));
                 }
             }
-            if self.initial[i].len() != node.variables.len() {
+            if self.initial[index].len() != node.variables.len()
+                || self.initial[index]
+                    .keys()
+                    .any(|var| !node.variables.contains_key(var))
+            {
                 return Err(ModelError(format!(
                     "unknown initial variable on {}",
                     node.id
                 )));
             }
         }
-        for t in &self.transitions {
-            let n = self.node_index(&t.node)?;
-            for c in &t.when {
-                self.check_var(n, &c.var, &c.equals)?;
+
+        let mut transition_names = std::collections::HashSet::new();
+        for transition in &self.transitions {
+            if transition.name.is_empty() || !transition_names.insert(&transition.name) {
+                return Err(ModelError(format!(
+                    "transition names must be non-empty and unique (found {})",
+                    transition.name
+                )));
             }
-            for (v, value) in &t.set {
-                self.check_var(n, v, value)?;
+            let node = self.node_index(&transition.node)?;
+            for condition in &transition.when {
+                self.check_var(node, &condition.var, &condition.equals)?;
             }
-            if let Some(m) = &t.send {
-                self.node_index(&m.to)?;
+            for (var, value) in &transition.set {
+                self.check_var(node, var, value)?;
             }
-            if t.receive.is_some() && t.send.is_some() {
+            if let Some(message) = &transition.send {
+                self.node_index(&message.to)?;
+                if message.kind.is_empty() {
+                    return Err(ModelError(format!(
+                        "transition {} has an empty message kind",
+                        transition.name
+                    )));
+                }
+            }
+            if transition.receive.as_ref().is_some_and(String::is_empty) {
+                return Err(ModelError(format!(
+                    "transition {} has an empty receive kind",
+                    transition.name
+                )));
+            }
+            if transition.receive.is_some() && transition.send.is_some() {
                 return Err(ModelError(format!(
                     "{} cannot send and receive in one transition",
-                    t.name
+                    transition.name
                 )));
             }
         }
-        for inv in &self.invariants {
-            for c in &inv.when {
-                let n = self
-                    .nodes
-                    .iter()
-                    .position(|node| node.variables.contains_key(&c.var))
-                    .ok_or_else(|| ModelError(format!("unknown invariant variable {}", c.var)))?;
-                self.check_var(n, &c.var, &c.equals)?;
+
+        let mut invariant_names = std::collections::HashSet::new();
+        for invariant in &self.invariants {
+            if invariant.name.is_empty() || !invariant_names.insert(&invariant.name) {
+                return Err(ModelError(format!(
+                    "invariant names must be non-empty and unique (found {})",
+                    invariant.name
+                )));
             }
-            if let Some(var) = &inv.all_equal {
+            if invariant.all_equal.is_some() && !invariant.when.is_empty() {
+                return Err(ModelError(format!(
+                    "invariant {} cannot combine all_equal and when",
+                    invariant.name
+                )));
+            }
+            if invariant.all_equal.is_some() && invariant.all_nodes {
+                return Err(ModelError(format!(
+                    "invariant {} cannot combine all_equal and all_nodes",
+                    invariant.name
+                )));
+            }
+            if let Some(var) = &invariant.all_equal {
                 if self
                     .nodes
                     .iter()
@@ -186,72 +305,155 @@ impl Model {
                         "all_equal variable {var} must exist on every node"
                     )));
                 }
+                if let Some(ignore) = &invariant.ignore_value {
+                    for node in &self.nodes {
+                        if !node.variables[var].contains(ignore) {
+                            return Err(ModelError(format!(
+                                "ignore_value {ignore} is not in {}.{var}",
+                                node.id
+                            )));
+                        }
+                    }
+                }
+            } else {
+                if invariant.when.is_empty() {
+                    return Err(ModelError(format!(
+                        "invariant {} needs a predicate",
+                        invariant.name
+                    )));
+                }
+                for condition in &invariant.when {
+                    let applicable_nodes: Vec<_> = self
+                        .nodes
+                        .iter()
+                        .filter(|node| {
+                            node.variables
+                                .get(&condition.var)
+                                .is_some_and(|values| values.contains(&condition.equals))
+                        })
+                        .collect();
+                    if invariant.all_nodes {
+                        if applicable_nodes.len() != self.nodes.len() {
+                            return Err(ModelError(format!(
+                                "all_nodes condition {}={} in invariant {} must apply to every node",
+                                condition.var, condition.equals, invariant.name
+                            )));
+                        }
+                    } else if applicable_nodes.is_empty() {
+                        return Err(ModelError(format!(
+                            "unknown or invalid invariant condition {}={}",
+                            condition.var, condition.equals
+                        )));
+                    }
+                }
             }
-            if inv.all_equal.is_none() && inv.when.is_empty() {
+            if invariant.all_equal.is_none() && invariant.ignore_value.is_some() {
                 return Err(ModelError(format!(
-                    "invariant {} needs a predicate",
-                    inv.name
+                    "invariant {} uses ignore_value without all_equal",
+                    invariant.name
                 )));
             }
         }
         Ok(())
     }
-    fn check_var(&self, n: usize, var: &str, value: &str) -> Result<(), ModelError> {
-        match self.nodes[n].variables.get(var) {
-            Some(values) if values.iter().any(|v| v == value) => Ok(()),
+
+    fn check_var(&self, node: usize, var: &str, value: &str) -> Result<(), ModelError> {
+        match self.nodes[node].variables.get(var) {
+            Some(values) if values.iter().any(|candidate| candidate == value) => Ok(()),
             _ => Err(ModelError(format!(
                 "invalid value {value} for {}.{var}",
-                self.nodes[n].id
+                self.nodes[node].id
             ))),
         }
     }
+
     fn node_index(&self, id: &str) -> Result<usize, ModelError> {
         self.nodes
             .iter()
-            .position(|n| n.id == id)
+            .position(|node| node.id == id)
             .ok_or_else(|| ModelError(format!("unknown node {id}")))
     }
+
     fn matches(&self, state: &State, node: usize, conditions: &[Condition]) -> bool {
         conditions
             .iter()
-            .all(|c| state.vars[node].get(&c.var) == Some(&c.equals))
+            .all(|condition| state.vars[node].get(&condition.var) == Some(&condition.equals))
     }
-    fn invariant_failure(&self, state: &State) -> Option<String> {
-        self.invariants
-            .iter()
-            .find(|inv| {
-                if let Some(var) = &inv.all_equal {
-                    let values: Vec<_> = state
-                        .vars
+
+    fn condition_matches(&self, state: &State, node: usize, condition: &Condition) -> bool {
+        state.vars[node].get(&condition.var) == Some(&condition.equals)
+    }
+
+    fn invariant_failure(&self, state: &State) -> Option<(String, Vec<String>)> {
+        for invariant in &self.invariants {
+            if let Some(var) = &invariant.all_equal {
+                let active: Vec<_> = state
+                    .vars
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, vars)| {
+                        let value = vars.get(var)?;
+                        (invariant.ignore_value.as_ref() != Some(value)).then_some((index, value))
+                    })
+                    .collect();
+                if let Some((first, first_value)) = active.first() {
+                    if let Some((other, _)) = active
                         .iter()
-                        .filter_map(|vars| vars.get(var))
-                        .filter(|value| inv.ignore_value.as_ref() != Some(*value))
-                        .collect();
-                    values.iter().skip(1).any(|value| *value != values[0])
-                } else if inv.all_nodes {
-                    self.nodes.iter().enumerate().all(|(i, node)| {
-                        inv.when.iter().all(|c| {
-                            node.variables.contains_key(&c.var)
-                                && state.vars[i].get(&c.var) == Some(&c.equals)
-                        })
-                    })
-                } else {
-                    inv.when.iter().all(|c| {
-                        self.nodes.iter().enumerate().any(|(i, node)| {
-                            node.variables.contains_key(&c.var)
-                                && state.vars[i].get(&c.var) == Some(&c.equals)
-                        })
-                    })
+                        .skip(1)
+                        .find(|(_, value)| *value != *first_value)
+                    {
+                        return Some((
+                            invariant.name.clone(),
+                            vec![self.nodes[*first].id.clone(), self.nodes[*other].id.clone()],
+                        ));
+                    }
                 }
-            })
-            .map(|i| i.name.clone())
+                continue;
+            }
+
+            let matches: Vec<Vec<usize>> = invariant
+                .when
+                .iter()
+                .map(|condition| {
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, _)| {
+                            self.condition_matches(state, index, condition)
+                                .then_some(index)
+                        })
+                        .collect()
+                })
+                .collect();
+            let failed = if invariant.all_nodes {
+                matches.iter().all(|nodes| nodes.len() == self.nodes.len())
+            } else {
+                matches.iter().all(|nodes| !nodes.is_empty())
+            };
+            if failed {
+                let locations: std::collections::BTreeSet<_> = if invariant.all_nodes {
+                    (0..self.nodes.len()).collect()
+                } else {
+                    matches.into_iter().flatten().collect()
+                };
+                return Some((
+                    invariant.name.clone(),
+                    locations
+                        .into_iter()
+                        .map(|index| self.nodes[index].id.clone())
+                        .collect(),
+                ));
+            }
+        }
+        None
     }
-    fn successors(&self, s: &State) -> Vec<(Action, State)> {
+
+    fn successors(&self, state: &State) -> Vec<(Action, State)> {
         let mut out = Vec::new();
-        for (ni, node) in self.nodes.iter().enumerate() {
-            if s.crashed[ni] {
-                let mut next = s.clone();
-                next.crashed[ni] = false;
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            if state.crashed[node_index] {
+                let mut next = state.clone();
+                next.crashed[node_index] = false;
                 out.push((
                     Action::Restart {
                         node: node.id.clone(),
@@ -260,139 +462,239 @@ impl Model {
                 ));
                 continue;
             }
-            for t in &self.transitions {
-                if t.node != node.id || !self.matches(s, ni, &t.when) {
+
+            for transition in &self.transitions {
+                if transition.node != node.id || !self.matches(state, node_index, &transition.when)
+                {
                     continue;
                 }
-                if let Some(kind) = &t.receive {
-                    for (mi, message) in s
+                if let Some(kind) = &transition.receive {
+                    if let Some(message) = state
                         .messages
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| m.to == ni && &m.kind == kind)
+                        .first()
+                        .filter(|message| message.to == node_index && &message.kind == kind)
                     {
-                        let mut next = s.clone();
-                        next.messages.remove(mi);
-                        apply_set(&mut next, ni, &t.set);
+                        let message_index = 0;
+                        let mut next = state.clone();
+                        next.messages.remove(message_index);
+                        apply_set(&mut next, node_index, &transition.set);
                         out.push((
-                            Action::Transition {
-                                name: t.name.clone(),
+                            Action::Deliver {
+                                name: transition.name.clone(),
                                 node: node.id.clone(),
-                            },
-                            next,
-                        ));
-                        let _ = message;
-                    }
-                } else {
-                    let room = t.send.is_none() || s.messages.len() < self.max_messages;
-                    if room {
-                        let mut next = s.clone();
-                        apply_set(&mut next, ni, &t.set);
-                        if let Some(m) = &t.send {
-                            next.messages.push(Message {
-                                from: ni,
-                                to: self.node_index(&m.to).expect("validated node"),
-                                kind: m.kind.clone(),
-                            });
-                        }
-                        out.push((
-                            Action::Transition {
-                                name: t.name.clone(),
-                                node: node.id.clone(),
+                                message_index,
+                                message: message.clone(),
                             },
                             next,
                         ));
                     }
+                } else if match transition.send.as_ref() {
+                    None => true,
+                    Some(_) => state.messages.len() < self.max_messages,
+                } {
+                    let mut next = state.clone();
+                    apply_set(&mut next, node_index, &transition.set);
+                    if let Some(template) = &transition.send {
+                        next.messages.push(Message {
+                            from: node_index,
+                            to: self.node_index(&template.to).expect("validated node"),
+                            kind: template.kind.clone(),
+                        });
+                    }
+                    out.push((
+                        Action::Transition {
+                            name: transition.name.clone(),
+                            node: node.id.clone(),
+                        },
+                        next,
+                    ));
                 }
             }
-            let mut crash = s.clone();
-            crash.crashed[ni] = true;
-            out.push((
-                Action::Crash {
-                    node: node.id.clone(),
-                },
-                crash,
-            ));
-        }
-        for (mi, message) in s.messages.iter().enumerate() {
-            let mut lost = s.clone();
-            let removed = lost.messages.remove(mi);
-            out.push((Action::Lose { message: removed }, lost));
-            if s.messages.len() < self.max_messages {
-                let mut dup = s.clone();
-                dup.messages.push(message.clone());
+
+            if self.faults.crash_restart {
+                let mut next = state.clone();
+                next.crashed[node_index] = true;
                 out.push((
-                    Action::Duplicate {
+                    Action::Crash {
+                        node: node.id.clone(),
+                    },
+                    next,
+                ));
+            }
+        }
+
+        if self.faults.loss {
+            for (message_index, message) in state.messages.iter().enumerate() {
+                let mut next = state.clone();
+                next.messages.remove(message_index);
+                out.push((
+                    Action::Lose {
+                        message_index,
                         message: message.clone(),
                     },
-                    dup,
+                    next,
+                ));
+            }
+        }
+        if self.faults.duplication && state.messages.len() < self.max_messages {
+            for (message_index, message) in state.messages.iter().enumerate() {
+                let mut next = state.clone();
+                next.messages.push(message.clone());
+                out.push((
+                    Action::Duplicate {
+                        message_index,
+                        message: message.clone(),
+                    },
+                    next,
+                ));
+            }
+        }
+        if self.faults.reordering {
+            for message_index in 0..state.messages.len().saturating_sub(1) {
+                let left = &state.messages[message_index];
+                let right = &state.messages[message_index + 1];
+                if left == right {
+                    continue;
+                }
+                let mut next = state.clone();
+                next.messages.swap(message_index, message_index + 1);
+                out.push((
+                    Action::Reorder {
+                        message_index,
+                        left: left.clone(),
+                        right: right.clone(),
+                    },
+                    next,
                 ));
             }
         }
         out
     }
+
     pub fn explore(&self, bounds: Bounds) -> Result<Report, ModelError> {
         self.validate()?;
         if bounds.max_states == 0 {
             return Err(ModelError("max_states must be positive".into()));
         }
+
         let initial = State {
             vars: self.initial.clone(),
             crashed: vec![false; self.nodes.len()],
             messages: Vec::new(),
         };
-        let mut queue = VecDeque::from([(initial.clone(), Vec::<Step>::new())]);
-        let mut seen = HashMap::from([(initial, 0usize)]);
-        let mut dup = 0;
+        let mut arena = vec![SearchNode {
+            state: initial.clone(),
+            parent: None,
+            depth: 0,
+        }];
+        let mut buckets = HashMap::<u64, Vec<usize>>::new();
+        buckets.entry(state_hash(&initial)).or_default().push(0);
+        let mut queue = VecDeque::from([0usize]);
+        let mut duplicate_states = 0usize;
         let mut truncated = false;
-        while let Some((state, trace)) = queue.pop_front() {
-            if let Some(invariant) = self.invariant_failure(&state) {
+
+        while let Some(index) = queue.pop_front() {
+            let state = &arena[index].state;
+            if let Some((invariant, location)) = self.invariant_failure(state) {
                 return Ok(Report {
-                    explored: seen.len(),
-                    duplicate_states: dup,
+                    explored: arena.len(),
+                    duplicate_states,
                     truncated,
                     counterexample: Some(Counterexample {
                         invariant,
-                        depth: trace.len(),
-                        trace,
-                        failed_state: state,
+                        location,
+                        depth: arena[index].depth,
+                        trace: trace_to(index, &arena),
+                        failed_state: state.clone(),
                     }),
                 });
             }
-            if trace.len() >= bounds.max_depth {
-                if !self.successors(&state).is_empty() {
+
+            let successors = self.successors(state);
+            if arena[index].depth >= bounds.max_depth {
+                if successors
+                    .iter()
+                    .any(|(_, next)| find_state(next, &buckets, &arena).is_none())
+                {
                     truncated = true;
                 }
                 continue;
             }
-            for (action, next) in self.successors(&state) {
-                if seen.contains_key(&next) {
-                    dup += 1;
+
+            for (action, next) in successors {
+                if find_state(&next, &buckets, &arena).is_some() {
+                    duplicate_states += 1;
                     continue;
                 }
-                if seen.len() >= bounds.max_states {
+                if arena.len() >= bounds.max_states {
                     truncated = true;
                     continue;
                 }
-                seen.insert(next.clone(), trace.len() + 1);
-                let mut child = trace.clone();
-                child.push(Step {
-                    action,
-                    state: next.clone(),
+                let next_index = arena.len();
+                let depth = arena[index].depth + 1;
+                buckets
+                    .entry(state_hash(&next))
+                    .or_default()
+                    .push(next_index);
+                arena.push(SearchNode {
+                    state: next,
+                    parent: Some((index, action)),
+                    depth,
                 });
-                queue.push_back((next, child));
+                queue.push_back(next_index);
             }
         }
+
         Ok(Report {
-            explored: seen.len(),
-            duplicate_states: dup,
+            explored: arena.len(),
+            duplicate_states,
             truncated,
             counterexample: None,
         })
     }
 }
-fn apply_set(state: &mut State, node: usize, set: &BTreeMap<String, String>) {
-    for (k, v) in set {
-        state.vars[node].insert(k.clone(), v.clone());
+
+struct SearchNode {
+    state: State,
+    parent: Option<(usize, Action)>,
+    depth: usize,
+}
+
+fn state_hash(state: &State) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    state.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn find_state(
+    state: &State,
+    buckets: &HashMap<u64, Vec<usize>>,
+    arena: &[SearchNode],
+) -> Option<usize> {
+    buckets.get(&state_hash(state)).and_then(|candidates| {
+        candidates
+            .iter()
+            .copied()
+            .find(|index| arena[*index].state == *state)
+    })
+}
+
+fn trace_to(index: usize, arena: &[SearchNode]) -> Vec<Step> {
+    let mut trace = Vec::with_capacity(arena[index].depth);
+    let mut current = index;
+    while let Some((parent, action)) = &arena[current].parent {
+        trace.push(Step {
+            action: action.clone(),
+            state: arena[current].state.clone(),
+        });
+        current = *parent;
+    }
+    trace.reverse();
+    trace
+}
+
+fn apply_set(state: &mut State, node: usize, set: &std::collections::BTreeMap<String, String>) {
+    for (key, value) in set {
+        state.vars[node].insert(key.clone(), value.clone());
     }
 }

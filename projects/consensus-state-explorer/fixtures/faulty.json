@@ -1,12 +1,12 @@
 {
   "nodes": [
-    { "id": "a", "variables": { "decided": ["no", "yes"] } },
-    { "id": "b", "variables": { "decided": ["no", "yes"] } }
+    { "id": "a", "variables": { "decided": ["undecided", "no", "yes"] } },
+    { "id": "b", "variables": { "decided": ["undecided", "no", "yes"] } }
   ],
-  "initial": [{ "decided": "no" }, { "decided": "no" }],
+  "initial": [{ "decided": "undecided" }, { "decided": "undecided" }],
   "transitions": [
-    { "name": "a-decides-alone", "node": "a", "when": [{ "var": "decided", "equals": "no" }], "set": { "decided": "yes" } },
-    { "name": "b-decides-opposite", "node": "b", "when": [{ "var": "decided", "equals": "no" }], "set": { "decided": "no" } }
+    { "name": "a-decides-yes", "node": "a", "when": [{ "var": "decided", "equals": "undecided" }], "set": { "decided": "yes" } },
+    { "name": "b-decides-no", "node": "b", "when": [{ "var": "decided", "equals": "undecided" }], "set": { "decided": "no" } }
   ],
   "invariants": [{ "name": "agreement", "all_equal": "decided", "ignore_value": "undecided" }],
   "max_messages": 2
