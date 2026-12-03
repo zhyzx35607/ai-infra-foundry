@@ -1,0 +1,14 @@
+[package]
+name = "binary-layout-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic ABI-aware binary record layout analyzer"
+license = "MIT"
+
+[lib]
+name = "binary_layout_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "binary-layout-analyzer"
+path = "src/main.rs"
