@@ -1,0 +1,113 @@
+{
+  "model": {
+    "id": "orion-70b",
+    "replicas": 3,
+    "weights_bytes": 51539607552,
+    "kv_cache_bytes_per_replica": 8589934592,
+    "runtime_overhead_bytes_per_replica": 4294967296,
+    "sync_bytes_per_second_per_replica_pair": 2147483648
+  },
+  "failure_domains": [
+    {
+      "id": "zone-west",
+      "level": "zone",
+      "parent_id": null
+    },
+    {
+      "id": "zone-east",
+      "level": "zone",
+      "parent_id": null
+    },
+    {
+      "id": "rack-west-a",
+      "level": "rack",
+      "parent_id": "zone-west"
+    },
+    {
+      "id": "rack-west-b",
+      "level": "rack",
+      "parent_id": "zone-west"
+    },
+    {
+      "id": "rack-east-a",
+      "level": "rack",
+      "parent_id": "zone-east"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "node-a",
+      "failure_domain_id": "rack-west-a"
+    },
+    {
+      "id": "node-b",
+      "failure_domain_id": "rack-west-b"
+    },
+    {
+      "id": "node-c",
+      "failure_domain_id": "rack-east-a"
+    },
+    {
+      "id": "node-d",
+      "failure_domain_id": "rack-east-a"
+    }
+  ],
+  "accelerators": [
+    {
+      "id": "gpu-a",
+      "accelerator_type": "H100",
+      "node_id": "node-a",
+      "memory_bytes": 85899345920,
+      "reserved_bytes": 8589934592
+    },
+    {
+      "id": "gpu-b",
+      "accelerator_type": "A100",
+      "node_id": "node-b",
+      "memory_bytes": 85899345920,
+      "reserved_bytes": 8589934592
+    },
+    {
+      "id": "gpu-c",
+      "accelerator_type": "H100",
+      "node_id": "node-c",
+      "memory_bytes": 85899345920,
+      "reserved_bytes": 8589934592
+    },
+    {
+      "id": "gpu-d",
+      "accelerator_type": "L40S",
+      "node_id": "node-d",
+      "memory_bytes": 51539607552,
+      "reserved_bytes": 4294967296
+    }
+  ],
+  "network_links": [
+    {
+      "from_node": "node-a",
+      "to_node": "node-b",
+      "bandwidth_bytes_per_sec": 100000000000,
+      "cost_per_gib": 1.0
+    },
+    {
+      "from_node": "node-a",
+      "to_node": "node-c",
+      "bandwidth_bytes_per_sec": 25000000000,
+      "cost_per_gib": 4.0
+    },
+    {
+      "from_node": "node-b",
+      "to_node": "node-c",
+      "bandwidth_bytes_per_sec": 50000000000,
+      "cost_per_gib": 2.0
+    }
+  ],
+  "constraints": {
+    "separation": {
+      "level": "rack",
+      "max_replicas_per_domain": 1
+    },
+    "max_search_states": 10000,
+    "alternatives": 6
+  }
+}
